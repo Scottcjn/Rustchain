@@ -1,0 +1,29 @@
+name: Python SDK CI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'sdk/python/**'
+  pull_request:
+    paths:
+      - 'sdk/python/**'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+    - name: Install dependencies
+      run: |
+        cd sdk/python
+        python -m pip install --upgrade pip
+        pip install -e .[dev] respx httpx pytest-asyncio
+    - name: Run tests
+      run: |
+        cd sdk/python
+        pytest tests/ -v
