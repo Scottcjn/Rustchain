@@ -372,3 +372,41 @@ def main():
 
 if __name__ == "__main__":
     main()
+from github import Github
+import os
+
+def get_contributor_tier(username):
+    """Determine contributor tier based on GitHub activity"""
+    gh = Github(os.getenv("GITHUB_TOKEN"))
+    user = gh.get_user(username)
+    
+    # Count merged PRs
+    merged_prs = 0
+    for repo in user.get_repos():
+        for pr in repo.get_pulls():
+            if pr.merged:
+                merged_prs += 1
+    
+    # Calculate active days
+    active_days = (datetime.now() - user.created_at).days
+    
+    # Count code reviews
+    reviews = 0
+    for repo in user.get_repos():
+        for pull in repo.get_pulls():
+            for review in pull.get_reviews():
+                reviews += 1
+    
+    # Determine tier based on criteria
+    if merged_prs >= 10 and active_days >= 90 and reviews >= 3:
+        return "Foreman"
+    elif merged_prs >= 3 and active_days >= 30:
+        return "Miner"
+    elif merged_prs >= 1:
+        return "Explorer"
+    return "Contributor"
+
+def generate_badge(contributor):
+    tier = get_contributor_tier(contributor["username"])
+    # Generate badge SVG with tier information
+    return f'<svg>...</svg>'

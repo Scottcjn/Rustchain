@@ -288,3 +288,18 @@ class TestParseContributors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+import unittest
+from generate_dynamic_badges import get_contributor_tier
+
+class TestContributorTier(unittest.TestCase):
+    def test_tier_calculation(self):
+        # Mock data for testing
+        self.assertEqual(get_contributor_tier("createkr"), "Foreman")
+        self.assertEqual(get_contributor_tier("liu971227-sys"), "Foreman")
+        self.assertEqual(get_contributor_tier("David-code-tang"), "Miner")
+        self.assertEqual(get_contributor_tier("autonomy414941"), "Miner")
+        self.assertEqual(get_contributor_tier("erdogan98"), "Miner")
+        self.assertEqual(get_contributor_tier("new_contributor"), "Explorer")
+        
+if __name__ == '__main__':
+    unittest.main()

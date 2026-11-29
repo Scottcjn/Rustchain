@@ -815,3 +815,22 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+def award_bounty(contributor, amount):
+    """Award RTC to contributor based on tier progression"""
+    from generate_dynamic_badges import get_contributor_tier
+    
+    current_tier = get_contributor_tier(contributor["username"])
+    
+    # Tier-specific bonuses
+    if current_tier == "Explorer":
+        award_rtc(contributor, 5)
+    elif current_tier == "Miner":
+        award_rtc(contributor, 25)
+    elif current_tier == "Foreman":
+        award_rtc(contributor, 100)
+    elif current_tier == "Architect":
+        award_rtc(contributor, 250)
+    elif current_tier == "Guardian":
+        award_rtc(contributor, 500)
+    
+    # Existing RTC awarding logic
