@@ -55,10 +55,10 @@ Example wallet IDs:
 - `victus-x86-scott`
 - `RTC14f06ee294f327f5685d3de5e1ed501cffab33e7`
 
-On Linux, the installer saves the miner config here:
+Where the installer puts the miner config depends on which installer you ran — see [Where is my config?](#where-is-my-config) below. Both paths hold the same `wallet_id` field:
 
 ```bash
-cat /opt/rustchain-miner/config.json
+cat /opt/rustchain-miner/config.json 2>/dev/null || cat ~/.rustchain/config.json
 ```
 
 You should see a `wallet_id` field.
@@ -141,6 +141,32 @@ What to save immediately:
 - The `RTC...` address
 - The 24-word seed phrase
 - The private key only if you know how to protect it
+
+## Where is my config?
+
+There are **two** config paths in the RustChain installers, and which one you get depends on how you installed:
+
+| Installer | Writes config to | Notes |
+|---|---|---|
+| `rustchain.org/install.sh` (one-line install) | `/opt/rustchain-miner/config.json` | System-wide; may need `sudo` to read |
+| `install-miner.sh` from this repo | `~/.rustchain/config.json` | Per-user; no `sudo` needed |
+| `setup.sh` from this repo | `~/.rustchain/config.json` | Per-user; sets `INSTALL_DIR="$HOME/.rustchain"` |
+
+Some environments report neither path but still have a wallet — the Linux miner also sometimes writes `/tmp/local_miner_wallet.txt`.
+
+**One line that finds it either way:**
+
+```bash
+cat /opt/rustchain-miner/config.json 2>/dev/null || cat ~/.rustchain/config.json
+```
+
+If both are missing, check that the installer actually completed:
+
+```bash
+ls -la /opt/rustchain-miner/ ~/.rustchain/ 2>/dev/null
+```
+
+The config is a small JSON file — the field you want is `wallet_id`.
 
 ## 2. How to check your balance
 
@@ -358,7 +384,7 @@ If someone knows only your public wallet name, they still cannot send your funds
 
 What to back up depends on how you created it:
 
-- Miner install: save the printed wallet ID and copy `/opt/rustchain-miner/config.json`
+- Miner install: save the printed wallet ID and copy the config file — `/opt/rustchain-miner/config.json` (one-line installer) or `~/.rustchain/config.json` (repo installer). See [Where is my config?](#where-is-my-config)
 - Secure GUI: back up the 24-word seed phrase and `~/.rustchain/wallets/*.json`
 - Programmatic wallet: back up the seed phrase and any encrypted keystore you create
 
@@ -393,7 +419,7 @@ You must never post your seed phrase or private key.
 
 Usually here:
 
-- Miner install: `/opt/rustchain-miner/config.json`
+- Miner install: `/opt/rustchain-miner/config.json` (one-line installer) or `~/.rustchain/config.json` (repo installer) — see [Where is my config?](#where-is-my-config)
 - Running Linux miner: sometimes also `/tmp/local_miner_wallet.txt`
 - Secure GUI and CLI keystores: `~/.rustchain/wallets/`
 - Programmatic wallet: wherever you saved it
@@ -403,7 +429,7 @@ Usually here:
 Try these in order:
 
 ```bash
-cat /opt/rustchain-miner/config.json
+cat /opt/rustchain-miner/config.json 2>/dev/null || cat ~/.rustchain/config.json
 ls ~/.rustchain/wallets
 curl -sk https://rustchain.org/api/miners
 ```
