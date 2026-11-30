@@ -233,7 +233,7 @@ VINTAGE_AMD_X86 = {
         "years": (1997, 1999),
         "patterns": [
             r"AMD-K6",
-            r"AMD K6\(",
+            r"AMD K6 \(",
             r"K6-2",
             r"K6-III",
             r"K6/2",
