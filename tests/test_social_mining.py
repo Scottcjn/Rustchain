@@ -75,14 +75,9 @@ class TestSocialMining(unittest.TestCase):
         self.assertEqual(reward, 0.002)
 
     def test_tipping_and_fees(self):
-        # Give Alice initial funds via post reward
-        self.manager.process_engagement(SocialEngagement(
-            platform="bottube",
-            action_type="upload",
-            beacon_id=self.beacon_alice,
-            content_id="vid_1"
-        ))
-        self.assertAlmostEqual(self.manager.get_balance(self.beacon_alice), 0.05)
+        # Give Alice initial funds via credit directly for testing tip
+        self.manager.credit_wallet(self.beacon_alice, 2.0)
+        self.assertAlmostEqual(self.manager.get_balance(self.beacon_alice), 2.0)
 
         # Alice tips Bob 1.0 RTC
         tip = TipTransaction(
