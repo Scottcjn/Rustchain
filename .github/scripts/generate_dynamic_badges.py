@@ -164,6 +164,59 @@ def generate_hunter_badge(hunter: dict) -> dict:
     )
 
 
+def validate_badge(b: dict) -> List[str]:
+    """Validate a shields.io endpoint badge dictionary."""
+    errors = []
+    if not isinstance(b, dict):
+        return ["badge must be a dictionary"]
+    if b.get("schemaVersion") != 1:
+        errors.append(f"schemaVersion must be 1, got {b.get('schemaVersion')}")
+    if not b.get("label"):
+        errors.append("label is required and cannot be empty")
+    if "message" not in b:
+        errors.append("message is required")
+    return errors
+
+
+def generate_all_badges(data: dict, output_dir: str) -> List[str]:
+    """Generate all badge JSON files and write them to output_dir."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+
+    badges_map = {
+        "network_status.json": generate_network_status_badge(data),
+        "total_bounties.json": generate_total_bounties_badge(data),
+        "weekly_growth.json": generate_weekly_growth_badge(data),
+        "top_hunters.json": generate_top_hunters_badge(data.get("hunters", [])),
+    }
+
+    categories = data.get("categories", {})
+    for cat in ["docs", "outreach", "bugs", "security", "feature"]:
+        if cat in categories:
+            badges_map[f"category_{cat}.json"] = generate_category_badge(cat, categories[cat])
+
+    hunters = data.get("hunters", [])
+    for hunter in hunters:
+        slug = make_slug(hunter.get("name", "unknown"))
+        badges_map[f"hunter_{slug}.json"] = generate_hunter_badge(hunter)
+
+    for filename, badge_dict in badges_map.items():
+        path = out / filename
+        path.write_text(json.dumps(badge_dict, indent=2))
+        written.append(str(path))
+
+    manifest_path = out / "manifest.json"
+    manifest = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "badges": list(badges_map.keys()),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    written.append(str(manifest_path))
+
+    return written
+
+
 # ── Data loading ─────────────────────────────────────────────────────
 
 
