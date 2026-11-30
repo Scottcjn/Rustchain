@@ -305,8 +305,11 @@ def generate_certificate(attestation: Dict[str, Any]) -> bytes:
         pdf.cell(5, 5, "-", new_x="RIGHT")
         pdf.cell(0, 5, f" {item}", new_x="LMARGIN", new_y="NEXT")
 
-    # Return PDF as bytes
-    return pdf.output()
+    # Return PDF as bytes (fpdf2 output() returns bytearray or bytes depending on dest)
+    res = pdf.output()
+    if isinstance(res, bytearray):
+        return bytes(res)
+    return res
 
 
 # ── CLI for testing ───────────────────────────────────────────────
