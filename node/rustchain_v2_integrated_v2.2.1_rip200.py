@@ -1540,6 +1540,8 @@ def epoch_weight_to_units(weight) -> int:
     """Convert a display weight to fixed-point integer units."""
     try:
         value = Decimal(str(weight))
+        if not value.is_finite():
+            return 0
     except Exception:
         return 0
     if value <= 0:
