@@ -889,3 +889,19 @@ def demo_vintage_detection():
 
 if __name__ == "__main__":
     demo_vintage_detection()
+# Additional architecture multipliers for exotic hardware
+_EXTRA_ARCH_MULTIPLIERS = {
+    "sparc": 2.9,
+    "mips": 2.7,
+    "pa_risc": 3.0,
+    "alpha": 3.0,
+    "ia64": 2.0,
+    "68k": 3.0,
+    "riscv64": 1.4,
+    "s390x": 3.0,
+}
+# Merge with existing ARCH_MULTIPLIER if present
+try:
+    ARCH_MULTIPLIER.update(_EXTRA_ARCH_MULTIPLIERS)
+except NameError:
+    ARCH_MULTIPLIER = _EXTRA_ARCH_MULTIPLIERS
