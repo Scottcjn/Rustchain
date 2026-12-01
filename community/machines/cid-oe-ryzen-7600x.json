@@ -15,7 +15,7 @@
   ],
   "description": "AMD Ryzen 5 7600X Linux machine dedicated to continuous developer computation, RustChain miner preflight testing, RIP-PoA hardware fingerprint validation, and autonomous bounty engineering. The machine features genuine x86_64 SIMD capabilities (SSE/AVX), 14 GB of system RAM, and active serial binding. Verified against live public node https://rustchain.org with HTTP 200 health probe and node version 2.2.1-rip200.",
   "wallet_name": "Cid-oe",
-  "wallet_address": "RTC8b1fb717791b0a7b72649342b5c7c7bd822786af",
+  "wallet_address": "0x85A19c533C87CcbF9459b609C05c733BF189890e",
   "contributor": "Cid-oe",
   "added_date": "2026-09-14"
 }
