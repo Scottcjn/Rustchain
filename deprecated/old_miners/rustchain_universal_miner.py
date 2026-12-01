@@ -14,7 +14,7 @@ import subprocess
 import requests
 from datetime import datetime
 
-NODE_URL = os.environ.get("RUSTCHAIN_NODE", "http://50.28.86.131:8088")
+NODE_URL = os.environ.get("RUSTCHAIN_NODE", "https://50.28.86.131")
 BLOCK_TIME = 600  # 10 minutes
 ATTESTATION_INTERVAL = 300  # Re-attest every 5 minutes
 LOTTERY_CHECK_INTERVAL = 10  # Check every 10 seconds
