@@ -238,6 +238,22 @@ class UniversalMiner:
 
             challenge = resp.json()
             nonce = challenge.get("nonce", "")
+
+            # Step 2: Perform attestation (example code)
+            # This is a placeholder; actual implementation would go here
+            # For example, compute a hash with the nonce and send it back
+            # attestation = hashlib.sha256(f"{nonce}-{self.miner_id}".encode()).hexdigest()
+            # resp = requests.post(f"{self.node_url}/attest/submit", json={"nonce": nonce, "attestation": attestation}, timeout=15)
+            # if resp.status_code == 200:
+            #     print("  SUCCESS: Attestation completed")
+            #     return True
+            # else:
+            #     print(f"  ERROR: Attestation submission failed ({resp.status_code})")
+            #     return False
+
+        except Exception as e:
+            print(f"  ERROR: Attestation failed with exception: {e}")
+            return False
             print(f"  Got challenge nonce: {nonce[:16]}...")
 
             # Step 2: Build attestation payload
