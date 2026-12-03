@@ -310,6 +310,64 @@ class TestClockDriftDetection:
         assert passed is True, "Valid clock drift should pass"
 
 
+def _clock_fp(clock_data, passed=True):
+    clock = {"data": clock_data}
+    if passed is not None:
+        clock["passed"] = passed
+    return {"checks": {"anti_emulation": VALID_ANTI_EMULATION, "clock_drift": clock}}
+
+
+class TestClockDriftCvEdgeCases:
+    """cv of 0 / missing / non-finite / negative must never satisfy the floor."""
+
+    @pytest.mark.parametrize("cv", [0, 0.0, -0.0, -0.05, 1e-9, 0.00009999])
+    def test_uniform_or_negative_cv_rejected_with_samples(self, cv):
+        passed, reason = validate_fingerprint_data(_clock_fp({"cv": cv, "samples": 100}))
+        assert passed is False
+        assert reason == "timing_too_uniform"
+
+    @pytest.mark.parametrize("data", [
+        {"samples": 100},
+        {"cv": None, "samples": 100},
+        {"cv": "", "samples": 100},
+        {"mean_ns": 1000, "stdev_ns": 0},
+    ])
+    def test_missing_cv_rejected(self, data):
+        passed, reason = validate_fingerprint_data(_clock_fp(data))
+        assert passed is False
+        # No samples and no cv hits the older no-evidence branch first.
+        assert reason in ("timing_too_uniform", "clock_drift_no_evidence")
+
+    def test_zero_cv_without_passed_key_rejected(self):
+        passed, reason = validate_fingerprint_data(
+            _clock_fp({"cv": 0, "samples": 0}, passed=None))
+        assert passed is False
+        assert reason == "timing_too_uniform"
+
+    @pytest.mark.parametrize("cv", [float("nan"), float("inf"), float("-inf"), "abc", True])
+    def test_non_finite_or_non_numeric_cv_rejected(self, cv):
+        passed, reason = validate_fingerprint_data(_clock_fp({"cv": cv, "samples": 100}))
+        assert passed is False
+        assert reason in ("clock_drift_invalid_metric:cv", "timing_too_uniform")
+
+    @pytest.mark.parametrize("samples", [-5, 1, 9, 50.5, None, float("nan")])
+    def test_insane_sample_count_rejected(self, samples):
+        passed, reason = validate_fingerprint_data(_clock_fp({"cv": 0.05, "samples": samples}))
+        assert passed is False
+        assert reason in ("clock_drift_insufficient_samples",
+                          "clock_drift_invalid_metric:samples")
+
+    @pytest.mark.parametrize("data", [
+        {"cv": 0.05, "samples": 200},
+        {"cv": 0.0001, "samples": 10},
+        # Shipped Linux/macOS/Windows/POWER8 clients do not send `samples`.
+        {"mean_ns": 812345, "stdev_ns": 40617, "cv": 0.05, "drift_stdev": 51234},
+    ])
+    def test_realistic_hardware_cv_passes(self, data):
+        passed, reason = validate_fingerprint_data(_clock_fp(data))
+        assert passed is True, reason
+
+
 class TestVintageHardwareTiming:
     """Test vintage hardware-specific timing requirements."""
 
