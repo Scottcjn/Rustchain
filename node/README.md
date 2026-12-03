@@ -20,7 +20,7 @@
   credentials issued privately): requires the issued `RC_P2P_SECRET` and fleet
   `RC_ADMIN_KEY`, and refuses to start without them (fail closed).
 - `/p2p/state`, `/p2p/attestation_state`, `/p2p/peers` (and `/p2p/gossip`) on
-  fleet nodes answer `401 {"error":"unauthorized","message":"valid X-P2P-Key required"}`
+  fleet nodes answer `401 {"error":"unauthorized", ...}`
   to anyone without the fleet secret. That is expected for a sync node -- it is
   not a misconfiguration on your side and there is no key to request for it.
 - DB path env var is `RUSTCHAIN_DB_PATH` (fallback `DB_PATH`), default `./rustchain_v2.db`.
