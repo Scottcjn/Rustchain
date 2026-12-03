@@ -47,15 +47,12 @@ def test_trusted_ip_without_signature_is_rejected():
 def test_former_trusted_peer_ip_still_requires_valid_signature():
     client, auth_manager = make_client()
     body = '{"height":1}'
-    signature, timestamp = auth_manager.generate_signature(body)
+    headers = auth_manager.sign_request("POST", "http://localhost/p2p/blocks", body.encode())
 
     response = client.post(
         "/p2p/blocks",
         data=body,
-        headers={
-            "X-Peer-Signature": signature,
-            "X-Peer-Timestamp": timestamp,
-        },
+        headers=headers,
         environ_overrides={"REMOTE_ADDR": "50.28.86.131"},
     )
 
@@ -65,15 +62,13 @@ def test_former_trusted_peer_ip_still_requires_valid_signature():
 
 def test_former_trusted_peer_ip_with_bad_signature_is_rejected():
     client, auth_manager = make_client()
-    _, timestamp = auth_manager.generate_signature("{}")
+    headers = auth_manager.sign_request("POST", "http://localhost/p2p/blocks", b"{}")
+    headers["X-Peer-Signature"] = "bad-signature"
 
     response = client.post(
         "/p2p/blocks",
         data="{}",
-        headers={
-            "X-Peer-Signature": "bad-signature",
-            "X-Peer-Timestamp": timestamp,
-        },
+        headers=headers,
         environ_overrides={"REMOTE_ADDR": "50.28.86.153"},
     )
 
