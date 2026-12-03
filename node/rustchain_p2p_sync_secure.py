@@ -50,15 +50,27 @@ def address_from_pubkey(public_key_hex: str) -> str:
 # Client and server build the SAME canonical string (canonical_request) from:
 #   scheme tag, HTTP method, target node id (host[:port] the request was sent
 #   to), path, sorted query, sha256(body), timestamp, nonce
-# and HMAC-SHA256 it with a key derived from the shared secret. Headers:
+# and HMAC-SHA256 it with a key derived from RC_P2P_KEY. Headers:
 #   X-Peer-Signature  hex HMAC
 #   X-Peer-Timestamp  unix seconds
 #   X-Peer-Nonce      random, single use
 #   X-Peer-Target     the node id the client signed for
 #
-# The server only accepts a target that is one of its OWN ids (RC_P2P_SELF_URLS,
-# or the Host it was reached on when that is unset), so a signature captured on
-# the way to one node can't be replayed against another.
+# Key: RC_P2P_KEY only. It must NOT be (or be derived from) RC_P2P_SECRET: the
+# gossip layer sends RC_P2P_SECRET verbatim in X-P2P-Key over plain http, so
+# anyone on the peer link already has it, and the derivation below is public.
+#
+# The server only accepts a target that is one of its OWN ids, taken from
+# RC_P2P_SELF_URLS. If that is unset the server refuses every signed request
+# (503): trusting the Host header would let a capture for one node be replayed
+# against another.
+#
+# Nonces are stored in the node's SQLite DB (shared by all gunicorn workers), so
+# a replay that lands on a different worker is still caught.
+#
+# Responses from an authenticated request are signed too (X-Peer-Response-
+# Signature over the request nonce, status, X-P2P-Node-Id and sha256(body)), so
+# the client can tell a peer's block list and node id from an on-path rewrite.
 #
 # Earlier versions signed f"get_blocks:{peer_url}" (client) but verified
 # request.get_data() (server), so every request 401'd; with RC_P2P_KEY unset each
@@ -125,9 +137,25 @@ def canonical_request(method: str, target: str, path: str, query_pairs, body: by
     ]).encode()
 
 
+RESPONSE_SCHEME = "RC-P2P-SYNC-v1-RESP"
+SELF_PEER_TTL_SECONDS = 3600
+
+
+def response_pre_image(nonce: str, status: int, node_id: str, body: bytes) -> bytes:
+    """Pre-image of X-Peer-Response-Signature, bound to the request's nonce."""
+    return "\n".join([
+        RESPONSE_SCHEME,
+        nonce or "",
+        str(int(status)),
+        node_id or "",
+        hashlib.sha256(body or b"").hexdigest(),
+    ]).encode()
+
+
 def _derive_key(secret: str) -> bytes:
-    # Domain separation: the block-sync HMAC key is never the raw shared secret,
-    # so a signature here can't be confused with a gossip-layer HMAC.
+    # Domain separation only: HMAC outputs here can't be confused with
+    # gossip-layer HMACs. This does NOT protect against disclosure of the input
+    # secret (the derivation is public), which is why RC_P2P_SECRET is refused.
     return hmac.new(secret.encode(), b"rustchain/p2p-block-sync/v1", hashlib.sha256).digest()
 
 
@@ -155,44 +183,100 @@ class P2PAuthManager:
     """
     Peer-to-peer request authentication with HMAC signatures.
 
-    Key: RC_P2P_KEY, falling back to RC_P2P_SECRET (the documented fleet P2P
-    secret). If neither is set the manager is NOT configured and fails closed:
-    every verification fails and signing raises P2PAuthNotConfigured. No random
-    per-worker key is ever generated (that made each gunicorn worker disagree
-    with every peer and with its sibling workers).
+    Key: RC_P2P_KEY only. There is deliberately no RC_P2P_SECRET fallback, and
+    an RC_P2P_KEY equal to RC_P2P_SECRET is refused: gossip sends that secret
+    in cleartext on every POST. If no usable key is set the manager is NOT
+    configured and fails closed: every verification fails and signing raises
+    P2PAuthNotConfigured. No random per-worker key is ever generated (that made
+    each gunicorn worker disagree with every peer and its sibling workers).
 
     Rotation: set RC_P2P_KEY_PREVIOUS to the old key while peers move to the new
     one; both are accepted for verification, the current key is used to sign.
 
     Replay: timestamp window (+/-TIMESTAMP_WINDOW_SECONDS) plus a nonce cache.
-    The nonce cache is in-process memory, i.e. per gunicorn worker: a replay
-    that lands on a DIFFERENT worker inside the window is not caught by the
-    cache. The target binding still stops cross-node replay, and a replay can
-    only repeat the exact signed request (same method/path/query/body).
+    With db_path the cache is a table in the node DB, shared by every gunicorn
+    worker (INSERT on a UNIQUE nonce). Without db_path it falls back to
+    in-process memory (tests / standalone use).
     """
 
     MAX_NONCES = 100_000
 
-    def __init__(self, rotation_interval: int = 24*60*60):
+    def __init__(self, rotation_interval: int = 24*60*60, db_path: Optional[str] = None):
         # rotation_interval is accepted for API compatibility; keys come only
         # from configuration and are never rotated to random values.
         self.rotation_interval = rotation_interval
+        self.db_path = db_path
         self._lock = threading.Lock()
         self._nonces: Dict[str, float] = {}
+        self.key_problem = None
         self._load_keys()
+        if db_path:
+            self._init_nonce_table()
         if not self.configured:
             logging.warning(
-                "[P2P] RC_P2P_KEY/RC_P2P_SECRET not set: legacy block-sync auth is "
-                "disabled (all signed P2P requests rejected, sync loop idle)."
+                f"[P2P] {self.key_problem}: legacy block-sync auth is disabled "
+                "(all signed P2P requests rejected, sync loop idle)."
             )
 
     def _load_keys(self):
-        secret = os.environ.get("RC_P2P_KEY") or os.environ.get("RC_P2P_SECRET") or ""
+        secret = os.environ.get("RC_P2P_KEY") or ""
         previous = os.environ.get("RC_P2P_KEY_PREVIOUS") or ""
-        self.key_source = ("RC_P2P_KEY" if os.environ.get("RC_P2P_KEY")
-                           else "RC_P2P_SECRET" if secret else None)
+        gossip_secret = os.environ.get("RC_P2P_SECRET") or ""
+        self.key_problem = None
+        if not secret:
+            self.key_problem = "RC_P2P_KEY not set"
+        elif gossip_secret and hmac.compare_digest(secret, gossip_secret):
+            # Never log the value, only that the two match.
+            self.key_problem = ("RC_P2P_KEY equals RC_P2P_SECRET (sent in cleartext by "
+                                "gossip); set a distinct RC_P2P_KEY")
+            secret = ""
+        if previous and gossip_secret and hmac.compare_digest(previous, gossip_secret):
+            previous = ""
+        self.key_source = "RC_P2P_KEY" if secret else None
         self._current_key = _derive_key(secret) if secret else None
         self._previous_key = _derive_key(previous) if previous else None
+
+    def _init_nonce_table(self):
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS p2p_sync_nonces (
+                    nonce TEXT PRIMARY KEY,
+                    expires_at REAL NOT NULL
+                )
+            """)
+            conn.commit()
+
+    def _remember_nonce(self, nonce: str, now: float) -> Optional[str]:
+        """Record a nonce once. Returns None on success, else a reject reason."""
+        expires = now + 2 * TIMESTAMP_WINDOW_SECONDS
+        if self.db_path:
+            try:
+                with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+                    conn.execute("DELETE FROM p2p_sync_nonces WHERE expires_at < ?", (now,))
+                    count = conn.execute("SELECT COUNT(*) FROM p2p_sync_nonces").fetchone()[0]
+                    if count >= self.MAX_NONCES:
+                        conn.commit()
+                        logging.warning("[P2P] nonce cache full; rejecting signed request")
+                        return "nonce_cache_full"
+                    conn.execute("INSERT INTO p2p_sync_nonces (nonce, expires_at) VALUES (?, ?)",
+                                 (nonce, expires))
+                    conn.commit()
+                return None
+            except sqlite3.IntegrityError:
+                return "replayed_nonce"
+            except sqlite3.Error as e:
+                logging.error(f"[P2P] nonce store unavailable, rejecting signed request: {e}")
+                return "nonce_store_error"
+        with self._lock:
+            for n in [n for n, exp in self._nonces.items() if exp < now]:
+                del self._nonces[n]
+            if nonce in self._nonces:
+                return "replayed_nonce"
+            if len(self._nonces) >= self.MAX_NONCES:
+                logging.warning("[P2P] nonce cache full; rejecting signed request")
+                return "nonce_cache_full"
+            self._nonces[nonce] = expires
+        return None
 
     def _rotate_keys(self):
         """Re-read configured keys (no random fallback)."""
@@ -208,7 +292,7 @@ class P2PAuthManager:
     def sign_request(self, method: str, url: str, body: bytes = b"") -> Dict[str, str]:
         """Return auth headers for an outgoing request to `url`."""
         if not self.configured:
-            raise P2PAuthNotConfigured("no RC_P2P_KEY/RC_P2P_SECRET configured")
+            raise P2PAuthNotConfigured(self.key_problem or "RC_P2P_KEY not configured")
         parts = urlsplit(url)
         target = normalize_node_id(url)
         timestamp = str(int(time.time()))
@@ -250,16 +334,24 @@ class P2PAuthManager:
 
         # Record the nonce only after the signature checks out, so unsigned junk
         # can't fill the cache.
-        with self._lock:
-            for n in [n for n, exp in self._nonces.items() if exp < now]:
-                del self._nonces[n]
-            if nonce in self._nonces:
-                return False, "replayed_nonce"
-            if len(self._nonces) >= self.MAX_NONCES:
-                logging.warning("[P2P] nonce cache full; rejecting signed request")
-                return False, "nonce_cache_full"
-            self._nonces[nonce] = now + 2 * TIMESTAMP_WINDOW_SECONDS
+        problem = self._remember_nonce(nonce, now)
+        if problem:
+            return False, problem
         return True, "ok"
+
+    def sign_response(self, nonce: str, status: int, node_id: str, body: bytes) -> str:
+        return self._sign(self._current_key, response_pre_image(nonce, status, node_id, body))
+
+    def verify_response(self, nonce: str, status: int, node_id: str, body: bytes,
+                        signature: Optional[str]) -> bool:
+        if not self.configured or not signature:
+            return False
+        signature = signature.strip().lower()
+        if not _SIG_RE.match(signature):
+            return False
+        pre_image = response_pre_image(nonce, status, node_id, body)
+        return any(key is not None and hmac.compare_digest(signature, self._sign(key, pre_image))
+                   for key in (self._current_key, self._previous_key))
 
 
 # ============================================================================
@@ -498,7 +590,7 @@ class SecurePeerManager:
         self.lock = threading.RLock()
 
         # Security components
-        self.auth_manager = P2PAuthManager()
+        self.auth_manager = P2PAuthManager(db_path=db_path)
         self.rate_limiter = RateLimiter()
         self.block_validator = BlockValidator()
         self.sybil_protection = SybilProtection()
@@ -617,15 +709,25 @@ class SecureBlockSync:
         self.warn_interval = 600  # seconds between repeated non-ok warnings
         self.running = False
         self.local_fingerprint = local_node_fingerprint()
-        self._self_peers = set()      # peers detected as this node at runtime
+        self._self_peers = {}         # {peer_url: expires_ts} detected as this node
+        self._next_height = {}        # {peer_url: next slot to request}
+        self.batch_limit = 100
         self._peer_failures = {}      # {peer_url: (consecutive_failures, next_try_ts)}
         self._last_warn = {}          # {(peer_url, status): (last_ts, suppressed)}
         self._stop_event = threading.Event()
         self._sync_thread = None
 
     def start(self):
-        """Start background sync thread"""
+        """Start background sync thread.
+
+        Honours the opt-in here (not only in the caller), so a node whose main
+        file still has the old auto-start gate can't start polling by accident.
+        """
         if self.running:
+            return
+        allowed, reason = block_sync_autostart_decision(self.peer_manager.auth_manager)
+        if not allowed:
+            logging.info(f"[P2P] block sync not started: {reason}")
             return
         self.running = True
         self._stop_event.clear()
@@ -669,7 +771,10 @@ class SecureBlockSync:
         self._last_warn[key] = (now, 0)
 
     def _should_poll(self, peer_url: str, now: float) -> bool:
-        if peer_url in self._self_peers or self.peer_manager.is_self(peer_url):
+        if self._self_peers.get(peer_url, 0) > now:
+            return False
+        self._self_peers.pop(peer_url, None)
+        if self.peer_manager.is_self(peer_url):
             return False
         if peer_url in self.peer_manager.sybil_protection.banned_peers:
             return False
@@ -691,25 +796,40 @@ class SecureBlockSync:
                 if not self.peer_manager.rate_limiter.check_rate_limit(peer_url, '/p2p/blocks'):
                     continue
 
-                url = f"{peer_url.rstrip('/')}/p2p/blocks"
-                response = requests.get(
-                    url,
-                    headers=auth.sign_request("GET", url),
-                    timeout=10
-                )
-
-                if response.headers.get("X-P2P-Node-Id") == self.local_fingerprint:
-                    self._self_peers.add(peer_url)
-                    logging.info(f"[P2P] {peer_url} is this node; skipping it for block sync")
-                    continue
+                start = self._next_height.get(peer_url, 0)
+                url = f"{peer_url.rstrip('/')}/p2p/blocks?start={start}&limit={self.batch_limit}"
+                headers = auth.sign_request("GET", url)
+                response = requests.get(url, headers=headers, timeout=10)
 
                 if not response.ok:
                     self._warn_non_ok(peer_url, response.status_code)
                     self._record_failure(peer_url)
                     continue
 
+                # Only trust a response signed by a holder of the key and bound
+                # to the nonce we just sent (plain http: anyone on path could
+                # rewrite the block list or echo our node id).
+                node_id = response.headers.get("X-P2P-Node-Id", "")
+                if not auth.verify_response(headers["X-Peer-Nonce"], response.status_code,
+                                            node_id, response.content,
+                                            response.headers.get("X-Peer-Response-Signature")):
+                    self._warn_non_ok(peer_url, "unsigned_or_bad_response_signature")
+                    self._record_failure(peer_url)
+                    continue
+
+                if node_id == self.local_fingerprint:
+                    self._self_peers[peer_url] = time.time() + SELF_PEER_TTL_SECONDS
+                    logging.info(f"[P2P] {peer_url} is this node; skipping it for block sync")
+                    continue
+
                 self._peer_failures.pop(peer_url, None)
                 blocks = response.json().get('blocks', [])
+
+                indexes = [b.get('block_index') for b in blocks if isinstance(b, dict)]
+                indexes = [i for i in indexes if isinstance(i, int) and not isinstance(i, bool)]
+                if indexes:
+                    # Don't re-request the same window every cycle.
+                    self._next_height[peer_url] = max(start, max(indexes) + 1)
 
                 for block_data in blocks:
                     # Validate block before applying
@@ -731,10 +851,12 @@ class SecureBlockSync:
 
     def _apply_block(self, block_data: Dict):
         """Apply validated block to local chain"""
-        # NOT IMPLEMENTED: this only logs. Block sync therefore ingests nothing,
-        # which is why block_sync_autostart_decision() requires an explicit
-        # opt-in. Implementation depends on your blockchain schema
-        logging.info(f"Applied block {block_data.get('block_index')} from peer")
+        # NOT IMPLEMENTED: nothing is written. Block sync therefore ingests
+        # nothing, which is why block_sync_autostart_decision() requires an
+        # explicit opt-in. Implementation depends on your blockchain schema.
+        # Deliberately not "Applied ..." at INFO: that claimed work never done.
+        logging.debug(f"[P2P] block {block_data.get('block_index')} validated but not "
+                      "applied (block application not implemented)")
 
     def get_blocks_for_sync(self, start_height, limit=100):
         """Get RustChain headers formatted as validator-compatible block records."""
@@ -790,18 +912,27 @@ def create_p2p_auth_middleware(auth_manager: P2PAuthManager):
     """Create Flask middleware for P2P authentication"""
     node_fingerprint = local_node_fingerprint()
 
-    def _tag(resp, status=None):
-        # Let a peer that is actually this node recognise itself (see sync loop).
+    def _signed(resp, nonce):
+        # Only authenticated responses carry the node id (lets a peer that is
+        # actually this node recognise itself) and a response signature.
         from flask import make_response
-        resp = make_response(resp if status is None else (resp, status))
+        resp = make_response(resp)
         resp.headers["X-P2P-Node-Id"] = node_fingerprint
+        resp.headers["X-Peer-Response-Signature"] = auth_manager.sign_response(
+            nonce, resp.status_code, node_fingerprint, resp.get_data())
         return resp
 
     def require_peer_auth(f: Callable) -> Callable:
         @wraps(f)
         def decorated(*args, **kwargs):
             if not auth_manager.configured:
-                return _tag(jsonify({'error': 'P2P authentication not configured on this node'}), 503)
+                return jsonify({'error': 'P2P authentication not configured on this node'}), 503
+            allowed = configured_self_ids()
+            if not allowed:
+                # Fail closed: without RC_P2P_SELF_URLS the only target we could
+                # check against is the client-controlled Host header.
+                return jsonify({'error': 'P2P authentication not configured on this node '
+                                         '(RC_P2P_SELF_URLS unset)'}), 503
 
             signature = request.headers.get('X-Peer-Signature')
             timestamp = request.headers.get('X-Peer-Timestamp')
@@ -809,9 +940,8 @@ def create_p2p_auth_middleware(auth_manager: P2PAuthManager):
             target = request.headers.get('X-Peer-Target')
 
             if not signature or not timestamp or not nonce or not target:
-                return _tag(jsonify({'error': 'Missing authentication headers'}), 401)
+                return jsonify({'error': 'Missing authentication headers'}), 401
 
-            allowed = configured_self_ids() or {normalize_node_id(request.host)}
             ok, reason = auth_manager.verify_request(
                 method=request.method,
                 target=target,
@@ -825,9 +955,9 @@ def create_p2p_auth_middleware(auth_manager: P2PAuthManager):
             )
             if not ok:
                 logging.info(f"[P2P] rejected signed request from {request.remote_addr}: {reason}")
-                return _tag(jsonify({'error': 'Invalid signature'}), 401)
+                return jsonify({'error': 'Invalid signature'}), 401
 
-            return _tag(f(*args, **kwargs))
+            return _signed(f(*args, **kwargs), nonce)
 
         return decorated
 
@@ -846,7 +976,7 @@ def block_sync_autostart_decision(auth_manager: P2PAuthManager) -> tuple:
     if os.environ.get("RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC") != "1":
         return False, "not enabled (opt in with RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC=1)"
     if not auth_manager.configured:
-        return False, "no RC_P2P_KEY/RC_P2P_SECRET configured"
+        return False, auth_manager.key_problem or "RC_P2P_KEY not configured"
     return True, "enabled"
 
 

@@ -7,11 +7,10 @@ sorted query, body hash, timestamp and nonce. Tampering with any of those,
 replaying, or running without a configured key must fail.
 """
 import importlib.util
+import json
 import logging
-import os
 import sqlite3
 import sys
-import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,6 +36,8 @@ def _env(monkeypatch):
                 "RUSTCHAIN_DISABLE_P2P_AUTO_START", "RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("RC_P2P_KEY", DUMMY_KEY)
+    # The server's own ids; required, Host is never trusted as the target.
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "http://node-a.example:8099,https://node-a.example")
 
 
 def make_server(auth=None):
@@ -109,14 +110,53 @@ def test_https_default_port_target_matches_host_without_port():
     assert resp.status_code == 200, resp.get_json()
 
 
-def test_rc_p2p_secret_fallback(monkeypatch):
+def test_gossip_secret_is_not_a_fallback(monkeypatch):
+    # RC_P2P_SECRET crosses the wire in cleartext (gossip X-P2P-Key), so it
+    # must never be usable as, or to derive, the block-sync key.
     monkeypatch.delenv("RC_P2P_KEY")
     monkeypatch.setenv("RC_P2P_SECRET", "unit-test-dummy-fleet-secret")
-    client, auth = make_server()
-    assert auth.configured and auth.key_source == "RC_P2P_SECRET"
+    auth = p2p.P2PAuthManager()
+    assert not auth.configured and auth.key_source is None
+    with pytest.raises(p2p.P2PAuthNotConfigured):
+        auth.sign_request("GET", f"{NODE}/p2p/blocks")
+
+
+def test_sniffed_gossip_secret_cannot_mint_signatures(monkeypatch):
+    # Attacker knows RC_P2P_SECRET (sniffed from gossip) and the public
+    # derivation; the server keyed with a distinct RC_P2P_KEY rejects it.
+    monkeypatch.setenv("RC_P2P_SECRET", "unit-test-dummy-fleet-secret")
+    client, _ = make_server()
+    monkeypatch.setenv("RC_P2P_KEY", "unit-test-dummy-fleet-secret")
+    monkeypatch.delenv("RC_P2P_SECRET")
+    attacker = p2p.P2PAuthManager()
+    url = f"{NODE}/p2p/add_peer"
+    body = b'{"peer_url": "https://evil.example"}'
+    resp = send(client, "POST", url, attacker.sign_request("POST", url, body), body)
+    assert resp.status_code == 401
+
+
+def test_key_equal_to_gossip_secret_refused(monkeypatch, caplog):
+    monkeypatch.setenv("RC_P2P_KEY", "unit-test-same-dummy-value")
+    monkeypatch.setenv("RC_P2P_SECRET", "unit-test-same-dummy-value")
+    with caplog.at_level(logging.WARNING):
+        auth = p2p.P2PAuthManager()
+    assert not auth.configured
+    assert "equals RC_P2P_SECRET" in auth.key_problem
+    # The value itself is never logged.
+    assert not any("unit-test-same-dummy-value" in r.getMessage() for r in caplog.records)
+    monkeypatch.setenv("RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC", "1")
+    start, reason = p2p.block_sync_autostart_decision(auth)
+    assert start is False and "RC_P2P_SECRET" in reason
+
+
+def test_previous_key_equal_to_gossip_secret_ignored(monkeypatch):
+    old_signer = p2p.P2PAuthManager()  # signs with DUMMY_KEY
+    monkeypatch.setenv("RC_P2P_KEY", "unit-test-new-dummy-key")
+    monkeypatch.setenv("RC_P2P_KEY_PREVIOUS", DUMMY_KEY)
+    monkeypatch.setenv("RC_P2P_SECRET", DUMMY_KEY)
+    client, _ = make_server()
     url = f"{NODE}/p2p/blocks"
-    resp = send(client, "GET", url, p2p.P2PAuthManager().sign_request("GET", url))
-    assert resp.status_code == 200
+    assert send(client, "GET", url, old_signer.sign_request("GET", url)).status_code == 401
 
 
 def test_previous_key_accepted_during_rotation(monkeypatch):
@@ -128,11 +168,30 @@ def test_previous_key_accepted_during_rotation(monkeypatch):
     assert send(client, "GET", url, old_signer.sign_request("GET", url)).status_code == 200
 
 
-def test_response_carries_node_fingerprint():
+def test_unauthenticated_responses_do_not_leak_node_fingerprint():
     client, _ = make_server()
     resp = send(client, "GET", f"{NODE}/p2p/blocks", {})
     assert resp.status_code == 401
-    assert resp.headers["X-P2P-Node-Id"] == p2p.local_node_fingerprint()
+    assert "X-P2P-Node-Id" not in resp.headers
+    assert "X-Peer-Response-Signature" not in resp.headers
+
+
+def test_authenticated_response_is_signed_and_bound_to_nonce():
+    client, auth = make_server()
+    url = f"{NODE}/p2p/blocks"
+    headers = auth.sign_request("GET", url)
+    resp = send(client, "GET", url, headers)
+    assert resp.status_code == 200
+    node_id = resp.headers["X-P2P-Node-Id"]
+    assert node_id == p2p.local_node_fingerprint()
+    sig = resp.headers["X-Peer-Response-Signature"]
+    body = resp.get_data()
+    assert auth.verify_response(headers["X-Peer-Nonce"], 200, node_id, body, sig)
+    # Any change to body, status, node id or nonce breaks it.
+    assert not auth.verify_response(headers["X-Peer-Nonce"], 200, node_id, body + b" ", sig)
+    assert not auth.verify_response(headers["X-Peer-Nonce"], 201, node_id, body, sig)
+    assert not auth.verify_response(headers["X-Peer-Nonce"], 200, "other", body, sig)
+    assert not auth.verify_response("f" * 32, 200, node_id, body, sig)
 
 
 # --------------------------------------------------------------------------
@@ -199,16 +258,18 @@ def test_tampered_nonce_rejected():
     assert send(client, "GET", f"{NODE}/p2p/blocks?start=1", headers).status_code == 401
 
 
-def test_tampered_target_header_rejected():
+def test_tampered_target_header_rejected(monkeypatch):
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "http://node-b.example:8099")
     client, _ = make_server()
     headers = _signed()
     headers["X-Peer-Target"] = "node-b.example:8099"
-    # Sent to node-b, so the Host check passes but the signature is for node-a.
+    # node-b is an allowed target, but the signature is for node-a.
     resp = send(client, "GET", "http://node-b.example:8099/p2p/blocks?start=1", headers)
     assert resp.status_code == 401
 
 
-def test_signature_for_one_node_replayed_to_another_rejected():
+def test_signature_for_one_node_replayed_to_another_rejected(monkeypatch):
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "http://node-b.example:8099")
     client, _ = make_server()
     headers = _signed()  # signed for node-a
     resp = send(client, "GET", "http://node-b.example:8099/p2p/blocks?start=1", headers)
@@ -223,6 +284,18 @@ def test_cross_node_replay_with_forged_host_rejected_when_self_urls_set(monkeypa
     headers = _signed()
     resp = send(client, "GET", f"{NODE}/p2p/blocks?start=1", headers)
     assert resp.status_code == 401
+
+
+def test_without_self_urls_server_fails_closed(monkeypatch):
+    # Without RC_P2P_SELF_URLS the only target to check is the client's Host
+    # header, which a replayer controls. Refuse instead of trusting it.
+    monkeypatch.delenv("RC_P2P_SELF_URLS")
+    client, _ = make_server()
+    url = f"{NODE}/p2p/add_peer"
+    body = b'{"peer_url": "https://peer.example"}'
+    resp = send(client, "POST", url, _signed("POST", url, body), body)
+    assert resp.status_code == 503
+    assert "X-P2P-Node-Id" not in resp.headers
 
 
 def test_self_urls_accept_any_listed_alias(monkeypatch):
@@ -269,6 +342,19 @@ def test_replay_rejected():
     headers = _signed(url=url)
     assert send(client, "GET", url, headers).status_code == 200
     assert send(client, "GET", url, headers).status_code == 401
+
+
+def test_replay_across_workers_sharing_the_db_rejected(tmp_path):
+    # Two gunicorn workers = two managers, same node DB.
+    db = str(tmp_path / "node.db")
+    worker1, _ = make_server(p2p.P2PAuthManager(db_path=db))
+    worker2, _ = make_server(p2p.P2PAuthManager(db_path=db))
+    url = f"{NODE}/p2p/add_peer"
+    body = b'{"peer_url": "https://peer.example"}'
+    headers = _signed("POST", url, body)
+    assert send(worker1, "POST", url, headers, body).status_code == 200
+    assert send(worker2, "POST", url, headers, body).status_code == 401
+    assert send(worker1, "POST", url, headers, body).status_code == 401
 
 
 def test_invalid_signature_does_not_burn_nonce():
@@ -320,14 +406,16 @@ def test_sync_loop_idle_without_key(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------
 
 class _Resp:
-    def __init__(self, status, headers=None, body=None):
+    def __init__(self, status, headers=None, body=None, sign=True):
         self.status_code = status
         self.ok = status < 400
-        self.headers = headers or {}
+        self.headers = dict(headers or {})
         self._body = body or {"blocks": []}
+        self.content = json.dumps(self._body).encode()
+        self.sign = sign
 
     def json(self):
-        return self._body
+        return json.loads(self.content)
 
 
 def _sync_rig(monkeypatch, tmp_path, peers, respond=None):
@@ -338,10 +426,18 @@ def _sync_rig(monkeypatch, tmp_path, peers, respond=None):
         for url in peers:
             conn.execute("INSERT INTO peers (peer_url, is_active, is_banned) VALUES (?, 1, 0)", (url,))
     calls = []
+    sync.requested_urls = []
+    peer_auth = p2p.P2PAuthManager()  # a peer holding the same RC_P2P_KEY
 
     def fake_get(url, headers=None, timeout=None):
-        calls.append(url)
-        return respond(url) if respond else _Resp(200)
+        sync.requested_urls.append(url)
+        calls.append(url.split("?", 1)[0])
+        resp = respond(url) if respond else _Resp(200)
+        if resp.ok and resp.sign:
+            node_id = resp.headers.setdefault("X-P2P-Node-Id", "remote-peer-node")
+            resp.headers["X-Peer-Response-Signature"] = peer_auth.sign_response(
+                headers["X-Peer-Nonce"], resp.status_code, node_id, resp.content)
+        return resp
 
     monkeypatch.setattr(p2p.requests, "get", fake_get)
     return sync, calls, manager
@@ -357,9 +453,11 @@ def test_self_peer_from_config_and_loopback_skipped(monkeypatch, tmp_path):
 
 
 def test_self_peer_detected_by_node_fingerprint(monkeypatch, tmp_path):
+    monkeypatch.delenv("RC_P2P_SELF_URLS")
+
     def respond(url):
         if "node-a" in url:
-            return _Resp(401, {"X-P2P-Node-Id": p2p.local_node_fingerprint()})
+            return _Resp(200, {"X-P2P-Node-Id": p2p.local_node_fingerprint()})
         return _Resp(200)
 
     sync, calls, _ = _sync_rig(monkeypatch, tmp_path,
@@ -371,6 +469,76 @@ def test_self_peer_detected_by_node_fingerprint(monkeypatch, tmp_path):
     sync._peer_failures.clear()
     sync.sync_from_peers()
     assert calls == ["http://peer.example:8099/p2p/blocks"]
+
+    # The self mark expires rather than lasting until restart.
+    sync._self_peers["http://node-a.example:8099"] = time.time() - 1
+    calls.clear()
+    sync.sync_from_peers()
+    assert "http://node-a.example:8099/p2p/blocks" in calls
+
+
+@pytest.mark.parametrize("resp", [
+    _Resp(401, {"X-P2P-Node-Id": p2p.local_node_fingerprint()}),
+    _Resp(200, {"X-P2P-Node-Id": p2p.local_node_fingerprint()}, sign=False),
+])
+def test_forged_self_id_does_not_silence_a_peer(monkeypatch, tmp_path, resp):
+    # An on-path attacker echoing our fingerprint (on an error, or on an
+    # unsigned 200) must not get the peer marked as "this node".
+    monkeypatch.delenv("RC_P2P_SELF_URLS")
+    peer = "http://peer.example:8099"
+    sync, _, _ = _sync_rig(monkeypatch, tmp_path, peers=[peer], respond=lambda u: resp)
+    sync.sync_from_peers()
+    assert peer not in sync._self_peers
+    assert peer in sync._peer_failures  # treated as a failure, retried later
+
+
+def test_unsigned_response_blocks_are_not_processed(monkeypatch, tmp_path):
+    peer = "http://peer.example:8099"
+    block = {"block_index": 7, "hash": "x"}
+    sync, _, manager = _sync_rig(
+        monkeypatch, tmp_path, peers=[peer],
+        respond=lambda u: _Resp(200, body={"blocks": [block]}, sign=False))
+    seen = []
+    monkeypatch.setattr(p2p.BlockValidator, "validate_block",
+                        lambda self, b: seen.append(b) or (True, None))
+    sync.sync_from_peers()
+    assert seen == []
+    assert peer not in manager.sybil_protection.peer_reputation
+
+
+def test_sync_requests_from_last_seen_height(monkeypatch, tmp_path):
+    peer = "http://peer.example:8099"
+    blocks = [{"block_index": i} for i in (10, 11, 12)]
+    sync, _, _ = _sync_rig(monkeypatch, tmp_path, peers=[peer],
+                           respond=lambda u: _Resp(200, body={"blocks": blocks}))
+    monkeypatch.setattr(p2p.BlockValidator, "validate_block", lambda self, b: (True, None))
+    sync.sync_from_peers()
+    sync.sync_from_peers()
+    assert sync.requested_urls == [f"{peer}/p2p/blocks?start=0&limit=100",
+                                   f"{peer}/p2p/blocks?start=13&limit=100"]
+
+
+def test_stub_apply_does_not_claim_blocks_were_applied(caplog, tmp_path):
+    manager = p2p.SecurePeerManager(db_path=str(tmp_path / "p.db"), local_host="0.0.0.0")
+    sync = p2p.SecureBlockSync(manager, db_path=str(tmp_path / "p.db"))
+    with caplog.at_level(logging.INFO):
+        sync._apply_block({"block_index": 5})
+    assert not any("Applied" in r.getMessage() for r in caplog.records)
+
+
+def test_start_honours_opt_in_even_if_caller_does_not(monkeypatch, tmp_path):
+    # A drifted main file may call block_sync.start() whenever DISABLE != 1.
+    manager = p2p.SecurePeerManager(db_path=str(tmp_path / "p.db"), local_host="0.0.0.0")
+    sync = p2p.SecureBlockSync(manager, db_path=str(tmp_path / "p.db"))
+    monkeypatch.setattr(sync, "sync_from_peers", lambda: None)
+    sync.start()
+    assert not sync.running
+    monkeypatch.setenv("RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC", "1")
+    sync.start()
+    try:
+        assert sync.running
+    finally:
+        sync.stop()
 
 
 def test_dead_peer_backs_off_and_banned_peer_skipped(monkeypatch, tmp_path):

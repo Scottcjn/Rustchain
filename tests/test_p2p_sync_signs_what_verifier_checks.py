@@ -40,6 +40,7 @@ class _Resp:
         self.status_code = flask_response.status_code
         self.ok = flask_response.status_code < 400
         self._json = flask_response.get_json()
+        self.content = flask_response.get_data()
 
     def json(self):
         return self._json
@@ -79,8 +80,14 @@ def rig(monkeypatch):
     def fake_get(url, headers=None, timeout=None):
         # Address the request to the peer's host, as the real network would.
         parts = urlsplit(url)
-        resp = client.get(parts.path, base_url=f"{parts.scheme}://{parts.netloc}",
-                          headers=headers or {})
+        # The remote only accepts requests addressed to its configured own
+        # ids; set them for the remote's side of the call only (both "nodes"
+        # share this process's environment).
+        with monkeypatch.context() as m:
+            m.setenv("RC_P2P_SELF_URLS", PEER_URL)
+            resp = client.get(parts.path, query_string=parts.query,
+                              base_url=f"{parts.scheme}://{parts.netloc}",
+                              headers=headers or {})
         seen.append(resp.status_code)
         return _Resp(resp)
 
