@@ -554,6 +554,13 @@ def _attest_metric_is_valid(value):
     return math.isfinite(coerced)
 
 
+# Clock-drift floor: real oscillators show cv well above this (miners report
+# ~0.01-0.2); anything at or below it, including exactly 0, is synthetic.
+CLOCK_DRIFT_MIN_CV = 0.0001
+# Minimum reported clock-drift sample count. Shipped clients use 200.
+CLOCK_DRIFT_MIN_SAMPLES = 10
+
+
 FINGERPRINT_METRIC_PATHS = (
     ("clock_drift", "cv"),
     ("clock_drift", "samples"),
@@ -5219,8 +5226,25 @@ def validate_fingerprint_data(
             print(f"[FINGERPRINT] REJECT: clock_drift claims pass but no samples/cv")
             return False, "clock_drift_no_evidence"
 
-        if cv < 0.0001 and cv != 0:
-            return False, "timing_too_uniform"
+        # cv == 0 is perfectly uniform timing, the strongest VM/emulator
+        # signal, so it must not be exempt from the floor. A missing, null or
+        # empty cv is treated the same way: no measured variance is not
+        # evidence of real hardware. Only the pre-RDTSC 386/486 path, which
+        # declares clock_drift as not passed, is allowed to omit it.
+        tscless_unmeasured = (
+            claimed_arch_lower in {"386", "486"}
+            and clock_check.get("passed") is not True
+        )
+        if not tscless_unmeasured:
+            cv_measured = _attest_metric_float(clock_data.get("cv"), default=None)
+            if cv_measured is None or not cv_measured >= CLOCK_DRIFT_MIN_CV:
+                return False, "timing_too_uniform"
+            # Older clients omit `samples`; when it is reported it must be a
+            # whole number large enough to estimate a variance from.
+            if "samples" in clock_data:
+                n = _attest_metric_float(clock_data.get("samples"), default=None)
+                if n is None or n != int(n) or n < CLOCK_DRIFT_MIN_SAMPLES:
+                    return False, "clock_drift_insufficient_samples"
 
         if (
             clock_check.get("passed") == False
