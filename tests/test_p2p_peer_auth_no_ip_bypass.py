@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from flask import Flask, jsonify
 
 
@@ -16,6 +17,12 @@ spec = importlib.util.spec_from_file_location("rustchain_p2p_sync_secure", MODUL
 p2p = importlib.util.module_from_spec(spec)
 sys.modules["rustchain_p2p_sync_secure"] = p2p
 spec.loader.exec_module(p2p)
+
+
+@pytest.fixture(autouse=True)
+def _self_urls(monkeypatch):
+    # The server only accepts signatures addressed to its configured own ids.
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "http://localhost")
 
 
 def make_client():
