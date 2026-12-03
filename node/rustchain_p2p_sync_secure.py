@@ -23,11 +23,14 @@ import json
 import threading
 import hmac
 import hashlib
+import re
 import secrets
+import socket
 from contextlib import closing
 from datetime import datetime
 from typing import List, Dict, Optional, Callable
 from functools import wraps
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from flask import request, jsonify
 import logging
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -40,80 +43,223 @@ def address_from_pubkey(public_key_hex: str) -> str:
 # ============================================================================
 # SECURITY: AUTHENTICATION & AUTHORIZATION
 # ============================================================================
+#
+# Request signing scheme "RC-P2P-SYNC-v1" (legacy block-sync endpoints:
+# /p2p/blocks, /p2p/ping, /p2p/add_peer).
+#
+# Client and server build the SAME canonical string (canonical_request) from:
+#   scheme tag, HTTP method, target node id (host[:port] the request was sent
+#   to), path, sorted query, sha256(body), timestamp, nonce
+# and HMAC-SHA256 it with a key derived from the shared secret. Headers:
+#   X-Peer-Signature  hex HMAC
+#   X-Peer-Timestamp  unix seconds
+#   X-Peer-Nonce      random, single use
+#   X-Peer-Target     the node id the client signed for
+#
+# The server only accepts a target that is one of its OWN ids (RC_P2P_SELF_URLS,
+# or the Host it was reached on when that is unset), so a signature captured on
+# the way to one node can't be replayed against another.
+#
+# Earlier versions signed f"get_blocks:{peer_url}" (client) but verified
+# request.get_data() (server), so every request 401'd; with RC_P2P_KEY unset each
+# gunicorn worker also minted its own random key. Nothing could ever have
+# authenticated under the old scheme, so no compatibility window is needed.
+
+SIGNATURE_SCHEME = "RC-P2P-SYNC-v1"
+TIMESTAMP_WINDOW_SECONDS = 300
+_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
+
+
+class P2PAuthNotConfigured(RuntimeError):
+    """Raised when signing is attempted without a configured shared key."""
+
+
+def normalize_node_id(value: str) -> str:
+    """Normalize a URL or host[:port] to a lowercase host[:port] node id.
+
+    Default ports (80/443) are dropped so "https://h" and "h:443" agree.
+    """
+    value = (value or "").strip()
+    if not value:
+        return ""
+    netloc = urlsplit(value if "://" in value else f"//{value}").netloc
+    netloc = netloc.rsplit("@", 1)[-1].lower()
+    for default_port in (":80", ":443"):
+        if netloc.endswith(default_port):
+            netloc = netloc[: -len(default_port)]
+    return netloc
+
+
+def _node_id_host(node_id: str) -> str:
+    if node_id.startswith("["):
+        return node_id.split("]", 1)[0] + "]"
+    return node_id.rsplit(":", 1)[0] if node_id.count(":") == 1 else node_id
+
+
+def configured_self_ids() -> set:
+    """Node ids this node is reachable as (RC_P2P_SELF_URLS, comma separated)."""
+    raw = os.environ.get("RC_P2P_SELF_URLS", "")
+    return {nid for nid in (normalize_node_id(p) for p in raw.split(",")) if nid}
+
+
+def _canonical_query(pairs) -> str:
+    return urlencode(sorted((str(k), str(v)) for k, v in pairs), quote_via=quote, safe="")
+
+
+def canonical_request(method: str, target: str, path: str, query_pairs, body: bytes,
+                      timestamp: str, nonce: str) -> bytes:
+    """The exact pre-image signed by the client and verified by the server."""
+    if isinstance(body, str):
+        body = body.encode()
+    return "\n".join([
+        SIGNATURE_SCHEME,
+        method.upper(),
+        normalize_node_id(target),
+        unquote(path or "/") or "/",
+        _canonical_query(query_pairs),
+        hashlib.sha256(body or b"").hexdigest(),
+        str(timestamp),
+        nonce,
+    ]).encode()
+
+
+def _derive_key(secret: str) -> bytes:
+    # Domain separation: the block-sync HMAC key is never the raw shared secret,
+    # so a signature here can't be confused with a gossip-layer HMAC.
+    return hmac.new(secret.encode(), b"rustchain/p2p-block-sync/v1", hashlib.sha256).digest()
+
+
+def local_node_fingerprint() -> str:
+    """Stable, non-secret id for this machine, shared by all gunicorn workers.
+
+    Lets the sync loop recognise its own node when the peers table lists this
+    node's public URL.
+    """
+    source = ""
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path) as fh:
+                source = fh.read().strip()
+            if source:
+                break
+        except OSError:
+            continue
+    if not source:
+        source = socket.gethostname()
+    return hashlib.sha256(f"rustchain-p2p-node:{source}".encode()).hexdigest()[:24]
+
 
 class P2PAuthManager:
     """
-    Peer-to-peer authentication with HMAC signatures
-    - Automatic key rotation every 24 hours
-    - Timestamp-based replay attack prevention
-    - Dual-key support for graceful rotation
+    Peer-to-peer request authentication with HMAC signatures.
+
+    Key: RC_P2P_KEY, falling back to RC_P2P_SECRET (the documented fleet P2P
+    secret). If neither is set the manager is NOT configured and fails closed:
+    every verification fails and signing raises P2PAuthNotConfigured. No random
+    per-worker key is ever generated (that made each gunicorn worker disagree
+    with every peer and with its sibling workers).
+
+    Rotation: set RC_P2P_KEY_PREVIOUS to the old key while peers move to the new
+    one; both are accepted for verification, the current key is used to sign.
+
+    Replay: timestamp window (+/-TIMESTAMP_WINDOW_SECONDS) plus a nonce cache.
+    The nonce cache is in-process memory, i.e. per gunicorn worker: a replay
+    that lands on a DIFFERENT worker inside the window is not caught by the
+    cache. The target binding still stops cross-node replay, and a replay can
+    only repeat the exact signed request (same method/path/query/body).
     """
 
+    MAX_NONCES = 100_000
+
     def __init__(self, rotation_interval: int = 24*60*60):
-        self._current_key = os.environ.get("RC_P2P_KEY", secrets.token_hex(32))
-        self._previous_key = None
+        # rotation_interval is accepted for API compatibility; keys come only
+        # from configuration and are never rotated to random values.
         self.rotation_interval = rotation_interval
-        self._start_key_rotation()
+        self._lock = threading.Lock()
+        self._nonces: Dict[str, float] = {}
+        self._load_keys()
+        if not self.configured:
+            logging.warning(
+                "[P2P] RC_P2P_KEY/RC_P2P_SECRET not set: legacy block-sync auth is "
+                "disabled (all signed P2P requests rejected, sync loop idle)."
+            )
 
-    def _start_key_rotation(self):
-        def rotate_keys():
-            while True:
-                time.sleep(self.rotation_interval)
-                self._rotate_keys()
-
-        rotation_thread = threading.Thread(target=rotate_keys, daemon=True)
-        rotation_thread.start()
+    def _load_keys(self):
+        secret = os.environ.get("RC_P2P_KEY") or os.environ.get("RC_P2P_SECRET") or ""
+        previous = os.environ.get("RC_P2P_KEY_PREVIOUS") or ""
+        self.key_source = ("RC_P2P_KEY" if os.environ.get("RC_P2P_KEY")
+                           else "RC_P2P_SECRET" if secret else None)
+        self._current_key = _derive_key(secret) if secret else None
+        self._previous_key = _derive_key(previous) if previous else None
 
     def _rotate_keys(self):
-        """Rotate API keys periodically"""
-        self._previous_key = self._current_key
-        self._current_key = os.environ.get("RC_P2P_KEY", secrets.token_hex(32))
-        logging.info(f"P2P keys rotated at {datetime.now()}")
+        """Re-read configured keys (no random fallback)."""
+        self._load_keys()
 
-    def verify_peer_signature(self, signature: str, message: str, timestamp: str) -> bool:
-        """Verify HMAC signature from peer"""
-        # Check timestamp freshness (within 5 minutes)
-        try:
-            msg_time = int(timestamp)
-            if abs(time.time() - msg_time) > 300:
-                return False
-        except ValueError:
-            return False
+    @property
+    def configured(self) -> bool:
+        return self._current_key is not None
 
-        # Try both current and previous keys
-        message_bytes = f"{message}{timestamp}".encode()
+    def _sign(self, key: bytes, pre_image: bytes) -> str:
+        return hmac.new(key, pre_image, hashlib.sha256).hexdigest()
 
-        for key in [self._current_key, self._previous_key]:
-            if key is None:
-                continue
-
-            expected_sig = hmac.new(
-                key.encode(),
-                message_bytes,
-                hashlib.sha256
-            ).hexdigest()
-
-            if hmac.compare_digest(signature, expected_sig):
-                return True
-
-        return False
-
-    def generate_signature(self, message: str) -> tuple:
-        """Generate signature for outgoing messages"""
+    def sign_request(self, method: str, url: str, body: bytes = b"") -> Dict[str, str]:
+        """Return auth headers for an outgoing request to `url`."""
+        if not self.configured:
+            raise P2PAuthNotConfigured("no RC_P2P_KEY/RC_P2P_SECRET configured")
+        parts = urlsplit(url)
+        target = normalize_node_id(url)
         timestamp = str(int(time.time()))
-        message_bytes = f"{message}{timestamp}".encode()
+        nonce = secrets.token_hex(16)
+        pre_image = canonical_request(method, target, parts.path,
+                                      parse_qsl(parts.query, keep_blank_values=True),
+                                      body, timestamp, nonce)
+        return {
+            "X-Peer-Signature": self._sign(self._current_key, pre_image),
+            "X-Peer-Timestamp": timestamp,
+            "X-Peer-Nonce": nonce,
+            "X-Peer-Target": target,
+        }
 
-        signature = hmac.new(
-            self._current_key.encode(),
-            message_bytes,
-            hashlib.sha256
-        ).hexdigest()
+    def verify_request(self, *, method: str, target: str, path: str, query_pairs,
+                       body: bytes, timestamp: str, nonce: str, signature: str,
+                       allowed_targets) -> tuple:
+        """Verify a signed request. Returns (ok, reason)."""
+        if not self.configured:
+            return False, "not_configured"
+        if not (signature and timestamp and nonce and target):
+            return False, "missing_headers"
+        signature = signature.strip().lower()
+        if not _SIG_RE.match(signature) or not _NONCE_RE.match(nonce):
+            return False, "malformed"
+        if not timestamp.isdigit():
+            return False, "bad_timestamp"
+        now = time.time()
+        if abs(now - int(timestamp)) > TIMESTAMP_WINDOW_SECONDS:
+            return False, "stale_timestamp"
+        target = normalize_node_id(target)
+        if target not in allowed_targets:
+            return False, "wrong_target"
 
-        return signature, timestamp
+        pre_image = canonical_request(method, target, path, query_pairs, body, timestamp, nonce)
+        if not any(key is not None and hmac.compare_digest(signature, self._sign(key, pre_image))
+                   for key in (self._current_key, self._previous_key)):
+            return False, "bad_signature"
 
-    def get_current_key(self) -> str:
-        """Get current API key for peer distribution"""
-        return self._current_key
+        # Record the nonce only after the signature checks out, so unsigned junk
+        # can't fill the cache.
+        with self._lock:
+            for n in [n for n, exp in self._nonces.items() if exp < now]:
+                del self._nonces[n]
+            if nonce in self._nonces:
+                return False, "replayed_nonce"
+            if len(self._nonces) >= self.MAX_NONCES:
+                logging.warning("[P2P] nonce cache full; rejecting signed request")
+                return False, "nonce_cache_full"
+            self._nonces[nonce] = now + 2 * TIMESTAMP_WINDOW_SECONDS
+        return True, "ok"
 
 
 # ============================================================================
@@ -380,6 +526,15 @@ class SecurePeerManager:
 
     def add_peer(self, peer_url: str) -> tuple:
         """Add peer with Sybil protection"""
+        try:
+            parts = urlsplit(peer_url)
+            peer_host = parts.hostname
+            peer_port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            return False, "Invalid peer URL"
+        if parts.scheme not in ("http", "https") or not peer_host:
+            return False, "Invalid peer URL"
+
         # Check Sybil protection
         can_add, reason = self.sybil_protection.can_add_peer(peer_url)
         if not can_add:
@@ -392,7 +547,7 @@ class SecurePeerManager:
                         INSERT OR REPLACE INTO peers
                         (peer_url, peer_host, peer_port, last_seen, last_block_height, added_at)
                         VALUES (?, ?, ?, ?, 0, ?)
-                    """, (peer_url, peer_url.split(':')[1][2:], int(peer_url.split(':')[-1]),
+                    """, (peer_url, peer_host, peer_port,
                           int(time.time()), int(time.time())))
                     conn.commit()
 
@@ -403,6 +558,15 @@ class SecurePeerManager:
             except Exception as e:
                 logging.error(f"Failed to add peer {peer_url}: {e}")
                 return False, str(e)
+
+    def is_self(self, peer_url: str) -> bool:
+        """True if peer_url points at this node (configured ids or loopback)."""
+        node_id = normalize_node_id(peer_url)
+        if not node_id:
+            return False
+        if node_id in configured_self_ids() or node_id == normalize_node_id(self.local_url):
+            return True
+        return _node_id_host(node_id) in _LOOPBACK_HOSTS
 
     def get_active_peers(self) -> List[str]:
         """Get list of active, non-banned peers"""
@@ -449,7 +613,13 @@ class SecureBlockSync:
         self.peer_manager = peer_manager
         self.db_path = db_path
         self.sync_interval = 30  # seconds
+        self.max_backoff = 3600  # seconds; cap for dead-peer backoff
+        self.warn_interval = 600  # seconds between repeated non-ok warnings
         self.running = False
+        self.local_fingerprint = local_node_fingerprint()
+        self._self_peers = set()      # peers detected as this node at runtime
+        self._peer_failures = {}      # {peer_url: (consecutive_failures, next_try_ts)}
+        self._last_warn = {}          # {(peer_url, status): (last_ts, suppressed)}
         self._stop_event = threading.Event()
         self._sync_thread = None
 
@@ -481,9 +651,39 @@ class SecureBlockSync:
             if self._stop_event.wait(self.sync_interval):
                 break
 
+    def _record_failure(self, peer_url: str):
+        count = self._peer_failures.get(peer_url, (0, 0))[0] + 1
+        delay = min(self.sync_interval * (2 ** (count - 1)), self.max_backoff)
+        self._peer_failures[peer_url] = (count, time.time() + delay)
+
+    def _warn_non_ok(self, peer_url: str, status):
+        """WARNING per (peer, status), at most once per warn_interval."""
+        key = (peer_url, status)
+        now = time.time()
+        last, suppressed = self._last_warn.get(key, (0.0, 0))
+        if now - last < self.warn_interval:
+            self._last_warn[key] = (last, suppressed + 1)
+            return
+        extra = f" ({suppressed} similar suppressed)" if suppressed else ""
+        logging.warning(f"[P2P] block sync from {peer_url} failed: HTTP {status}{extra}")
+        self._last_warn[key] = (now, 0)
+
+    def _should_poll(self, peer_url: str, now: float) -> bool:
+        if peer_url in self._self_peers or self.peer_manager.is_self(peer_url):
+            return False
+        if peer_url in self.peer_manager.sybil_protection.banned_peers:
+            return False
+        next_try = self._peer_failures.get(peer_url, (0, 0))[1]
+        return now >= next_try
+
     def sync_from_peers(self):
         """Fetch and validate blocks from peers"""
-        peers = self.peer_manager.get_active_peers()
+        auth = self.peer_manager.auth_manager
+        if not auth.configured:
+            return  # fail closed; already warned once at startup
+
+        now = time.time()
+        peers = [p for p in self.peer_manager.get_active_peers() if self._should_poll(p, now)]
 
         for peer_url in peers:
             try:
@@ -491,46 +691,49 @@ class SecureBlockSync:
                 if not self.peer_manager.rate_limiter.check_rate_limit(peer_url, '/p2p/blocks'):
                     continue
 
-                # Sign the request body: that is the pre-image the peer's auth
-                # middleware verifies (create_p2p_auth_middleware -> request.get_data()).
-                # This GET carries no body, so the signed pre-image is the empty
-                # string, matching tests/test_p2p_peer_auth_no_ip_bypass.py.
-                body = ""
-                signature, timestamp = self.peer_manager.auth_manager.generate_signature(body)
-
-                # Request blocks with authentication
+                url = f"{peer_url.rstrip('/')}/p2p/blocks"
                 response = requests.get(
-                    f"{peer_url}/p2p/blocks",
-                    headers={
-                        'X-Peer-Signature': signature,
-                        'X-Peer-Timestamp': timestamp
-                    },
+                    url,
+                    headers=auth.sign_request("GET", url),
                     timeout=10
                 )
 
-                if response.ok:
-                    blocks = response.json().get('blocks', [])
+                if response.headers.get("X-P2P-Node-Id") == self.local_fingerprint:
+                    self._self_peers.add(peer_url)
+                    logging.info(f"[P2P] {peer_url} is this node; skipping it for block sync")
+                    continue
 
-                    for block_data in blocks:
-                        # Validate block before applying
-                        is_valid, error = self.peer_manager.block_validator.validate_block(block_data)
+                if not response.ok:
+                    self._warn_non_ok(peer_url, response.status_code)
+                    self._record_failure(peer_url)
+                    continue
 
-                        if is_valid:
-                            self._apply_block(block_data)
-                            # Increase peer reputation for valid block
-                            self.peer_manager.sybil_protection.update_reputation(peer_url, 1)
-                        else:
-                            logging.warning(f"Invalid block from {peer_url}: {error}")
-                            # Decrease peer reputation for invalid block
-                            self.peer_manager.sybil_protection.update_reputation(peer_url, -10)
+                self._peer_failures.pop(peer_url, None)
+                blocks = response.json().get('blocks', [])
+
+                for block_data in blocks:
+                    # Validate block before applying
+                    is_valid, error = self.peer_manager.block_validator.validate_block(block_data)
+
+                    if is_valid:
+                        self._apply_block(block_data)
+                        # Increase peer reputation for valid block
+                        self.peer_manager.sybil_protection.update_reputation(peer_url, 1)
+                    else:
+                        logging.warning(f"Invalid block from {peer_url}: {error}")
+                        # Decrease peer reputation for invalid block
+                        self.peer_manager.sybil_protection.update_reputation(peer_url, -10)
 
             except Exception as e:
-                logging.error(f"Failed to sync from {peer_url}: {e}")
+                self._warn_non_ok(peer_url, type(e).__name__)
+                self._record_failure(peer_url)
                 self.peer_manager.sybil_protection.update_reputation(peer_url, -5)
 
     def _apply_block(self, block_data: Dict):
         """Apply validated block to local chain"""
-        # Implementation depends on your blockchain schema
+        # NOT IMPLEMENTED: this only logs. Block sync therefore ingests nothing,
+        # which is why block_sync_autostart_decision() requires an explicit
+        # opt-in. Implementation depends on your blockchain schema
         logging.info(f"Applied block {block_data.get('block_index')} from peer")
 
     def get_blocks_for_sync(self, start_height, limit=100):
@@ -585,26 +788,66 @@ class SecureBlockSync:
 
 def create_p2p_auth_middleware(auth_manager: P2PAuthManager):
     """Create Flask middleware for P2P authentication"""
+    node_fingerprint = local_node_fingerprint()
+
+    def _tag(resp, status=None):
+        # Let a peer that is actually this node recognise itself (see sync loop).
+        from flask import make_response
+        resp = make_response(resp if status is None else (resp, status))
+        resp.headers["X-P2P-Node-Id"] = node_fingerprint
+        return resp
 
     def require_peer_auth(f: Callable) -> Callable:
         @wraps(f)
         def decorated(*args, **kwargs):
+            if not auth_manager.configured:
+                return _tag(jsonify({'error': 'P2P authentication not configured on this node'}), 503)
+
             signature = request.headers.get('X-Peer-Signature')
             timestamp = request.headers.get('X-Peer-Timestamp')
+            nonce = request.headers.get('X-Peer-Nonce')
+            target = request.headers.get('X-Peer-Target')
 
-            if not signature or not timestamp:
-                return jsonify({'error': 'Missing authentication headers'}), 401
+            if not signature or not timestamp or not nonce or not target:
+                return _tag(jsonify({'error': 'Missing authentication headers'}), 401)
 
-            body = request.get_data().decode()
+            allowed = configured_self_ids() or {normalize_node_id(request.host)}
+            ok, reason = auth_manager.verify_request(
+                method=request.method,
+                target=target,
+                path=request.path,
+                query_pairs=request.args.items(multi=True),
+                body=request.get_data(),
+                timestamp=timestamp,
+                nonce=nonce,
+                signature=signature,
+                allowed_targets=allowed,
+            )
+            if not ok:
+                logging.info(f"[P2P] rejected signed request from {request.remote_addr}: {reason}")
+                return _tag(jsonify({'error': 'Invalid signature'}), 401)
 
-            if not auth_manager.verify_peer_signature(signature, body, timestamp):
-                return jsonify({'error': 'Invalid signature'}), 401
-
-            return f(*args, **kwargs)
+            return _tag(f(*args, **kwargs))
 
         return decorated
 
     return require_peer_auth
+
+
+def block_sync_autostart_decision(auth_manager: P2PAuthManager) -> tuple:
+    """Whether the legacy block-sync loop should start. Returns (start, reason).
+
+    Opt-in only: block application (_apply_block) is a stub, so polling peers
+    costs requests and ingests nothing. RUSTCHAIN_DISABLE_P2P_AUTO_START=1
+    always wins.
+    """
+    if os.environ.get("RUSTCHAIN_DISABLE_P2P_AUTO_START") == "1":
+        return False, "disabled by RUSTCHAIN_DISABLE_P2P_AUTO_START=1"
+    if os.environ.get("RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC") != "1":
+        return False, "not enabled (opt in with RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC=1)"
+    if not auth_manager.configured:
+        return False, "no RC_P2P_KEY/RC_P2P_SECRET configured"
+    return True, "enabled"
 
 
 # ============================================================================
@@ -640,7 +883,7 @@ def initialize_secure_p2p(db_path: str, local_host: str, local_port: int = 8088)
     require_auth = create_p2p_auth_middleware(peer_manager.auth_manager)
 
     logging.info("[OK] Secure P2P initialized with all security features")
-    logging.info("   - HMAC authentication with key rotation")
+    logging.info("   - HMAC request signing (RC-P2P-SYNC-v1, nonce + target bound)")
     logging.info("   - Rate limiting and DoS protection")
     logging.info("   - Block validation with signatures")
     logging.info("   - Sybil attack protection (max 50 peers)")
@@ -674,5 +917,4 @@ if __name__ == '__main__':
     block_sync.start()
 
     print("[OK] Secure P2P system running!")
-    print(f"   Auth key: {peer_manager.auth_manager.get_current_key()[:16]}...")
-    print("   Ready for production deployment!")
+    print(f"   Auth configured: {peer_manager.auth_manager.configured}")
