@@ -338,6 +338,250 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
+# P2P TRANSPORT AUTHENTICATION (request HMAC; replaces raw X-P2P-Key)
+# =============================================================================
+#
+# Before: every authenticated /p2p/* request carried `X-P2P-Key: <RC_P2P_SECRET>`
+# and the receiver compared it to its own secret. Peers talk over plain
+# http://<ip>:8099, so the fleet secret crossed the network in cleartext on
+# every gossip and every 30s sync.
+#
+# Now: the sender signs each request and the secret never leaves the node.
+#
+#   X-P2P-Ts:    unix seconds
+#   X-P2P-Nonce: 32 hex chars, single use
+#   X-P2P-Sig:   hex HMAC-SHA256(RC_P2P_SECRET, canonical)
+#
+#   canonical = "rc-p2p-v1\n" METHOD "\n" PATH[?QUERY] "\n" sha256hex(BODY)
+#               "\n" TS "\n" NONCE "\n" TARGET_HOSTNAME
+#
+# TARGET_HOSTNAME is the lowercase hostname/IP of the URL the sender called,
+# without port, so a captured request cannot be replayed against another
+# node. The port is left out because nginx's `$host` drops it. A receiver
+# that is reached under a name it cannot see in its Host header can list
+# extra names in RC_P2P_ACCEPT_HOSTS (comma separated).
+#
+# The receiver checks: |now - ts| <= P2P_AUTH_WINDOW_S, constant-time
+# signature compare, and the nonce was not seen before (shared SQLite table
+# so all gunicorn workers see it; in-memory fallback if the DB is unusable).
+#
+# ROLLOUT (two steps, because external peers may run older code):
+#   Step 1  Deploy this code everywhere. Both legacy flags default ON, so
+#           an upgraded node still interoperates with every old peer:
+#           receivers accept the new headers or the legacy X-P2P-Key
+#           (RC_P2P_ACCEPT_LEGACY_KEY) and log a rate-limited deprecation
+#           warning naming each peer IP that still uses the raw key; senders
+#           send the HMAC headers AND the raw key (RC_P2P_SEND_LEGACY_KEY),
+#           because old receivers check only X-P2P-Key. Upgraded receivers
+#           verify the HMAC first and ignore the legacy header.
+#   Step 1b Once two nodes both run this code, narrow the raw key to the
+#           peers that still need it: RC_P2P_SEND_LEGACY_KEY=<host,host>
+#           (comma-separated hostnames/IPs of un-upgraded peers).
+#   Step 2  When no deprecation warnings appear any more, set
+#           RC_P2P_SEND_LEGACY_KEY=0 and RC_P2P_ACCEPT_LEGACY_KEY=0 on every
+#           node. A later release should flip both defaults to 0 and remove
+#           the legacy path, then rotate RC_P2P_SECRET, because the old value
+#           has been on the wire.
+# =============================================================================
+
+P2P_AUTH_VERSION = "rc-p2p-v1"
+P2P_AUTH_WINDOW_S = 300
+P2P_LEGACY_WARN_INTERVAL_S = 300
+_HEX_CHARS = set("0123456789abcdef")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def p2p_accept_legacy_key() -> bool:
+    """Receiver: still accept the raw X-P2P-Key header (rollout window)."""
+    return _env_flag("RC_P2P_ACCEPT_LEGACY_KEY", True)
+
+
+def p2p_send_legacy_key(host: str = "") -> bool:
+    """Sender: also send the raw X-P2P-Key header to un-upgraded peers.
+
+    RC_P2P_SEND_LEGACY_KEY:
+      unset          -> True (rollout step 1: old receivers only check
+                        X-P2P-Key, so a sender that drops it goes dark
+                        toward every peer that is not upgraded yet)
+      1/true/yes/on  -> True for every peer
+      0/false/no/off -> never (step 2, once every peer is upgraded)
+      host1,host2    -> only for those peer hostnames/IPs (e.g. the
+                        external peers still on old code), so upgraded
+                        peers get the HMAC headers alone
+    """
+    raw = (os.environ.get("RC_P2P_SEND_LEGACY_KEY") or "").strip().lower()
+    if raw == "":
+        return True
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    target = _canonical_hostname(host)
+    return bool(target) and target in {
+        _canonical_hostname(h) for h in raw.split(",") if h.strip()
+    }
+
+
+def _canonical_hostname(host: str) -> str:
+    """Lowercase hostname/IP without port or IPv6 brackets."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end != -1 else host[1:]
+    if host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".")
+
+
+def p2p_canonical_request(method: str, path: str, body: bytes, ts: str,
+                          nonce: str, host: str) -> bytes:
+    return "\n".join([
+        P2P_AUTH_VERSION,
+        method.upper(),
+        path or "/",
+        hashlib.sha256(body or b"").hexdigest(),
+        str(ts),
+        nonce,
+        _canonical_hostname(host),
+    ]).encode("utf-8")
+
+
+def p2p_request_signature(secret: str, method: str, path: str, body: bytes,
+                          ts: str, nonce: str, host: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"),
+        p2p_canonical_request(method, path, body, ts, nonce, host),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def p2p_auth_headers(method: str, url: str, body: bytes = b"",
+                     secret: Optional[str] = None) -> Dict[str, str]:
+    """Headers authenticating one outgoing request to `url` with `body`.
+
+    The raw secret is added (as legacy X-P2P-Key) only while
+    p2p_send_legacy_key() says the target may still run old code.
+    """
+    secret = P2P_SECRET if secret is None else secret
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    headers = {
+        "X-P2P-Ts": ts,
+        "X-P2P-Nonce": nonce,
+        "X-P2P-Sig": p2p_request_signature(
+            secret, method, path, body, ts, nonce, parsed.hostname or ""),
+    }
+    if p2p_send_legacy_key(parsed.hostname or ""):
+        headers["X-P2P-Key"] = secret
+    return headers
+
+
+class P2PNonceStore:
+    """Single-use nonce registry shared by all workers via SQLite."""
+
+    def __init__(self, db_path: Optional[str], ttl: int = 2 * P2P_AUTH_WINDOW_S):
+        self.db_path = db_path
+        self.ttl = ttl
+        self._mem = TTLCache(ttl=ttl, max_size=100000)
+        self._lock = threading.Lock()
+        self._db_ok = False
+        self._last_prune = 0.0
+        if db_path:
+            try:
+                with sqlite3.connect(db_path, timeout=5) as conn:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS p2p_auth_nonces "
+                        "(nonce TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+                self._db_ok = True
+            except Exception as e:
+                logger.warning(f"P2P nonce store: DB unavailable ({e}); "
+                               "using per-process memory")
+
+    def check_and_add(self, nonce: str) -> bool:
+        """True if the nonce is new (and is now recorded), False on replay."""
+        now = int(time.time())
+        if self._db_ok:
+            try:
+                with sqlite3.connect(self.db_path, timeout=5) as conn:
+                    if now - self._last_prune > 60:
+                        conn.execute("DELETE FROM p2p_auth_nonces WHERE ts < ?",
+                                     (now - self.ttl,))
+                        self._last_prune = now
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO p2p_auth_nonces (nonce, ts) VALUES (?, ?)",
+                        (nonce, now))
+                    return cur.rowcount == 1
+            except Exception as e:
+                logger.warning(f"P2P nonce store DB error ({e}); using memory")
+        with self._lock:
+            if self._mem.contains(nonce):
+                return False
+            self._mem.add(nonce)
+            return True
+
+
+def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
+                            headers, nonce_store: P2PNonceStore,
+                            secret: Optional[str] = None,
+                            now: Optional[int] = None) -> Tuple[bool, str]:
+    """Verify the X-P2P-Sig/Ts/Nonce headers. Returns (ok, reason)."""
+    secret = P2P_SECRET if secret is None else secret
+    sig = (headers.get("X-P2P-Sig") or "").strip().lower()
+    ts_raw = (headers.get("X-P2P-Ts") or "").strip()
+    nonce = (headers.get("X-P2P-Nonce") or "").strip().lower()
+    if not sig:
+        return False, "missing_signature"
+    if not ts_raw or not nonce:
+        return False, "missing_ts_or_nonce"
+    if not (16 <= len(nonce) <= 64) or not set(nonce) <= _HEX_CHARS:
+        return False, "bad_nonce"
+    try:
+        ts = int(ts_raw)
+    except ValueError:
+        return False, "bad_timestamp"
+    now = int(time.time()) if now is None else now
+    if abs(now - ts) > P2P_AUTH_WINDOW_S:
+        return False, "stale_timestamp"
+
+    hosts = {_canonical_hostname(host)}
+    for extra in os.environ.get("RC_P2P_ACCEPT_HOSTS", "").split(","):
+        if extra.strip():
+            hosts.add(_canonical_hostname(extra))
+    if not any(
+        hmac.compare_digest(
+            sig, p2p_request_signature(secret, method, path, body, ts_raw, nonce, h))
+        for h in hosts
+    ):
+        return False, "bad_signature"
+    # Record the nonce only after the signature checks out, so unauthenticated
+    # traffic cannot fill the table or burn a legitimate peer's nonce.
+    if not nonce_store.check_and_add(nonce):
+        return False, "replayed_nonce"
+    return True, "ok"
+
+
+def _gossip_body(msg) -> bytes:
+    """Serialize a gossip message exactly once so the signed bytes are sent."""
+    return json.dumps(msg.to_dict(), allow_nan=False).encode("utf-8")
+
+
+def _gossip_post_headers(url: str, body: bytes) -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    headers.update(p2p_auth_headers("POST", url, body))
+    return headers
+
+
+# =============================================================================
 # MESSAGE TYPES
 # =============================================================================
 
@@ -894,16 +1138,17 @@ class GossipLayer:
     def _send_to_peer(self, peer_url: str, msg: GossipMessage):
         """Send message to a specific peer"""
         try:
+            url = f"{peer_url}/p2p/gossip"
+            body = _gossip_body(msg)
             resp = requests.post(
-                f"{peer_url}/p2p/gossip",
-                json=msg.to_dict(),
-                # Send the shared P2P secret, matching request_full_sync().
-                # /p2p/gossip does not require it yet, so this is inert today;
-                # it exists so that requiring it later is a config change
-                # rather than a fleet-wide outage. A receiver that starts
-                # enforcing while this path sends nothing 401s every gossip
-                # message, which is how the broadcast fan-out would go dark.
-                headers={"X-P2P-Key": P2P_SECRET},
+                url,
+                data=body,
+                # /p2p/gossip requires transport auth; a sender without it
+                # 401s at every peer and the broadcast fan-out goes dark.
+                # The headers carry an HMAC of this exact body, never the
+                # raw secret (only sent as legacy X-P2P-Key while
+                # p2p_send_legacy_key() allows it for this peer).
+                headers=_gossip_post_headers(url, body),
                 timeout=10,
                 verify=TLS_VERIFY
             )
@@ -1553,10 +1798,12 @@ class GossipLayer:
             "requester": self.node_id
         })
         try:
+            url = f"{peer_url}/p2p/gossip"
+            body = _gossip_body(msg)
             resp = requests.post(
-                f"{peer_url}/p2p/gossip",
-                json=msg.to_dict(),
-                headers={"X-P2P-Key": P2P_SECRET},
+                url,
+                data=body,
+                headers=_gossip_post_headers(url, body),
                 timeout=30,
                 verify=TLS_VERIFY
             )
@@ -1827,27 +2074,88 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
                     del _gossip_rate[ip]
             return True
 
+    _nonce_store = P2PNonceStore(getattr(p2p_node, "db_path", None))
+    _legacy_warned: Dict[str, float] = {}
+    _legacy_warned_lock = Lock()
+
+    def _peer_ip() -> str:
+        # For log attribution only. Behind nginx remote_addr is 127.0.0.1, so
+        # name the forwarded client too (spoofable, hence never used for auth).
+        ip = request.remote_addr or "unknown"
+        fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return f"{ip} (fwd {fwd})" if fwd and fwd != ip else ip
+
+    def _warn_legacy_key(peer_ip: str):
+        now = time.monotonic()
+        with _legacy_warned_lock:
+            last = _legacy_warned.get(peer_ip)
+            if last is not None and now - last < P2P_LEGACY_WARN_INTERVAL_S:
+                return
+            if len(_legacy_warned) > 10_000:
+                _legacy_warned.clear()
+            _legacy_warned[peer_ip] = now
+        logger.warning(
+            f"DEPRECATED: peer {peer_ip} authenticated with the raw X-P2P-Key "
+            "header (shared secret sent in the clear). Upgrade that peer to "
+            "X-P2P-Sig request signing; set RC_P2P_ACCEPT_LEGACY_KEY=0 once "
+            "all peers are upgraded."
+        )
+
     def _require_p2p_read_auth():
-        """Require the shared P2P secret for sensitive read-only sync endpoints."""
+        """Require P2P transport auth on the fleet-only /p2p/* endpoints.
+
+        Accepts the signed X-P2P-Sig/Ts/Nonce headers. During the rollout
+        window (RC_P2P_ACCEPT_LEGACY_KEY=1, the default) it also accepts the
+        legacy raw X-P2P-Key header. See "P2P TRANSPORT AUTHENTICATION".
+        """
+        peer_ip = _peer_ip()
+        reason = "missing_signature"
+        if request.headers.get("X-P2P-Sig"):
+            path = request.path
+            if request.query_string:
+                path = f"{path}?{request.query_string.decode('latin-1')}"
+            ok, reason = verify_p2p_request_auth(
+                request.method, path, request.get_data(cache=True),
+                request.host, request.headers, _nonce_store,
+            )
+            if ok:
+                return None
+
         provided = request.headers.get("X-P2P-Key", "")
-        if not provided or not hmac.compare_digest(provided, P2P_SECRET):
-            return jsonify({
-                "error": "unauthorized",
-                "message": "valid X-P2P-Key required",
-                # Onboarding: external operators kept hitting this with a
-                # self-generated secret. The header must carry the SAME
-                # RC_P2P_SECRET as this node, which is fleet-only.
-                "hint": ("/p2p/* is the authenticated fleet mesh: X-P2P-Key must equal "
-                         "this node's RC_P2P_SECRET, which is issued privately to "
-                         "settlement-node operators. Sync nodes do not need it; use the "
-                         "public endpoints (/health, /epoch, /api/miners, /wallet/balance)."),
-            }), 401
-        return None
+        if provided and p2p_accept_legacy_key() and hmac.compare_digest(provided, P2P_SECRET):
+            if reason != "missing_signature":
+                logger.warning(f"P2P request signature from {peer_ip} failed "
+                               f"({reason}); accepted via legacy X-P2P-Key")
+            _warn_legacy_key(peer_ip)
+            return None
+
+        if reason != "missing_signature":
+            logger.warning(f"P2P auth rejected from {peer_ip}: {reason}")
+        return jsonify({
+            "error": "unauthorized",
+            "message": "valid P2P request signature (X-P2P-Sig) required",
+            "reason": reason,
+            # Onboarding: external operators kept hitting this with a
+            # self-generated secret. Requests must be signed with the SAME
+            # RC_P2P_SECRET as this node, which is fleet-only.
+            "hint": ("/p2p/* is the authenticated fleet mesh: requests must be signed "
+                     "with this node's RC_P2P_SECRET, which is issued privately to "
+                     "settlement-node operators. Sync nodes do not need it; use the "
+                     "public endpoints (/health, /epoch, /api/miners, /wallet/balance)."),
+        }), 401
 
     @app.route('/p2p/gossip', methods=['POST'])
     def receive_gossip():
         """Receive and process gossip message"""
-        # Auth: every other P2P endpoint requires X-P2P-Key. The gossip
+        # Size cap first: request auth hashes the body, so read it only once
+        # it is known to be within bounds.
+        if (
+            request.content_length is not None
+            and request.content_length > MAX_GOSSIP_REQUEST_BYTES
+        ):
+            return jsonify({"error": "gossip request too large"}), 413
+
+        # Auth: every other P2P endpoint requires transport auth. The gossip
         # POST feeds CRDT merges, so it needs the same gate.
         auth_error = _require_p2p_read_auth()
         if auth_error:
@@ -1858,12 +2166,6 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
         if not _gossip_rate_check(remote_ip):
             return jsonify({"error": "rate_limited", "limit": f"{GOSSIP_RATE_LIMIT}/{GOSSIP_RATE_WINDOW_S}s"}), 429
 
-        if (
-            request.content_length is not None
-            and request.content_length > MAX_GOSSIP_REQUEST_BYTES
-        ):
-            return jsonify({"error": "gossip request too large"}), 413
-
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "JSON object required"}), 400
@@ -1873,6 +2175,16 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
         result = p2p_node.handle_gossip(data)
+        # A message whose signature does not verify is an auth failure, not a
+        # successful delivery. Senders only treat status 200 as success
+        # (_send_to_peer logs anything else, request_full_sync ignores it), so
+        # 401 is safe for old and new peers alike.
+        if isinstance(result, dict) and (
+            result.get("status") == "invalid_signature"
+            or (result.get("status") == "error"
+                and result.get("error") in ("invalid_signature", "missing_signature"))
+        ):
+            return jsonify(result), 401
         return jsonify(result)
 
     @app.route('/p2p/state', methods=['GET'])
