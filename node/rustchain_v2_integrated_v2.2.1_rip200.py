@@ -557,8 +557,36 @@ def _attest_metric_is_valid(value):
 # Clock-drift floor: real oscillators show cv well above this (miners report
 # ~0.01-0.2); anything at or below it, including exactly 0, is synthetic.
 CLOCK_DRIFT_MIN_CV = 0.0001
-# Minimum reported clock-drift sample count. Shipped clients use 200.
+# Minimum reported timing sample count. Shipped clients use 200 (clock
+# drift) and ~500 (Pico ctrl_port_timing).
 CLOCK_DRIFT_MIN_SAMPLES = 10
+
+
+def _timing_evidence_problem(data):
+    """Judge a timing check's cv/samples. Returns 'cv', 'samples' or None.
+
+    cv must be a finite number >= CLOCK_DRIFT_MIN_CV: zero is perfectly
+    uniform timing (the strongest emulator signal), and a missing, null,
+    non-numeric or non-finite cv is no measurement at all. `samples` is
+    optional because older clients omit it, but when sent it must be a whole
+    number >= CLOCK_DRIFT_MIN_SAMPLES.
+    """
+    if not isinstance(data, dict):
+        return "cv"
+    cv = _attest_metric_float(data.get("cv"), default=None)
+    if cv is None or not cv >= CLOCK_DRIFT_MIN_CV:
+        return "cv"
+    if "samples" in data:
+        n = _attest_metric_float(data.get("samples"), default=None)
+        if n is None or n != int(n) or n < CLOCK_DRIFT_MIN_SAMPLES:
+            return "samples"
+    return None
+
+
+def _positive_finite_number(value) -> bool:
+    """True for a finite number > 0 (numeric strings allowed, bools not)."""
+    n = _attest_metric_float(value, default=None)
+    return n is not None and n > 0
 
 
 FINGERPRINT_METRIC_PATHS = (
@@ -2631,10 +2659,21 @@ def _micro_native_evidence_count(fingerprint) -> int:
     """Count device-native measurement fields on a flat micro payload."""
     if not isinstance(fingerprint, dict):
         return 0
-    return sum(
-        1 for f in FLAT_MICRO_EVIDENCE_FIELDS
-        if fingerprint.get(f) not in (None, "", [], {})
-    )
+    # Only real measurements count. A 0, False, negative or NaN value is not
+    # evidence of anything, and a payload of two zeros used to pass as
+    # micro_native_evidence:2. Booleans (has_cpuid, aux_ram) are capability
+    # flags the client asserts, not measurements, so they never count; the
+    # honest Apple II (cycle_count, ram_kb) and 386 (ram_kb, clock_ticks,
+    # hw_fingerprint) still reach two without them.
+    count = 0
+    for f in FLAT_MICRO_EVIDENCE_FIELDS:
+        value = fingerprint.get(f)
+        if f == "hw_fingerprint":
+            if isinstance(value, str) and value.strip():
+                count += 1
+        elif _positive_finite_number(value):
+            count += 1
+    return count
 
 
 def _fingerprint_check_passed(check_entry) -> bool:
@@ -2994,12 +3033,26 @@ def _has_powerpc_cache_profile(fingerprint: dict) -> bool:
     if _is_powerpc_arch_label(simd_arch):
         return True
 
-    l2_l1_ratio = float(cache_data.get("l2_l1_ratio", 0.0) or 0.0)
-    l3_l2_ratio = float(cache_data.get("l3_l2_ratio", 0.0) or 0.0)
-    hierarchy_ratio = float(cache_data.get("hierarchy_ratio", 0.0) or 0.0)
-    if hierarchy_ratio >= 1.2:
+    # Parse without trusting the client: a non-numeric value used to raise
+    # out of float(), and Infinity satisfied every >= threshold. Anything that
+    # is not a finite positive number is treated as no ratio at all.
+    def _ratio(key):
+        value = cache_data.get(key)
+        return float(value) if _positive_finite_number(value) else None
+
+    l2_l1_ratio = _ratio("l2_l1_ratio")
+    hierarchy_ratio = _ratio("hierarchy_ratio")
+    raw_l3_l2 = cache_data.get("l3_l2_ratio")
+    l3_l2_ratio = _ratio("l3_l2_ratio")
+    # Absent / null / 0 means "no L3" (the G5 case below). Negative,
+    # non-finite or non-numeric is a malformed report, not a missing level.
+    l3_absent = raw_l3_l2 in (None, "") or (
+        l3_l2_ratio is None
+        and _attest_metric_float(raw_l3_l2, default=None) == 0.0
+    )
+    if hierarchy_ratio is not None and hierarchy_ratio >= 1.2:
         return True
-    if l2_l1_ratio >= 1.05:
+    if l2_l1_ratio is not None and l2_l1_ratio >= 1.05:
         # A PowerPC 970/970FX (Power Mac G5) has L1 and L2 and NO L3 AT ALL, so
         # l3_l2_ratio is absent or zero on genuine silicon. Requiring it
         # rejected every real G5 with "lacks PowerPC cache profile" — the
@@ -3012,7 +3065,7 @@ def _has_powerpc_cache_profile(fingerprint: dict) -> bool:
         # strong proof of PowerPC and the cache profile is corroboration. A
         # forger must already have produced convincing PowerPC SIMD evidence
         # to reach here, and a two-level hierarchy alone was never the barrier.
-        if l3_l2_ratio >= 1.05 or l3_l2_ratio <= 0.0:
+        if l3_absent or (l3_l2_ratio is not None and l3_l2_ratio >= 1.05):
             return True
     return False
 
@@ -4474,19 +4527,57 @@ def extract_temporal_profile(fingerprint: dict) -> dict:
     int_avg = _attest_metric_float(jitter.get("int_avg_ns", 0.0))
     int_stdev = _attest_metric_float(jitter.get("int_stdev", 0.0))
     jitter_cv = jitter.get("cv", jitter.get("stddev_ns"))
+    jitter_sent = jitter_cv
     if jitter_cv is None:
         jitter_cv = (int_stdev / int_avg) if int_avg > 0 else 0.0
+        # Classify the derived ratio by its inputs. A bad int_avg_ns, or a
+        # negative / non-finite int_stdev, is a bad measurement. A zero stdev
+        # on a valid average is "unmeasured" like any other zero (coarse
+        # timers can quantise it to 0).
+        raw_avg = jitter.get("int_avg_ns")
+        raw_sd = jitter.get("int_stdev")
+        if raw_avg not in (None, "") and not _positive_finite_number(raw_avg):
+            jitter_sent = raw_avg
+        elif raw_sd not in (None, ""):
+            sd = _attest_metric_float(raw_sd, default=None)
+            jitter_sent = raw_sd if (sd is None or sd <= 0) else jitter_cv
 
-    return {
-        "clock_drift_cv": _attest_metric_float(clock.get("cv", 0.0)),
-        "thermal_variance": _attest_metric_float(
-            thermal.get("drift_ratio", thermal.get("variance", 0.0))
-        ),
-        "jitter_cv": _attest_metric_float(jitter_cv),
-        "cache_hierarchy_ratio": _attest_metric_float(
-            cache.get("l2_l1_ratio", cache.get("hierarchy_ratio", 0.0))
-        ),
+    sent = {
+        "clock_drift_cv": clock.get("cv"),
+        "thermal_variance": thermal.get("drift_ratio", thermal.get("variance")),
+        "jitter_cv": jitter_sent,
+        "cache_hierarchy_ratio": cache.get("l2_l1_ratio", cache.get("hierarchy_ratio")),
     }
+    profile = {
+        "clock_drift_cv": _attest_metric_float(sent["clock_drift_cv"]),
+        "thermal_variance": _attest_metric_float(sent["thermal_variance"]),
+        "jitter_cv": _attest_metric_float(jitter_cv),
+        "cache_hierarchy_ratio": _attest_metric_float(sent["cache_hierarchy_ratio"]),
+    }
+    # The stored values above collapse "not sent", "sent as 0" and "sent as
+    # NaN / negative / garbage" into 0.0, so validate_temporal_consistency
+    # could not tell them apart. Record the last two explicitly:
+    #   invalid_metrics  NaN, inf, negative, non-numeric: no real producer
+    #                    emits these, so they count against the miner.
+    #   zero_metrics     an explicit 0. The shipped producers use 0 as their
+    #                    own "could not compute" value and lab G4/G5 clients
+    #                    send it today, so it is surfaced, not penalised.
+    # A metric never sent appears in neither list. Keys are only present when
+    # non-empty, so a fully measured honest profile is unchanged.
+    invalid, zero = [], []
+    for metric, raw in sorted(sent.items()):
+        if raw in (None, ""):
+            continue
+        n = _attest_metric_float(raw, default=None)
+        if n is None or n < 0:
+            invalid.append(metric)
+        elif n == 0:
+            zero.append(metric)
+    if invalid:
+        profile["invalid_metrics"] = invalid
+    if zero:
+        profile["zero_metrics"] = zero
+    return profile
 
 
 def append_fingerprint_snapshot(conn, miner: str, fingerprint: dict, now: int) -> list:
@@ -4874,16 +4965,45 @@ def validate_temporal_consistency(sequence: list, current_profile: dict = None) 
     samples = list(sequence or [])
     if current_profile is not None:
         samples.append({"ts": int(time.time()), "profile": current_profile})
+
+    # A metric SENT as NaN, inf, negative or garbage is not "could not
+    # measure"; it is a bad measurement, and the `v > 0` filter below used to
+    # drop it silently, letting a client pick which metrics it is judged on.
+    # Any such sample in the retained history zeroes the antiquity bonus
+    # (apply_temporal_consistency_to_weight never goes below baseline) and
+    # raises review, regardless of history length. Metrics not sent are still
+    # excluded, as before; explicit zeros are excluded too but now flagged.
+    invalid_metrics, zero_metrics = set(), set()
+    for s in samples:
+        p = s.get("profile", {}) if isinstance(s, dict) else {}
+        if not isinstance(p, dict):
+            continue
+        for key, bucket in (("invalid_metrics", invalid_metrics), ("zero_metrics", zero_metrics)):
+            listed = p.get(key)
+            if isinstance(listed, (list, tuple)):
+                bucket.update(m for m in listed if m in TEMPORAL_DRIFT_BANDS)
+    # Explicit zeros are surfaced as informational flags. They do not change
+    # the score or raise review (see extract_temporal_profile for why).
+    zero_flags = [f"zero_metric:{m}" for m in sorted(zero_metrics)]
+    if invalid_metrics:
+        return {
+            "score": 0.0,
+            "review_flag": True,
+            "reason": "temporal_review_required",
+            "flags": [f"invalid_metric:{m}" for m in sorted(invalid_metrics)] + zero_flags,
+            "check_scores": {m: 0.0 for m in sorted(invalid_metrics)},
+        }
+
     if len(samples) < 3:
         return {
             "score": 1.0,
             "review_flag": False,
             "reason": "insufficient_history",
-            "flags": [],
+            "flags": list(zero_flags),
             "check_scores": {},
         }
 
-    flags = []
+    flags = list(zero_flags)
     check_scores = {}
     for metric, (low, high) in TEMPORAL_DRIFT_BANDS.items():
         values = []
@@ -5236,15 +5356,11 @@ def validate_fingerprint_data(
             and clock_check.get("passed") is not True
         )
         if not tscless_unmeasured:
-            cv_measured = _attest_metric_float(clock_data.get("cv"), default=None)
-            if cv_measured is None or not cv_measured >= CLOCK_DRIFT_MIN_CV:
+            problem = _timing_evidence_problem(clock_data)
+            if problem == "cv":
                 return False, "timing_too_uniform"
-            # Older clients omit `samples`; when it is reported it must be a
-            # whole number large enough to estimate a variance from.
-            if "samples" in clock_data:
-                n = _attest_metric_float(clock_data.get("samples"), default=None)
-                if n is None or n != int(n) or n < CLOCK_DRIFT_MIN_SAMPLES:
-                    return False, "clock_drift_insufficient_samples"
+            if problem == "samples":
+                return False, "clock_drift_insufficient_samples"
 
         if (
             clock_check.get("passed") == False
@@ -5262,6 +5378,22 @@ def validate_fingerprint_data(
     elif isinstance(clock_check, bool):
         if not clock_check and claimed_arch_lower not in {"386", "486"}:
             return False, "clock_drift_failed_bool"
+
+    # Console/Pico controller-port timing is the console path's clock_drift.
+    # It used to be required only to exist, so cv 0, NaN or -1 with zero
+    # samples was accepted. Hold it to the same floor. A bare bool carries no
+    # measurement; the Pico bridge client always sends a data object.
+    if "ctrl_port_timing" in checks:
+        ctrl_check = checks.get("ctrl_port_timing")
+        if not isinstance(ctrl_check, dict) or not isinstance(ctrl_check.get("data"), dict):
+            return False, "ctrl_port_timing_unmeasured"
+        problem = _timing_evidence_problem(ctrl_check["data"])
+        if problem == "cv":
+            return False, "ctrl_port_timing_too_uniform"
+        if problem == "samples":
+            return False, "ctrl_port_timing_insufficient_samples"
+        if ctrl_check.get("passed") is False:
+            return False, "ctrl_port_timing_failed"
 
     # ── PHASE 2: Cross-validate device claims against fingerprint ──
     # FIX #1147: Defensive type checking for claimed_arch
