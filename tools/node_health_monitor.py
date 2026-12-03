@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urljoin, urlparse
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Any
 from pathlib import Path
@@ -55,8 +56,9 @@ except ImportError:  # standalone copy: use the vendored classifier below
     # A /health body without any of these is not a node body.
     REQUIRED_KEYS = ("ok", "version", "uptime_s")
 
-    # Slots behind the tip before a live node counts as degraded.
-    DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 600
+    # Slots behind the tip before a live node counts as degraded (slots are
+    # 600 s each, so 6 = ~1 h).
+    DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 6
 
 
     @dataclass
@@ -299,6 +301,70 @@ class NetworkHealth:
         return asdict(self)
 
 
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _CrossHostRedirect(ValueError):
+    """A fetch redirected to a different host: impostor, not up."""
+
+
+class _NoFollowRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not follow redirects: surface the 3xx as an HTTPError instead.
+
+    urllib follows redirects by default, so a dead node's address that 302s
+    to a different host would read as "up" for the wrong machine. Returning
+    None here makes ``http_error_302`` fall through to the default error
+    handler, which raises HTTPError carrying the Location header.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen_nofollow(request, timeout):
+    """Open one request without following cross-host redirects.
+
+    Same-host hops (e.g. http -> https) are followed, up to 5. Returns the
+    final response; raises _CrossHostRedirect on a cross-host hop and
+    HTTPError for other error statuses, like urlopen.
+    """
+    opener = urllib.request.build_opener(_NoFollowRedirectHandler())
+    current = request
+    for _hop in range(6):
+        try:
+            resp = opener.open(current, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            try:
+                location = exc.headers.get("Location", "") or ""
+            except Exception:
+                location = ""
+            if exc.code in _REDIRECT_STATUSES and location:
+                nxt = urljoin(current.full_url, location)
+                if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                    raise _CrossHostRedirect(
+                        "cross-host redirect from %s to %s: %s"
+                        % (urlparse(current.full_url).hostname,
+                           urlparse(nxt).hostname, location))
+                current = urllib.request.Request(
+                    nxt, headers=dict(current.header_items()))
+                continue
+            raise
+        location = resp.headers.get("Location", "") or ""
+        status = getattr(resp, "status", 200)
+        if status in _REDIRECT_STATUSES and location:
+            nxt = urljoin(current.full_url, location)
+            if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                raise _CrossHostRedirect(
+                    "cross-host redirect from %s to %s: %s"
+                    % (urlparse(current.full_url).hostname,
+                       urlparse(nxt).hostname, location))
+            current = urllib.request.Request(
+                nxt, headers=dict(current.header_items()))
+            continue
+        return resp
+    raise ValueError("too many redirects fetching %s" % request.full_url)
+
+
 class NodeHealthMonitor:
     """Monitors RustChain attestation nodes for health, consensus, and split-brain."""
 
@@ -324,7 +390,7 @@ class NodeHealthMonitor:
                 f"{url}{path}",
                 headers={"Accept": "application/json", "User-Agent": "RustChain-HealthMonitor/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _urlopen_nofollow(req, timeout=self.timeout) as resp:
                 elapsed_ms = (time.monotonic() - start) * 1000
                 raw = resp.read().decode("utf-8", errors="replace")
                 try:
@@ -470,7 +536,7 @@ class NodeHealthMonitor:
                 headers={"Accept": "application/json",
                          "User-Agent": "RustChain-HealthMonitor/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _urlopen_nofollow(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if not isinstance(status, int) or isinstance(status, bool):
                     # urlopen only returns a response object for 2xx.
@@ -492,6 +558,9 @@ class NodeHealthMonitor:
                     if not isinstance(content_type, str):
                         content_type = ""
                 return classify_health(status, content_type, resp.read())
+        except _CrossHostRedirect as exc:
+            return ProbeResult(state="impostor",
+                               detail=str(exc))
         except urllib.error.HTTPError as exc:
             try:
                 raw = exc.read() or b""

@@ -201,36 +201,44 @@ class TestClassifyDown(unittest.TestCase):
         self.assertEqual(result.state, "unreachable")
 
 
+def _opener_with(*calls):
+    """Fake opener: open() yields each item in turn (response or raise)."""
+    opener = mock.Mock()
+    opener.open.side_effect = list(calls)
+    return opener
+
+
 class TestProbeHealth(unittest.TestCase):
     """probe_health: fetch + classify over the standard library."""
 
     def test_genuine_url_is_up(self):
-        with mock.patch("urllib.request.urlopen",
-                        return_value=_Resp(GENUINE_BYTES)):
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(_Resp(GENUINE_BYTES))):
             result = probe_health("http://127.0.0.1:8099/health", timeout=5)
         self.assertEqual(result.state, "up")
         self.assertIsNotNone(result.response_ms)
 
     def test_html_200_url_is_impostor(self):
         with mock.patch(
-                "urllib.request.urlopen",
-                return_value=_Resp(SPA_HTML, content_type=HTML_CT)):
+                "urllib.request.build_opener",
+                return_value=_opener_with(
+                    _Resp(SPA_HTML, content_type=HTML_CT))):
             result = probe_health("http://127.0.0.1:8099/health", timeout=5)
         self.assertEqual(result.state, "impostor")
 
     def test_timeout_is_unreachable_not_an_exception(self):
-        import urllib.error
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=TimeoutError("timed out")):
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(
+                            TimeoutError("timed out"))):
             result = probe_health("http://127.0.0.1:8099/health", timeout=1)
         self.assertEqual(result.state, "unreachable")
         self.assertIsInstance(result, ProbeResult)
 
     def test_connection_refused_is_unreachable(self):
         import urllib.error
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=urllib.error.URLError(
-                            "Connection refused")):
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(
+                            urllib.error.URLError("Connection refused"))):
             result = probe_health("http://127.0.0.1:8099/health", timeout=1)
         self.assertEqual(result.state, "unreachable")
 
@@ -238,7 +246,8 @@ class TestProbeHealth(unittest.TestCase):
         import urllib.error
         error = urllib.error.HTTPError(
             "http://127.0.0.1:8099/health", 500, "Server Error", {}, None)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(error)):
             result = probe_health("http://127.0.0.1:8099/health", timeout=5)
         self.assertEqual(result.state, "down")
         self.assertEqual(result.status_code, 500)
@@ -248,9 +257,32 @@ class TestProbeHealth(unittest.TestCase):
         error = urllib.error.HTTPError(
             "http://127.0.0.1:8099/health", 503, "Service Unavailable",
             {}, io.BytesIO(NOT_OK_BYTES))
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(error)):
             result = probe_health("http://127.0.0.1:8099/health", timeout=5)
         self.assertEqual(result.state, "degraded")
+
+    def test_cross_host_redirect_is_impostor(self):
+        import urllib.error
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:8099/health", 302, "Found",
+            {"Location": "http://other.invalid/health"}, None)
+        with mock.patch("urllib.request.build_opener",
+                        return_value=_opener_with(error)):
+            result = probe_health("http://127.0.0.1:8099/health", timeout=5)
+        self.assertEqual(result.state, "impostor")
+        self.assertIn("other.invalid", result.detail)
+
+    def test_same_host_redirect_is_followed(self):
+        import urllib.error
+        redirect = urllib.error.HTTPError(
+            "http://127.0.0.1:8099/health", 302, "Found",
+            {"Location": "http://127.0.0.1:8099/health"}, None)
+        with mock.patch(
+                "urllib.request.build_opener",
+                return_value=_opener_with(redirect, _Resp(GENUINE_BYTES))):
+            result = probe_health("http://127.0.0.1:8099/health", timeout=5)
+        self.assertEqual(result.state, "up")
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ The genuine body shape comes from the node itself
 The node answers 200 when ``ok`` is true and 503 when it is false, so a
 valid body with ``ok: false`` is ``degraded`` whatever the status code is.
 
-``tip_age_slots_threshold`` (default 600) is the staleness line: a node whose
+``tip_age_slots_threshold`` (default 6) is the staleness line: a node whose
 tip is further behind than that is serving stale state. It is a parameter,
 not a protocol constant — pass a different value if the network retunes it.
 
@@ -48,9 +48,11 @@ Standard library only, Python 3.9+.
 """
 
 from __future__ import annotations
+from urllib.parse import urljoin, urlparse
 
 import json
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -89,8 +91,9 @@ STATES = (STATE_UP, STATE_DOWN, STATE_IMPOSTOR, STATE_DEGRADED, STATE_UNREACHABL
 # A /health body without any of these is not a node body.
 REQUIRED_KEYS = ("ok", "version", "uptime_s")
 
-# Slots behind the tip before a live node counts as degraded.
-DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 600
+# Slots behind the tip before a live node counts as degraded (slots are
+# 600 s each, so 6 = ~1 h).
+DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 6
 
 
 @dataclass
@@ -258,58 +261,144 @@ def classify_health(status_code, content_type, body, *,
 # ── VENDORED-REGION-END ──
 
 
+# Redirects that carry a Location header. Anything else is a final answer.
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_MAX_REDIRECT_HOPS = 5
+_MAX_BODY_BYTES = 1_048_576
+
+
+class _NoFollowRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not follow redirects: surface the 3xx as an HTTPError instead.
+
+    urllib follows redirects by default, so a dead node's address that 302s
+    to a different host would read as "up" for the wrong machine. Returning
+    None here makes ``http_error_302`` fall through to the default error
+    handler, which raises HTTPError carrying the Location header — the
+    caller then decides whether the hop is same-host (follow it) or
+    cross-host (impostor).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def probe_health(url, timeout=10, *,
-                 tip_age_slots_threshold: int = DEFAULT_TIP_AGE_SLOTS_THRESHOLD
+                 tip_age_slots_threshold: int = DEFAULT_TIP_AGE_SLOTS_THRESHOLD,
+                 verify: bool = True,
                  ) -> ProbeResult:
     """Fetch ``url`` (a /health URL) and classify the answer.
 
     Standard library only. A timeout or connection failure is
     ``unreachable``, never an exception — callers get a verdict for every
     outcome.
+
+    ``timeout`` is the total budget for the whole probe, including any
+    same-host redirect hops, so a dripping host cannot hold the probe
+    past it. A redirect to a different host is never followed: it is
+    ``impostor``. ``verify=False`` reaches nodes with self-signed
+    certificates.
     """
     start = time.monotonic()
-    request = urllib.request.Request(url, headers={
-        "Accept": "application/json",
-        "User-Agent": "RustChain-NodeProbe/1.0",
-    })
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+    if verify:
+        opener = urllib.request.build_opener(_NoFollowRedirectHandler())
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        opener = urllib.request.build_opener(
+            _NoFollowRedirectHandler(),
+            urllib.request.HTTPSHandler(context=context),
+        )
+    current = url
+    for _hop in range(_MAX_REDIRECT_HOPS + 1):
+        remaining = timeout - (time.monotonic() - start)
+        if remaining <= 0:
+            return ProbeResult(
+                state=STATE_UNREACHABLE,
+                detail="unreachable: total deadline exceeded",
+                response_ms=round((time.monotonic() - start) * 1000, 1),
+            )
+        request = urllib.request.Request(current, headers={
+            "Accept": "application/json",
+            "User-Agent": "RustChain-NodeProbe/1.0",
+        })
+        try:
+            with opener.open(request, timeout=remaining) as resp:
+                elapsed_ms = round((time.monotonic() - start) * 1000, 1)
+                status = getattr(resp, "status", 200)
+                if not isinstance(status, int) or isinstance(status, bool):
+                    status = 200
+                location = resp.headers.get("Location", "") or ""
+                content_type = _response_content_type(resp)
+                if status in _REDIRECT_STATUSES and location:
+                    nxt = urljoin(current, location)
+                    if urlparse(nxt).hostname != urlparse(current).hostname:
+                        return ProbeResult(
+                            state=STATE_IMPOSTOR,
+                            status_code=status,
+                            content_type=content_type,
+                            detail=("cross-host redirect from %s to %s: %s"
+                                    % (urlparse(current).hostname,
+                                       urlparse(nxt).hostname, location)),
+                            response_ms=elapsed_ms,
+                        )
+                    current = nxt
+                    continue
+                raw = resp.read(_MAX_BODY_BYTES)
+                result = classify_health(
+                    status, content_type, raw,
+                    tip_age_slots_threshold=tip_age_slots_threshold,
+                )
+                result.response_ms = elapsed_ms
+                return result
+        except urllib.error.HTTPError as exc:
             elapsed_ms = round((time.monotonic() - start) * 1000, 1)
-            status = getattr(resp, "status", 200)
-            if not isinstance(status, int) or isinstance(status, bool):
-                status = 200
-            content_type = _response_content_type(resp)
+            try:
+                location = exc.headers.get("Location", "") or ""
+            except Exception:
+                location = ""
+            if exc.code in _REDIRECT_STATUSES and location:
+                nxt = urljoin(current, location)
+                if urlparse(nxt).hostname != urlparse(current).hostname:
+                    return ProbeResult(
+                        state=STATE_IMPOSTOR,
+                        status_code=exc.code,
+                        content_type=_response_content_type(exc),
+                        detail=("cross-host redirect from %s to %s: %s"
+                                % (urlparse(current).hostname,
+                                   urlparse(nxt).hostname, location)),
+                        response_ms=elapsed_ms,
+                    )
+                current = nxt
+                continue
+            try:
+                raw = exc.read(_MAX_BODY_BYTES) or b""
+            except Exception:
+                raw = b""
             result = classify_health(
-                status, content_type, resp.read(),
+                exc.code, _response_content_type(exc), raw,
                 tip_age_slots_threshold=tip_age_slots_threshold,
             )
             result.response_ms = elapsed_ms
             return result
-    except urllib.error.HTTPError as exc:
-        elapsed_ms = round((time.monotonic() - start) * 1000, 1)
-        try:
-            raw = exc.read() or b""
-        except Exception:
-            raw = b""
-        result = classify_health(
-            exc.code, _response_content_type(exc), raw,
-            tip_age_slots_threshold=tip_age_slots_threshold,
-        )
-        result.response_ms = elapsed_ms
-        return result
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        return ProbeResult(
-            state=STATE_UNREACHABLE,
-            detail="unreachable: %s" % reason,
-            response_ms=round((time.monotonic() - start) * 1000, 1),
-        )
-    except Exception as exc:  # never let a probe take its caller down
-        return ProbeResult(
-            state=STATE_UNREACHABLE,
-            detail="unreachable: %s" % exc,
-            response_ms=round((time.monotonic() - start) * 1000, 1),
-        )
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            return ProbeResult(
+                state=STATE_UNREACHABLE,
+                detail="unreachable: %s" % reason,
+                response_ms=round((time.monotonic() - start) * 1000, 1),
+            )
+        except Exception as exc:  # never let a probe take its caller down
+            return ProbeResult(
+                state=STATE_UNREACHABLE,
+                detail="unreachable: %s" % exc,
+                response_ms=round((time.monotonic() - start) * 1000, 1),
+            )
+    return ProbeResult(
+        state=STATE_UNREACHABLE,
+        detail="unreachable: too many redirects",
+        response_ms=round((time.monotonic() - start) * 1000, 1),
+    )
 
 
 def _response_content_type(resp) -> str:

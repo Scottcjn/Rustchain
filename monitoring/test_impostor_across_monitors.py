@@ -130,6 +130,27 @@ class TestStatusPage(unittest.TestCase):
         self.assertEqual(result["version"], "2.2.1")
         self.assertEqual(result["uptime"], 3600)
 
+    def test_cross_host_redirect_is_impostor(self):
+        import status_server
+        fake = _RequestsResponse(302, JSON_CT, b"")
+        fake.headers["Location"] = "http://other.invalid/health"
+        with mock.patch.object(status_server.requests, "get",
+                               return_value=fake):
+            result = status_server.check_node(status_server.NODES[0])
+        self.assertEqual(result["state"], "impostor")
+        self.assertIs(result["up"], False)
+
+    def test_same_host_redirect_is_followed(self):
+        import status_server
+        redirect = _RequestsResponse(302, JSON_CT, b"")
+        redirect.headers["Location"] = status_server.NODES[0]["endpoint"]
+        genuine = _RequestsResponse(200, JSON_CT, GENUINE_BYTES)
+        with mock.patch.object(status_server.requests, "get",
+                               side_effect=[redirect, genuine]):
+            result = status_server.check_node(status_server.NODES[0])
+        self.assertEqual(result["state"], "up")
+        self.assertIs(result["up"], True)
+
 
 class TestHealthDashboard(unittest.TestCase):
     """health-dashboard/server.py — the dashboard must show impostor."""
@@ -158,6 +179,26 @@ class TestHealthDashboard(unittest.TestCase):
         with mock.patch.object(server.requests, "get", return_value=fake):
             status = server.check_node_health(server.NODES[0])
         self.assertEqual(status.status, "degraded")
+
+    def test_cross_host_redirect_is_impostor(self):
+        import server
+        fake = _RequestsResponse(302, JSON_CT, b"")
+        fake.headers["Location"] = "http://other.invalid/health"
+        with mock.patch.object(server.requests, "get", return_value=fake):
+            status = server.check_node_health(server.NODES[0])
+        self.assertEqual(status.status, "impostor")
+        self.assertIn("other.invalid", status.error)
+
+    def test_same_host_redirect_is_followed(self):
+        import server
+        redirect = _RequestsResponse(302, JSON_CT, b"")
+        redirect.headers["Location"] = server.NODES[0]["endpoint"]
+        genuine = _RequestsResponse(200, JSON_CT, GENUINE_BYTES)
+        with mock.patch.object(server.requests, "get",
+                               side_effect=[redirect, genuine]):
+            status = server.check_node_health(server.NODES[0])
+        self.assertEqual(status.status, "up")
+        self.assertEqual(status.version, "2.2.1")
 
 
 class TestExporter(unittest.TestCase):
@@ -210,6 +251,16 @@ class TestExporter(unittest.TestCase):
         text = generate_latest().decode()
         self.assertIn("rustchain_node_health 0.0", text)
 
+    def test_cross_host_redirect_sets_health_zero(self):
+        from prometheus_client import generate_latest
+        fake = _RequestsResponse(302, JSON_CT, b"")
+        fake.headers["Location"] = "http://other.invalid/health"
+        self._collect_with_health(fake)
+        text = generate_latest().decode()
+        self.assertIn("rustchain_node_health 0.0", text)
+        self.assertIn('rustchain_node_health_state_info{state="impostor"}',
+                      text)
+
     def test_degraded_sets_health_zero_but_updates_timestamp(self):
         from prometheus_client import generate_latest
         mod = self.mod
@@ -242,8 +293,14 @@ class TestNodeHealthMonitor(unittest.TestCase):
                 return _UrllibResponse(health_body, 200, health_ct)
             return _UrllibResponse(epoch_body, 200, JSON_CT)
 
+        def fake_opener(*args, **kwargs):
+            opener = mock.Mock()
+            opener.open.side_effect = fake_urlopen
+            return opener
+
         mon = mod.NodeHealthMonitor(nodes=["http://example.invalid"])
-        with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               side_effect=fake_opener):
             return mon.check_node("http://example.invalid")
 
     def test_html_200_is_impostor(self):
@@ -263,6 +320,46 @@ class TestNodeHealthMonitor(unittest.TestCase):
         result = self._check(NOT_OK_BYTES)
         self.assertEqual(result.health_state, "degraded")
 
+    def test_cross_host_redirect_is_impostor(self):
+        mod = self.mod
+        import urllib.error
+        error = urllib.error.HTTPError(
+            "http://example.invalid/health", 302, "Found",
+            {"Location": "http://other.invalid/health"}, None)
+        opener = mock.Mock()
+        opener.open.side_effect = error
+        mon = mod.NodeHealthMonitor(nodes=["http://example.invalid"])
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
+            result = mon.check_node("http://example.invalid")
+        self.assertEqual(result.health_state, "impostor")
+
+    def test_same_host_redirect_is_followed(self):
+        mod = self.mod
+        import urllib.error
+        seen = set()
+
+        def fake_open(req, timeout=None):
+            if req.full_url not in seen:
+                seen.add(req.full_url)
+                raise urllib.error.HTTPError(
+                    req.full_url, 302, "Found",
+                    {"Location": req.full_url}, None)
+            if req.full_url.endswith("/health"):
+                return _UrllibResponse(GENUINE_BYTES, 200, JSON_CT)
+            return _UrllibResponse(
+                json.dumps({"epoch": 254, "miners": 19}).encode(),
+                200, JSON_CT)
+
+        opener = mock.Mock()
+        opener.open.side_effect = fake_open
+        mon = mod.NodeHealthMonitor(nodes=["http://example.invalid"])
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
+            result = mon.check_node("http://example.invalid")
+        self.assertEqual(result.health_state, "up")
+        self.assertEqual(result.status, "online")
+
 
 class TestNodeHealthCli(unittest.TestCase):
     """tools/node-health-cli/node_health.py — distinct impostor state."""
@@ -278,7 +375,10 @@ class TestNodeHealthCli(unittest.TestCase):
         fake = mock.MagicMock()
         fake.read.return_value = SPA_HTML
         fake.__enter__.return_value = fake
-        with mock.patch.object(mod, "urlopen", return_value=fake):
+        opener = mock.Mock()
+        opener.open.return_value = fake
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
             result = mod.check_health("https://rustchain.org", timeout=10)
         self.assertEqual(result.state, "impostor")
         self.assertIs(result.ok, False)
@@ -289,7 +389,10 @@ class TestNodeHealthCli(unittest.TestCase):
         fake = mock.MagicMock()
         fake.read.return_value = GENUINE_BYTES
         fake.__enter__.return_value = fake
-        with mock.patch.object(mod, "urlopen", return_value=fake):
+        opener = mock.Mock()
+        opener.open.return_value = fake
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
             result = mod.check_health("https://rustchain.org", timeout=10)
         self.assertEqual(result.state, "up")
         self.assertIs(result.ok, True)
@@ -301,10 +404,46 @@ class TestNodeHealthCli(unittest.TestCase):
         fake = mock.MagicMock()
         fake.read.return_value = SPA_HTML
         fake.__enter__.return_value = fake
-        with mock.patch.object(mod, "urlopen", return_value=fake):
+        opener = mock.Mock()
+        opener.open.return_value = fake
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
             result = mod.run_checks("https://rustchain.org", timeout=10)
         self.assertIs(result.overall_ok, False)
         self.assertNotEqual(result.exit_code, mod.EXIT_OK)
+
+    def test_cross_host_redirect_is_impostor(self):
+        mod = self.mod
+        import urllib.error
+        error = urllib.error.HTTPError(
+            "https://rustchain.org/health", 302, "Found",
+            {"Location": "https://other.invalid/health"}, None)
+        opener = mock.Mock()
+        opener.open.side_effect = error
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
+            result = mod.check_health("https://rustchain.org", timeout=10)
+        self.assertEqual(result.state, "impostor")
+        self.assertIs(result.ok, False)
+
+    def test_same_host_redirect_is_followed(self):
+        mod = self.mod
+        import urllib.error
+        redirect = urllib.error.HTTPError(
+            "https://rustchain.org/health", 302, "Found",
+            {"Location": "https://rustchain.org/health"}, None)
+        fake = mock.MagicMock()
+        fake.read.return_value = GENUINE_BYTES
+        fake.__enter__.return_value = fake
+        fake.status = 200
+        fake.headers = {"Content-Type": JSON_CT}
+        opener = mock.Mock()
+        opener.open.side_effect = [redirect, fake]
+        with mock.patch.object(mod.urllib.request, "build_opener",
+                               return_value=opener):
+            result = mod.check_health("https://rustchain.org", timeout=10)
+        self.assertEqual(result.state, "up")
+        self.assertIs(result.ok, True)
 
 
 # ── Parity: vendored copies must agree with the canonical probe ─────────────

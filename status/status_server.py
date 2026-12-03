@@ -14,6 +14,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
@@ -72,13 +73,47 @@ def save_state():
     }, default=str, indent=2))
 
 
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _CrossHostRedirect(ValueError):
+    """A /health fetch redirected to a different host: impostor, not up."""
+
+
+def _get_no_cross_host_redirect(endpoint, verify, timeout=10):
+    """GET ``endpoint`` without following cross-host redirects.
+
+    ``requests`` follows redirects by default, so a dead node's address
+    that 302s to a different host would read as "up" for the wrong
+    machine. Same-host hops (e.g. http -> https) are followed, up to 5.
+    Returns the final response; raises _CrossHostRedirect on a cross-host
+    hop.
+    """
+    current = endpoint
+    for _hop in range(6):
+        resp = requests.get(current, timeout=timeout, verify=verify,
+                            allow_redirects=False)
+        location = resp.headers.get("Location", "") or ""
+        if resp.status_code in _REDIRECT_STATUSES and location:
+            nxt = urljoin(current, location)
+            if urlparse(nxt).hostname != urlparse(current).hostname:
+                raise _CrossHostRedirect(
+                    "cross-host redirect from %s to %s: %s"
+                    % (urlparse(current).hostname,
+                       urlparse(nxt).hostname, location))
+            current = nxt
+            continue
+        return resp
+    raise ValueError("too many redirects fetching %s" % endpoint)
+
+
 def check_node(node):
     """Poll a single node and return status dict."""
     start = time.time()
     try:
         _cert = os.path.expanduser("~/.rustchain/node_cert.pem")
         _verify = _cert if os.path.exists(_cert) else True
-        resp = requests.get(node["endpoint"], timeout=10, verify=_verify)
+        resp = _get_no_cross_host_redirect(node["endpoint"], _verify)
         elapsed_ms = round((time.time() - start) * 1000)
         # The BODY decides, never the status code alone: a 200 from an
         # unrelated site is "impostor", not "up".
@@ -112,6 +147,15 @@ def check_node(node):
             "version": probe.version or "unknown",
             "uptime": probe.uptime_s or 0,
             "checked_at": checked_at,
+        }
+    except _CrossHostRedirect as e:
+        elapsed_ms = round((time.time() - start) * 1000)
+        return {
+            "up": False,
+            "state": "impostor",
+            "error": str(e)[:200],
+            "response_ms": elapsed_ms,
+            "checked_at": datetime.utcnow().isoformat() + "Z",
         }
     except Exception as e:
         elapsed_ms = round((time.time() - start) * 1000)

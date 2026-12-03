@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import threading
 import requests
 from flask import Flask, jsonify, render_template_string, send_from_directory
@@ -45,8 +45,9 @@ STATES = (STATE_UP, STATE_DOWN, STATE_IMPOSTOR, STATE_DEGRADED, STATE_UNREACHABL
 # A /health body without any of these is not a node body.
 REQUIRED_KEYS = ("ok", "version", "uptime_s")
 
-# Slots behind the tip before a live node counts as degraded.
-DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 600
+# Slots behind the tip before a live node counts as degraded (slots are
+# 600 s each, so 6 = ~1 h).
+DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 6
 
 
 @dataclass
@@ -411,6 +412,40 @@ def cleanup_old_data():
         logger.info(f"Cleaned up {deleted} old records")
 
 
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _CrossHostRedirect(ValueError):
+    """A /health fetch redirected to a different host: impostor, not up."""
+
+
+def _get_no_cross_host_redirect(endpoint, verify, timeout=10):
+    """GET ``endpoint`` without following cross-host redirects.
+
+    ``requests`` follows redirects by default, so a dead node's address
+    that 302s to a different host would read as "up" for the wrong
+    machine. Same-host hops (e.g. http -> https) are followed, up to 5.
+    Returns the final response; raises _CrossHostRedirect on a cross-host
+    hop.
+    """
+    current = endpoint
+    for _hop in range(6):
+        resp = requests.get(current, timeout=timeout, verify=verify,
+                            allow_redirects=False)
+        location = resp.headers.get("Location", "") or ""
+        if resp.status_code in _REDIRECT_STATUSES and location:
+            nxt = urljoin(current, location)
+            if urlparse(nxt).hostname != urlparse(current).hostname:
+                raise _CrossHostRedirect(
+                    "cross-host redirect from %s to %s: %s"
+                    % (urlparse(current).hostname,
+                       urlparse(nxt).hostname, location))
+            current = nxt
+            continue
+        return resp
+    raise ValueError("too many redirects fetching %s" % endpoint)
+
+
 def check_node_health(node_config: dict) -> NodeStatus:
     """Check health of a single node"""
     start_time = time.time()
@@ -424,11 +459,8 @@ def check_node_health(node_config: dict) -> NodeStatus:
         else:
             verify = False  # Plain HTTP has no TLS to verify
         
-        response = requests.get(
-            node_config['endpoint'],
-            timeout=10,
-            verify=verify
-        )
+        response = _get_no_cross_host_redirect(
+            node_config['endpoint'], verify)
         response_time_ms = (time.time() - start_time) * 1000
         
         # The BODY decides, never the status code alone: a 200 from an
@@ -516,6 +548,21 @@ def check_node_health(node_config: dict) -> NodeStatus:
             current_epoch=0,
             timestamp=timestamp,
             error="Connection Error"
+        )
+    except _CrossHostRedirect as e:
+        return NodeStatus(
+            node_id=node_config['id'],
+            name=node_config['name'],
+            endpoint=node_config['endpoint'],
+            location=node_config['location'],
+            status='impostor',
+            response_time_ms=(time.time() - start_time) * 1000,
+            version='unknown',
+            uptime_s=0,
+            active_miners=0,
+            current_epoch=0,
+            timestamp=timestamp,
+            error=str(e)
         )
     except Exception as e:
         return NodeStatus(

@@ -21,6 +21,9 @@ from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
+import urllib.request
+import urllib.error
+from urllib.parse import urljoin, urlparse
 from pathlib import Path
 
 # One shared /health body validator. In a checkout this imports the
@@ -53,8 +56,9 @@ except ImportError:  # standalone copy: use the vendored classifier below
     # A /health body without any of these is not a node body.
     REQUIRED_KEYS = ("ok", "version", "uptime_s")
 
-    # Slots behind the tip before a live node counts as degraded.
-    DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 600
+    # Slots behind the tip before a live node counts as degraded (slots are
+    # 600 s each, so 6 = ~1 h).
+    DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 6
 
 
     @dataclass
@@ -282,6 +286,70 @@ class CheckResult:
     exit_code: int
 
 
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _CrossHostRedirect(ValueError):
+    """A fetch redirected to a different host: impostor, not up."""
+
+
+class _NoFollowRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not follow redirects: surface the 3xx as an HTTPError instead.
+
+    urllib follows redirects by default, so a dead node's address that 302s
+    to a different host would read as "up" for the wrong machine. Returning
+    None here makes ``http_error_302`` fall through to the default error
+    handler, which raises HTTPError carrying the Location header.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen_nofollow(request, timeout):
+    """Open one request without following cross-host redirects.
+
+    Same-host hops (e.g. http -> https) are followed, up to 5. Returns the
+    final response; raises _CrossHostRedirect on a cross-host hop and
+    HTTPError for other error statuses, like urlopen.
+    """
+    opener = urllib.request.build_opener(_NoFollowRedirectHandler())
+    current = request
+    for _hop in range(6):
+        try:
+            resp = opener.open(current, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            try:
+                location = exc.headers.get("Location", "") or ""
+            except Exception:
+                location = ""
+            if exc.code in _REDIRECT_STATUSES and location:
+                nxt = urljoin(current.full_url, location)
+                if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                    raise _CrossHostRedirect(
+                        "cross-host redirect from %s to %s: %s"
+                        % (urlparse(current.full_url).hostname,
+                           urlparse(nxt).hostname, location))
+                current = urllib.request.Request(
+                    nxt, headers=dict(current.header_items()))
+                continue
+            raise
+        location = resp.headers.get("Location", "") or ""
+        status = getattr(resp, "status", 200)
+        if status in _REDIRECT_STATUSES and location:
+            nxt = urljoin(current.full_url, location)
+            if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                raise _CrossHostRedirect(
+                    "cross-host redirect from %s to %s: %s"
+                    % (urlparse(current.full_url).hostname,
+                       urlparse(nxt).hostname, location))
+            current = urllib.request.Request(
+                nxt, headers=dict(current.header_items()))
+            continue
+        return resp
+    raise ValueError("too many redirects fetching %s" % request.full_url)
+
+
 def fetch_json(url: str, timeout: int = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     """Fetch JSON data from URL with retry logic"""
     last_error = None
@@ -289,7 +357,7 @@ def fetch_json(url: str, timeout: int = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     for attempt in range(DEFAULT_RETRIES):
         try:
             req = Request(url, headers={"Accept": "application/json"})
-            with urlopen(req, timeout=timeout) as response:
+            with _urlopen_nofollow(req, timeout=timeout) as response:
                 payload = response.read().decode("utf-8")
             data = json.loads(payload)
             if not isinstance(data, dict):
@@ -343,7 +411,7 @@ def check_health(node_url: str, timeout: int) -> HealthStatus:
     url = f"{node_url.rstrip('/')}/health"
     try:
         req = Request(url, headers={"Accept": "application/json"})
-        with urlopen(req, timeout=timeout) as response:
+        with _urlopen_nofollow(req, timeout=timeout) as response:
             status_code = getattr(response, "status", 200)
             if not isinstance(status_code, int) or isinstance(status_code, bool):
                 # urlopen only returns a response object for 2xx.
@@ -361,6 +429,17 @@ def check_health(node_url: str, timeout: int) -> HealthStatus:
                 error=probe.detail or None,
                 state=probe.state,
             )
+    except _CrossHostRedirect as e:
+        return HealthStatus(
+            ok=False,
+            version=None,
+            uptime_s=None,
+            db_rw=None,
+            backup_age_hours=None,
+            tip_age_slots=None,
+            error=str(e),
+            state="impostor",
+        )
     except HTTPError as e:
         try:
             raw = e.read() or b""
@@ -440,7 +519,7 @@ def check_reachability(node_url: str, endpoints: List[str], timeout: int) -> Lis
         
         try:
             req = Request(url, headers={"Accept": "application/json"})
-            with urlopen(req, timeout=timeout) as response:
+            with _urlopen_nofollow(req, timeout=timeout) as response:
                 latency_ms = (time.time() - start_time) * 1000
                 results.append(ReachabilityStatus(
                     endpoint=endpoint,
@@ -449,6 +528,15 @@ def check_reachability(node_url: str, endpoints: List[str], timeout: int) -> Lis
                     status_code=response.status,
                     error=None
                 ))
+        except _CrossHostRedirect as e:
+            latency_ms = (time.time() - start_time) * 1000
+            results.append(ReachabilityStatus(
+                endpoint=endpoint,
+                reachable=False,
+                latency_ms=round(latency_ms, 2),
+                status_code=None,
+                error=str(e)
+            ))
         except HTTPError as e:
             latency_ms = (time.time() - start_time) * 1000
             results.append(ReachabilityStatus(
