@@ -102,7 +102,8 @@ The node is configured entirely through **environment variables** (there is no
 | `RC_P2P_SECRET` | — (omit) | issued privately | Authenticated P2P mesh HMAC key (signs requests via `X-P2P-Sig`). Settlement nodes only. Only crosses the network as the legacy `X-P2P-Key` while `RC_P2P_SEND_LEGACY_KEY` allows it (see below). |
 | `RC_P2P_SEND_LEGACY_KEY` | — | rollout | Also send the raw secret as legacy `X-P2P-Key`, for peers on old code. Unset = on (step 1). `0` = never. `host1,host2` = only to those peers. |
 | `RC_P2P_ACCEPT_LEGACY_KEY` | — | rollout | Still accept the raw `X-P2P-Key` from old peers (logs a deprecation warning per peer IP). Unset = on. `0` = signed requests only. |
-| `RC_P2P_ACCEPT_HOSTS` | — | optional | Extra comma-separated names/IPs this node may be addressed as, when the `Host` header does not show the name peers sign for. |
+| `RC_P2P_SELF_URLS` | — | set it | Comma-separated URLs this node is reached at by peers (e.g. `https://50.28.86.153,http://50.28.86.153:8099`). Signed requests must name one of these hosts. Unset = the receiver trusts the request's `Host` header, so a captured request can be replayed to another node. Same variable the block-sync auth uses. |
+| `RC_P2P_ACCEPT_HOSTS` | — | optional | Extra comma-separated bare names/IPs this node may be addressed as. |
 
 ### P2P auth rollout (settlement nodes)
 
@@ -118,7 +119,12 @@ everyone still on old code:
    old code (for example the external peers). Upgraded peers now get only the
    signature. The secret stays in cleartext toward the listed peers until
    they upgrade.
-3. **Close the window.** When the receivers' logs show no more
+3. **Pin each node's identity.** Set `RC_P2P_SELF_URLS` on every node to the
+   URLs its peers use for it (check each peer's peer list, including any
+   Tailscale URL). Watch for `P2P request signature ... failed (bad_signature);
+   accepted via legacy X-P2P-Key` in the logs: that means a peer signs for a
+   name that is not in the list.
+4. **Close the window.** When the receivers' logs show no more
    `DEPRECATED: peer ... raw X-P2P-Key` warnings, set
    `RC_P2P_SEND_LEGACY_KEY=0` and `RC_P2P_ACCEPT_LEGACY_KEY=0` on every node,
    then rotate `RC_P2P_SECRET` (the old value has been sent in the clear).

@@ -356,10 +356,16 @@ logger = logging.getLogger(__name__)
 #               "\n" TS "\n" NONCE "\n" TARGET_HOSTNAME
 #
 # TARGET_HOSTNAME is the lowercase hostname/IP of the URL the sender called,
-# without port, so a captured request cannot be replayed against another
-# node. The port is left out because nginx's `$host` drops it. A receiver
-# that is reached under a name it cannot see in its Host header can list
-# extra names in RC_P2P_ACCEPT_HOSTS (comma separated).
+# without port. The port is left out because nginx's `$host` drops it.
+# The receiver checks it against its OWN names, taken from RC_P2P_SELF_URLS
+# (comma-separated URLs this node is reached at; the same variable the block
+# sync auth uses) plus RC_P2P_ACCEPT_HOSTS (extra bare names/IPs). Only then
+# can a request captured on its way to node A not be replayed against node B.
+# If neither is set, the receiver falls back to its Host header. That keeps
+# zero-config nodes working, but the Host header is chosen by the client, so
+# in that mode a captured request CAN be replayed to another node (with a
+# forged Host) within the window. Set RC_P2P_SELF_URLS before turning the
+# legacy flags off.
 #
 # The receiver checks: |now - ts| <= P2P_AUTH_WINDOW_S, constant-time
 # signature compare, and the nonce was not seen before (shared SQLite table
@@ -439,6 +445,24 @@ def _canonical_hostname(host: str) -> str:
     return host.rstrip(".")
 
 
+_host_unbound_warned = False
+
+
+def _p2p_self_hosts() -> Set[str]:
+    """This node's own names: RC_P2P_SELF_URLS hostnames + RC_P2P_ACCEPT_HOSTS."""
+    hosts: Set[str] = set()
+    for url in os.environ.get("RC_P2P_SELF_URLS", "").split(","):
+        url = url.strip()
+        if url:
+            name = urlparse(url if "://" in url else f"//{url}").hostname
+            if name:
+                hosts.add(_canonical_hostname(name))
+    for extra in os.environ.get("RC_P2P_ACCEPT_HOSTS", "").split(","):
+        if extra.strip():
+            hosts.add(_canonical_hostname(extra))
+    return hosts
+
+
 def p2p_canonical_request(method: str, path: str, body: bytes, ts: str,
                           nonce: str, host: str) -> bytes:
     return "\n".join([
@@ -507,8 +531,14 @@ class P2PNonceStore:
                 logger.warning(f"P2P nonce store: DB unavailable ({e}); "
                                "using per-process memory")
 
-    def check_and_add(self, nonce: str) -> bool:
-        """True if the nonce is new (and is now recorded), False on replay."""
+    def check_and_add(self, nonce: str) -> Optional[bool]:
+        """True if the nonce is new (and is now recorded), False on replay,
+        None if the shared DB store cannot be checked right now.
+
+        Once the shared table is in use, a DB error must not fall back to the
+        per-process memory cache: the other gunicorn workers cannot see that
+        cache, so the same request would be accepted once per worker.
+        """
         now = int(time.time())
         if self._db_ok:
             try:
@@ -522,7 +552,8 @@ class P2PNonceStore:
                         (nonce, now))
                     return cur.rowcount == 1
             except Exception as e:
-                logger.warning(f"P2P nonce store DB error ({e}); using memory")
+                logger.warning(f"P2P nonce store DB error ({e}); rejecting request")
+                return None
         with self._lock:
             if self._mem.contains(nonce):
                 return False
@@ -541,6 +572,10 @@ def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
     nonce = (headers.get("X-P2P-Nonce") or "").strip().lower()
     if not sig:
         return False, "missing_signature"
+    # HMAC-SHA256 hex is exactly 64 hex chars. Checking that first also keeps
+    # non-ASCII header bytes away from hmac.compare_digest (TypeError -> 500).
+    if len(sig) != 64 or not set(sig) <= _HEX_CHARS:
+        return False, "bad_signature"
     if not ts_raw or not nonce:
         return False, "missing_ts_or_nonce"
     if not (16 <= len(nonce) <= 64) or not set(nonce) <= _HEX_CHARS:
@@ -553,10 +588,17 @@ def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
     if abs(now - ts) > P2P_AUTH_WINDOW_S:
         return False, "stale_timestamp"
 
-    hosts = {_canonical_hostname(host)}
-    for extra in os.environ.get("RC_P2P_ACCEPT_HOSTS", "").split(","):
-        if extra.strip():
-            hosts.add(_canonical_hostname(extra))
+    hosts = _p2p_self_hosts()
+    if not os.environ.get("RC_P2P_SELF_URLS", "").strip():
+        # No configured identity: trust the (client-chosen) Host header.
+        # See "TARGET_HOSTNAME" above for what that gives up.
+        global _host_unbound_warned
+        if not _host_unbound_warned:
+            _host_unbound_warned = True
+            logger.warning("RC_P2P_SELF_URLS is not set: P2P request signatures are "
+                           "bound to the request's Host header, so a captured request "
+                           "can be replayed to another node. Set RC_P2P_SELF_URLS.")
+        hosts.add(_canonical_hostname(host))
     if not any(
         hmac.compare_digest(
             sig, p2p_request_signature(secret, method, path, body, ts_raw, nonce, h))
@@ -565,7 +607,10 @@ def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
         return False, "bad_signature"
     # Record the nonce only after the signature checks out, so unauthenticated
     # traffic cannot fill the table or burn a legitimate peer's nonce.
-    if not nonce_store.check_and_add(nonce):
+    fresh = nonce_store.check_and_add(nonce)
+    if fresh is None:
+        return False, "nonce_store_unavailable"
+    if not fresh:
         return False, "replayed_nonce"
     return True, "ok"
 
@@ -2122,7 +2167,9 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
                 return None
 
         provided = request.headers.get("X-P2P-Key", "")
-        if provided and p2p_accept_legacy_key() and hmac.compare_digest(provided, P2P_SECRET):
+        # Compare bytes: str compare_digest raises TypeError on non-ASCII input.
+        if provided and p2p_accept_legacy_key() and hmac.compare_digest(
+                provided.encode("utf-8"), P2P_SECRET.encode("utf-8")):
             if reason != "missing_signature":
                 logger.warning(f"P2P request signature from {peer_ip} failed "
                                f"({reason}); accepted via legacy X-P2P-Key")

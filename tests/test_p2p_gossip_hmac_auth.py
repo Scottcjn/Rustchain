@@ -31,7 +31,8 @@ WRONG = "not-the-fleet-secret-0000000000000000"
 
 @pytest.fixture(autouse=True)
 def _clean_flags(monkeypatch):
-    for name in ("RC_P2P_ACCEPT_LEGACY_KEY", "RC_P2P_SEND_LEGACY_KEY", "RC_P2P_ACCEPT_HOSTS"):
+    for name in ("RC_P2P_ACCEPT_LEGACY_KEY", "RC_P2P_SEND_LEGACY_KEY", "RC_P2P_ACCEPT_HOSTS",
+                 "RC_P2P_SELF_URLS"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -343,3 +344,66 @@ def test_forged_gossip_message_through_real_layer_returns_401(tmp_path):
     resp = _post(client, body, _signed("POST", "/p2p/gossip", body))
     assert resp.status_code == 401
     assert resp.get_json()["status"] == "invalid_signature"
+
+
+# --- review r2 ---------------------------------------------------------------
+
+def test_forged_host_header_cannot_replay_to_another_node_when_self_urls_set(tmp_path, monkeypatch):
+    # A request captured on its way to node1 is replayed to node2 with
+    # "Host: <node1>". node2 has its own nonce table, so only the host
+    # binding can stop it, and the Host header is chosen by the attacker.
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "https://50.28.86.153,http://50.28.86.153:8099")
+    node2, handled = _client(tmp_path)
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body, host="50.28.86.131")
+    resp = node2.post("/p2p/gossip", data=body, headers=headers,
+                      content_type="application/json", base_url="http://50.28.86.131:8099")
+    assert resp.status_code == 401
+    assert resp.get_json()["reason"] == "bad_signature"
+    assert handled.handled == []
+    # A request really addressed to node2 still verifies, whatever Host says.
+    headers = _signed("POST", "/p2p/gossip", body, host="50.28.86.153")
+    resp = node2.post("/p2p/gossip", data=body, headers=headers,
+                      content_type="application/json", base_url="http://127.0.0.1:8099")
+    assert resp.status_code == 200
+
+
+def test_without_self_urls_host_header_is_trusted(tmp_path):
+    # Documents the zero-config fallback (and why RC_P2P_SELF_URLS matters).
+    node2, _ = _client(tmp_path)
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body, host="50.28.86.131")
+    resp = node2.post("/p2p/gossip", data=body, headers=headers,
+                      content_type="application/json", base_url="http://50.28.86.131:8099")
+    assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("header, value", [
+    ("X-P2P-Sig", "\u00e9" * 64),
+    ("X-P2P-Sig", "zz" * 32),
+    ("X-P2P-Sig", "ab" * 31),
+    ("X-P2P-Key", "\u00e9-not-the-secret"),
+])
+def test_malformed_auth_headers_get_401_not_500(tmp_path, header, value):
+    client, node = _client(tmp_path)
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body)
+    if header == "X-P2P-Key":
+        headers = {}
+    headers[header] = value
+    resp = _post(client, body, headers)
+    assert resp.status_code == 401
+    assert node.handled == []
+
+
+def test_nonce_store_fails_closed_when_shared_db_errors(tmp_path):
+    store = gossip.P2PNonceStore(str(tmp_path / "p2p.db"))
+    assert store._db_ok
+    store.db_path = str(tmp_path / "missing-dir" / "p2p.db")  # connect() now fails
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body)
+    ok, reason = gossip.verify_p2p_request_auth(
+        "POST", "/p2p/gossip", body, "localhost", headers, store)
+    assert (ok, reason) == (False, "nonce_store_unavailable")
+    # ...and it did not quietly record the nonce in per-process memory.
+    assert not store._mem.contains(headers["X-P2P-Nonce"])
