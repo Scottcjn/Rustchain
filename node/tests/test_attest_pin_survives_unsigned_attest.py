@@ -171,5 +171,30 @@ class TestPinSurvivesUnsignedAttest(unittest.TestCase):
         self.assertEqual(self._pinned_key(db_path, "fresh-miner"), "cd" * 32)
 
 
+    @unittest.skipUnless(HAVE_NACL, "pynacl not installed")
+    def test_pin_rejects_unsigned_when_flag_on(self):
+        """Verify that RTC_ATTEST_REJECT_UNSIGNED_WHEN_PINNED=1 rejects unsigned attests even in log_only mode if a key is pinned."""
+        mod, db_path = self._load_module("rustchain_attest_pin_reject_unsigned", "pin_reject_unsigned.db")
+        miner = "pin-reject-miner"
+        miner_id = "pin-reject-miner"
+
+        # 1. Honest miner attests WITH signature
+        nonce = self._get_challenge(mod)
+        sig_hex, pubkey_hex = _sign_message(miner_id, miner, nonce, "deadbeef")
+        status, body = self._submit(mod, self._payload(miner, nonce, "deadbeef", sig_hex, pubkey_hex, miner_id))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._pinned_key(db_path, miner), pubkey_hex)
+
+        # 2. Unsigned re-attest with flag ON must be rejected with 400 / MISSING_SIGNATURE
+        os.environ["RTC_ATTEST_REJECT_UNSIGNED_WHEN_PINNED"] = "1"
+        try:
+            nonce2 = self._get_challenge(mod)
+            status, body = self._submit(mod, self._payload(miner, nonce2, "cafebabe", miner_id=miner_id))
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body.get("code"), "MISSING_SIGNATURE")
+            self.assertEqual(self._pinned_key(db_path, miner), pubkey_hex)
+        finally:
+            os.environ.pop("RTC_ATTEST_REJECT_UNSIGNED_WHEN_PINNED", None)
 if __name__ == "__main__":
     unittest.main()
+
