@@ -106,7 +106,10 @@ if [ ! -f "$OSSL_PREFIX/lib/libssl.3.dylib" ]; then
     if [ "$RUN_TESTS" = 1 ]; then
         # TZ=UTC: test_asn1_time's helper ignores daylight saving where timegm()
         # is not used, so it fails by one hour in DST time zones.
-        PATH="$PERL_PREFIX/bin:$PATH" TZ=UTC HARNESS_JOBS="$JOBS" make test
+        # DYLD_LIBRARY_PATH: providers/legacy.dylib links libcrypto by its install
+        # path, which does not exist until `make install`; test_includes points
+        # the loader at the build tree only on AIX, so do it here for Darwin.
+        PATH="$PERL_PREFIX/bin:$PATH" TZ=UTC DYLD_LIBRARY_PATH="$PWD" HARNESS_JOBS="$JOBS" make test
     fi
     PATH="$PERL_PREFIX/bin:$PATH" make install_sw install_ssldirs
 fi
