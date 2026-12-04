@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Regression tests for bounty #2819:
-1. Under UTXO_DUAL_WRITE=1, /utxo/transfer must register the receiver's output
-   (output_index=0) in account_mirror_boxes without poisoning the sender's
-   own non-mirror change output (output_index=1), so the sender can execute
-   subsequent transfers from their change.
-2. /utxo/transfer must reject self-transfers (from_address == to_address) so a
-   sender cannot convert their own non-mirror UTXOs into locked mirror boxes.
-3. mempool_add() must not inject a synthetic 'timestamp' into tx_data_json when
-    the caller omitted 'timestamp', allowing _mempool_claim_matches_tx() to
-   match when apply_transaction() is called in a later second.
+1. Under UTXO_DUAL_WRITE=1, every output of a transfer (recipient and sender
+   change) must be registered in account_mirror_boxes, matching the #8388
+   account-ledger shadow contract and preventing cross-ledger double spends.
+2. Self-transfer rejection applies only in dual-write mode; ordinary UTXO
+   self-consolidation remains supported when dual-write is disabled.
+3. A mirror provenance uniqueness conflict must return a coded error and roll
+   back the UTXO, account balance, and ledger changes atomically.
+4. mempool admission pins the server timestamp when the client omits it, and
+   claim matching rejects missing or mismatched timestamps.
 """
 import hashlib
 import json
@@ -131,7 +131,7 @@ class TestBounty2819DualWriteChangeAndMempoolTimestamp(unittest.TestCase):
             )
             conn.commit()
 
-    def test_dual_write_sender_change_remains_spendable_on_second_transfer(self):
+    def test_dual_write_registers_all_outputs_and_blocks_utxo_respend(self):
         self._seed(SENDER, 100)
         r1 = self.client.post("/utxo/transfer", json={
             "from_address": SENDER, "to_address": RECIPIENT,
@@ -139,40 +139,87 @@ class TestBounty2819DualWriteChangeAndMempoolTimestamp(unittest.TestCase):
         })
         self.assertEqual(r1.status_code, 200, r1.get_json())
         self.assertEqual(r1.get_json()["change_rtc"], 90.0)
-
-        r2 = self.client.post("/utxo/transfer", json={
-            "from_address": SENDER, "to_address": RECIPIENT,
-            "amount_rtc": 15.0, "public_key": "aa" * 32, "signature": "bb" * 64, "nonce": 2,
-        })
-        self.assertEqual(r2.status_code, 200, r2.get_json())
-        self.assertEqual(r2.get_json()["change_rtc"], 75.0)
-        self.assertEqual(self.utxo_db.get_balance(SENDER), 75 * UNIT)
-        self.assertEqual(self.utxo_db.get_balance(RECIPIENT), 25 * UNIT)
+        self.assertEqual(self.utxo_db.get_balance(SENDER), 90 * UNIT)
+        self.assertEqual(self.utxo_db.get_balance(RECIPIENT), 10 * UNIT)
 
         with sqlite3.connect(self.db_path) as conn:
+            transfer_tx_id = conn.execute(
+                "SELECT tx_id FROM utxo_transactions WHERE tx_type='transfer'"
+            ).fetchone()[0]
             rows = conn.execute(
                 """SELECT b.owner_address, b.output_index, m.box_id
                    FROM utxo_boxes AS b
                    LEFT JOIN account_mirror_boxes AS m ON m.box_id = b.box_id
-                   WHERE b.owner_address IN (?, ?)
-                   ORDER BY b.created_at, b.output_index""",
-                (SENDER, RECIPIENT),
+                   WHERE b.transaction_id = ?
+                   ORDER BY b.output_index""",
+                (transfer_tx_id,),
             ).fetchall()
-        recipient_outputs = [r for r in rows if r[0] == RECIPIENT and r[1] == 0]
-        sender_change = [r for r in rows if r[0] == SENDER and r[1] == 1]
-        self.assertEqual(len(recipient_outputs), 2)
-        self.assertTrue(all(r[2] is not None for r in recipient_outputs))
-        self.assertEqual(len(sender_change), 2)
-        self.assertTrue(all(r[2] is None for r in sender_change))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([(r[0], r[1]) for r in rows], [(RECIPIENT, 0), (SENDER, 1)])
+        self.assertTrue(all(r[2] is not None for r in rows))
 
-    def test_self_transfer_is_rejected(self):
+        # Mirrored change is not UTXO-spendable; it must move through the account
+        # path, otherwise the same shadow value could be spent in both ledgers.
+        r2 = self.client.post("/utxo/transfer", json={
+            "from_address": SENDER, "to_address": RECIPIENT,
+            "amount_rtc": 15.0, "public_key": "aa" * 32, "signature": "bb" * 64, "nonce": 2,
+        })
+        self.assertEqual(r2.status_code, 409, r2.get_json())
+        self.assertEqual(r2.get_json().get("code"), "ACCOUNT_MIRROR_BOX_NOT_SPENDABLE")
+        self.assertEqual(self.utxo_db.get_balance(SENDER), 90 * UNIT)
+        self.assertEqual(self.utxo_db.get_balance(RECIPIENT), 10 * UNIT)
+
+    def test_self_transfer_is_rejected_only_in_dual_write_mode(self):
         self._seed(SENDER, 100)
-        r = self.client.post("/utxo/transfer", json={
+        rejected = self.client.post("/utxo/transfer", json={
             "from_address": SENDER, "to_address": SENDER,
             "amount_rtc": 10.0, "public_key": "aa" * 32, "signature": "bb" * 64, "nonce": 1,
         })
-        self.assertEqual(r.status_code, 400, r.get_json())
-        self.assertEqual(r.get_json().get("code"), "SELF_TRANSFER_NOT_ALLOWED")
+        self.assertEqual(rejected.status_code, 400, rejected.get_json())
+        self.assertEqual(rejected.get_json().get("code"), "SELF_TRANSFER_NOT_ALLOWED")
+
+        # Re-register a separate app with dual-write disabled: plain UTXO
+        # self-consolidation is a supported operation and must remain available.
+        plain_app = Flask(__name__ + "_plain_utxo")
+        plain_app.config["TESTING"] = True
+        register_utxo_blueprint(
+            plain_app, self.utxo_db, self.db_path,
+            verify_sig_fn=lambda pk, msg, sig: True,
+            addr_from_pk_fn=lambda pk: SENDER,
+            current_slot_fn=lambda: 42,
+            dual_write=False,
+        )
+        plain_client = plain_app.test_client()
+        accepted = plain_client.post("/utxo/transfer", json={
+            "from_address": SENDER, "to_address": SENDER,
+            "amount_rtc": 10.0, "public_key": "aa" * 32, "signature": "bb" * 64, "nonce": 1,
+        })
+        self.assertEqual(accepted.status_code, 200, accepted.get_json())
+        self.assertEqual(self.utxo_db.get_balance(SENDER), 100 * UNIT)
+
+    def test_mirror_integrity_error_returns_coded_response_and_rolls_back(self):
+        self._seed(SENDER, 100)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""CREATE TRIGGER reject_mirror_insert
+                BEFORE INSERT ON account_mirror_boxes
+                BEGIN SELECT RAISE(ABORT, 'simulated mirror uniqueness failure'); END""")
+
+        response = self.client.post("/utxo/transfer", json={
+            "from_address": SENDER, "to_address": RECIPIENT,
+            "amount_rtc": 10.0, "public_key": "aa" * 32, "signature": "bb" * 64, "nonce": 1,
+        })
+        self.assertEqual(response.status_code, 409, response.get_json())
+        self.assertEqual(response.get_json().get("code"), "DUAL_WRITE_MIRROR_CONFLICT")
+        self.assertEqual(self.utxo_db.get_balance(SENDER), 100 * UNIT)
+        self.assertEqual(self.utxo_db.get_balance(RECIPIENT), 0)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM utxo_transactions WHERE tx_type='transfer'"
+            ).fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM ledger WHERE miner_id IN (?, ?) AND reason LIKE 'utxo_transfer_%'",
+                (SENDER, RECIPIENT),
+            ).fetchone()[0], 0)
 
     def test_mempool_pins_server_timestamp_and_rejects_missing_or_mismatched_apply(self):
         self._seed(SENDER, 50)
