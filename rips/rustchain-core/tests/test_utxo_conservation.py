@@ -96,6 +96,43 @@ class TestUtxoConservation(unittest.TestCase):
                 output_index=0,
             )
 
+    def test_amounts_must_be_plain_integers(self):
+        """NaN, floats, and bools must not enter the ledger as amounts."""
+        for invalid_value in [float("nan"), float("inf"), 1.5, True]:
+            with self.subTest(value=invalid_value):
+                with self.assertRaises(ValueError):
+                    Box(
+                        box_id=b"invalid-amount-box",
+                        value=invalid_value,
+                        proposition_bytes=Box.wallet_to_proposition(self.recipient),
+                        creation_height=2,
+                        transaction_id=b"\x02" * 32,
+                        output_index=0,
+                    )
+
+    def test_apply_and_mempool_reject_non_integer_fees(self):
+        """NaN and float fees must not bypass conservation checks."""
+        pool = TransactionPool(self.utxo)
+        output = Box(
+            box_id=b"valid-output-box",
+            value=10_000_000,
+            proposition_bytes=Box.wallet_to_proposition(self.recipient),
+            creation_height=2,
+            transaction_id=b"\x02" * 32,
+            output_index=0,
+        )
+
+        for invalid_fee in [float("nan"), 1.5, True]:
+            with self.subTest(fee=invalid_fee):
+                tx = Transaction(
+                    tx_type=TransactionType.TRANSFER,
+                    inputs=[TransactionInput(box_id=self.genesis_box.box_id, spending_proof=b"proof")],
+                    outputs=[output],
+                    fee=invalid_fee,
+                )
+                self.assertFalse(self.utxo.apply_transaction(tx, block_height=2))
+                self.assertFalse(pool.add_transaction(tx))
+
     def test_apply_transaction_rejects_negative_fee(self):
         """Negative fees must not be used to bypass value conservation."""
         out_inflated = Box(

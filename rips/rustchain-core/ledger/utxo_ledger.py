@@ -26,6 +26,17 @@ from enum import Enum
 from ..config.chain_params import ONE_RTC, GENESIS_HASH
 
 
+def _is_amount(value: Any) -> bool:
+    """Return whether a value is a plain integer nanoRTC amount.
+
+    ``bool`` is excluded because it subclasses ``int``. Floats, including
+    ``NaN`` and infinities, must not reach the conservation comparisons:
+    comparisons with ``NaN`` are false in both directions and can otherwise
+    bypass the fee/output bounds.
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 # =============================================================================
 # UTXO Box (Ergo-Compatible)
 # =============================================================================
@@ -53,7 +64,7 @@ class Box:
     registers: Dict[str, bytes] = field(default_factory=dict)  # R4-R9
 
     def __post_init__(self):
-        if self.value <= 0:
+        if not _is_amount(self.value) or self.value <= 0:
             raise ValueError(f"Box value must be strictly positive (nanoRTC > 0), got {self.value}")
         if not self.box_id:
             self.box_id = self._compute_id()
@@ -259,12 +270,12 @@ class UtxoSet:
         Returns:
             True if successful, False if validation fails
         """
-        # Validate: fee must be non-negative
-        if tx.fee < 0:
+        # Validate: fee must be a non-negative integer
+        if not _is_amount(tx.fee) or tx.fee < 0:
             return False
 
-        # Validate: all output values must be strictly positive
-        if any(out.value <= 0 for out in tx.outputs):
+        # Validate: all output values must be strictly positive integers
+        if any(not _is_amount(out.value) or out.value <= 0 for out in tx.outputs):
             return False
 
         # Validate: input box IDs must be distinct within the transaction
@@ -404,10 +415,10 @@ class TransactionPool:
         if tx.tx_id in self._pending:
             return False
 
-        # Check for non-negative fee and positive outputs
-        if tx.fee < 0:
+        # Check for a non-negative integer fee and positive integer outputs
+        if not _is_amount(tx.fee) or tx.fee < 0:
             return False
-        if any(out.value <= 0 for out in tx.outputs):
+        if any(not _is_amount(out.value) or out.value <= 0 for out in tx.outputs):
             return False
 
         # Check for duplicate inputs within transaction
