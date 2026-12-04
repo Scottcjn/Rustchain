@@ -1,0 +1,27 @@
+--- a/Python/thread_pthread.h
++++ b/Python/thread_pthread.h
+@@ -14,6 +14,9 @@
+ #undef destructor
+ #endif
+ #include <signal.h>
++#ifdef __APPLE__
++#  include <AvailabilityMacros.h>   // MAC_OS_X_VERSION_MIN_REQUIRED
++#endif
+ 
+ #if defined(__linux__)
+ #   include <sys/syscall.h>     /* syscall(SYS_gettid) */
+@@ -330,8 +333,14 @@
+     if (!initialized)
+         PyThread_init_thread();
+ #ifdef __APPLE__
++#  if MAC_OS_X_VERSION_MIN_REQUIRED < 1060
++    /* pthread_threadid_np() is 10.6+. On 10.4/10.5 use the thread's Mach port,
++       the identifier the system's own tools report for a thread. */
++    unsigned long native_id = (unsigned long)pthread_mach_thread_np(pthread_self());
++#  else
+     uint64_t native_id;
+     (void) pthread_threadid_np(NULL, &native_id);
++#  endif
+ #elif defined(__linux__)
+     pid_t native_id;
+     native_id = syscall(SYS_gettid);
