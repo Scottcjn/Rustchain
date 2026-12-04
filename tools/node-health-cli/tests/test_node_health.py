@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import node_health
+
 from node_health import (
     HealthStatus, EpochStatus, ReachabilityStatus, CheckResult,
     fetch_json, check_health, check_epoch, check_reachability,
@@ -25,7 +27,7 @@ from node_health import (
 class TestFetchJson(unittest.TestCase):
     """Test JSON fetch helper validation"""
 
-    @patch('node_health.urlopen')
+    @patch.object(node_health, "_urlopen_nofollow")
     def test_fetch_json_rejects_non_object_response(self, mock_urlopen):
         """Node health endpoints must return JSON objects."""
         mock_response = MagicMock()
@@ -237,7 +239,7 @@ class TestFormatJson(unittest.TestCase):
 class TestCheckFunctions(unittest.TestCase):
     """Test check functions with mocked responses"""
     
-    @patch('node_health.urlopen')
+    @patch.object(node_health, "_urlopen_nofollow")
     def test_check_health_success(self, mock_urlopen):
         """Test health check with successful response"""
         mock_response = MagicMock()
@@ -259,7 +261,7 @@ class TestCheckFunctions(unittest.TestCase):
         self.assertEqual(result.uptime_s, 3600)
         self.assertIsNone(result.error)
     
-    @patch('node_health.urlopen')
+    @patch.object(node_health, "_urlopen_nofollow")
     def test_check_health_failure(self, mock_urlopen):
         """Test health check with connection error"""
         mock_urlopen.side_effect = URLError("Connection refused")
@@ -270,7 +272,7 @@ class TestCheckFunctions(unittest.TestCase):
         self.assertIsNotNone(result.error)
         self.assertIn("Connection refused", result.error)
     
-    @patch('node_health.urlopen')
+    @patch.object(node_health, "_urlopen_nofollow")
     def test_check_epoch_success(self, mock_urlopen):
         """Test epoch check with successful response"""
         mock_response = MagicMock()
@@ -292,7 +294,7 @@ class TestCheckFunctions(unittest.TestCase):
         self.assertEqual(result.enrolled_miners, 42)
         self.assertIsNone(result.error)
     
-    @patch('node_health.urlopen')
+    @patch.object(node_health, "_urlopen_nofollow")
     def test_check_reachability(self, mock_urlopen):
         """Test reachability check"""
         mock_response = MagicMock()
