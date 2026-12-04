@@ -9,13 +9,18 @@ Now: 0 only when /rewards/settle returned 200 with a JSON object that does not
 say ``ok: false``; 1 otherwise. Logging is unchanged (stdout), plus a final
 SETTLEMENT FAILED line on the failure path.
 """
+import inspect
 import os
 import sys
 
 import requests
 import time
 
-NODE_URL = os.environ.get("RC_NODE_URL", "http://localhost:8099")
+NODE_URL = (
+    os.environ.get("RC_NODE_URL")
+    or os.environ.get("RUSTCHAIN_NODE_URL")
+    or "http://localhost:8099"
+).rstrip("/")
 
 EXIT_OK = 0
 EXIT_SETTLEMENT_FAILED = 1
@@ -37,12 +42,21 @@ def trigger_settlement():
     response text (str) on any other status, or None if anything raised."""
     try:
         resp = requests.get(f"{NODE_URL}/epoch", timeout=10)
+        if resp.status_code != 200:
+            raise RuntimeError(f"/epoch returned HTTP {resp.status_code}")
         epoch_info = resp.json()
         prev_epoch = _previous_settleable_epoch(epoch_info)
 
-        resp = requests.post(f"{NODE_URL}/rewards/settle",
-                           json={"epoch": prev_epoch},
-                           timeout=60)
+        admin_key = os.environ.get("RC_ADMIN_KEY") or os.environ.get("RC_SETTLE_KEY") or ""
+        post_kwargs = {"json": {"epoch": prev_epoch}, "timeout": 60}
+        if admin_key:
+            params = inspect.signature(requests.post).parameters
+            if "headers" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                post_kwargs["headers"] = {"X-Admin-Key": admin_key}
+
+        resp = requests.post(f"{NODE_URL}/rewards/settle", **post_kwargs)
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         print(f"[{ts}] Settlement for epoch {prev_epoch}: {resp.status_code}")
         if resp.status_code == 200:
