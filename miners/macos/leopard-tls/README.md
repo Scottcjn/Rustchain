@@ -27,6 +27,11 @@ On a Power Mac G5 (dual 2.0 GHz, Mac OS X 10.5.9), December 2026:
   in a US time zone, `test_asn1_time` fails by exactly one hour: its test
   helper ignores daylight saving on systems where it does not use `timegm()`.
   The library is not affected. The script runs the tests with `TZ=UTC`.
+- A second harness quirk: `test_includes` loads `providers/legacy.dylib`, which
+  links libcrypto at its *install* path, so before `make install` it reports
+  "Legacy provider is missing". OpenSSL's test script points the loader at the
+  build tree only on AIX; the script sets `DYLD_LIBRARY_PATH` to the build tree
+  for the test run, and the test then passes.
 - Python `test_ssl`, `test_hashlib`, `test_hmac`: 294 tests, 0 failures.
 - TLS 1.3 to pypi.org, `pip install requests` from PyPI, and the RustChain Mac
   miner attesting to `https://rustchain.org` with certificate verification.
