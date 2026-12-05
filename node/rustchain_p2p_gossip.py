@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import sqlite3
+from contextlib import closing
 import threading
 import time
 from dataclasses import dataclass, asdict, field
@@ -369,7 +370,8 @@ logger = logging.getLogger(__name__)
 #
 # The receiver checks: |now - ts| <= P2P_AUTH_WINDOW_S, constant-time
 # signature compare, and the nonce was not seen before (shared SQLite table
-# so all gunicorn workers see it; in-memory fallback if the DB is unusable).
+# so all gunicorn workers see it; if that DB is unusable the request is
+# refused, never checked against a per-process cache).
 #
 # ROLLOUT (two steps, because external peers may run older code):
 #   Step 1  Deploy this code everywhere. Both legacy flags default ON, so
@@ -510,8 +512,21 @@ def p2p_auth_headers(method: str, url: str, body: bytes = b"",
     return headers
 
 
+class NonceStoreUnavailable(Exception):
+    """The shared nonce table cannot be checked; the request must be refused."""
+
+
 class P2PNonceStore:
-    """Single-use nonce registry shared by all workers via SQLite."""
+    """Single-use nonce registry shared by all workers via SQLite.
+
+    With a db_path the shared table is the only store. If it cannot be used
+    (at startup or later) the request is refused, never checked against a
+    per-process cache: the other gunicorn workers cannot see that cache, so
+    the same signed request would be accepted once per worker. The table is
+    created lazily, so a DB that is briefly unusable at startup is picked up
+    again once it recovers. With db_path=None (single process, tests) the
+    in-memory cache is the store.
+    """
 
     def __init__(self, db_path: Optional[str], ttl: int = 2 * P2P_AUTH_WINDOW_S):
         self.db_path = db_path
@@ -520,29 +535,45 @@ class P2PNonceStore:
         self._lock = threading.Lock()
         self._db_ok = False
         self._last_prune = 0.0
-        if db_path:
-            try:
-                with sqlite3.connect(db_path, timeout=5) as conn:
-                    conn.execute(
-                        "CREATE TABLE IF NOT EXISTS p2p_auth_nonces "
-                        "(nonce TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
-                self._db_ok = True
-            except Exception as e:
-                logger.warning(f"P2P nonce store: DB unavailable ({e}); "
-                               "using per-process memory")
+        # Only None means "no shared DB". An empty path is a misconfigured DB,
+        # not a request for memory (and sqlite3.connect("") would open a new
+        # private temp DB per call, which never sees a replay).
+        self._use_db = db_path is not None
+        if self._use_db:
+            self._ensure_table()
 
-    def check_and_add(self, nonce: str) -> Optional[bool]:
-        """True if the nonce is new (and is now recorded), False on replay,
-        None if the shared DB store cannot be checked right now.
+    def _connect(self):
+        return closing(sqlite3.connect(self.db_path, timeout=5))
 
-        Once the shared table is in use, a DB error must not fall back to the
-        per-process memory cache: the other gunicorn workers cannot see that
-        cache, so the same request would be accepted once per worker.
-        """
-        now = int(time.time())
+    def _ensure_table(self) -> bool:
+        """Create the shared table once; retried on each request until it works."""
         if self._db_ok:
+            return True
+        if not self.db_path:
+            logger.warning("P2P nonce store: DB path is empty; "
+                           "rejecting signed P2P requests")
+            return False
+        try:
+            with self._connect() as conn, conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS p2p_auth_nonces "
+                    "(nonce TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+            self._db_ok = True
+        except Exception as e:
+            logger.warning(f"P2P nonce store: DB unavailable ({e}); "
+                           "rejecting signed P2P requests until it is reachable")
+        return self._db_ok
+
+    def check_and_add(self, nonce: str) -> bool:
+        """True if the nonce is new (and is now recorded), False on replay.
+
+        Raises NonceStoreUnavailable if the shared DB cannot be checked."""
+        now = int(time.time())
+        if self._use_db:
+            if not self._ensure_table():
+                raise NonceStoreUnavailable("shared nonce table not available")
             try:
-                with sqlite3.connect(self.db_path, timeout=5) as conn:
+                with self._connect() as conn, conn:
                     if now - self._last_prune > 60:
                         conn.execute("DELETE FROM p2p_auth_nonces WHERE ts < ?",
                                      (now - self.ttl,))
@@ -553,7 +584,7 @@ class P2PNonceStore:
                     return cur.rowcount == 1
             except Exception as e:
                 logger.warning(f"P2P nonce store DB error ({e}); rejecting request")
-                return None
+                raise NonceStoreUnavailable(str(e)) from e
         with self._lock:
             if self._mem.contains(nonce):
                 return False
@@ -607,8 +638,9 @@ def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
         return False, "bad_signature"
     # Record the nonce only after the signature checks out, so unauthenticated
     # traffic cannot fill the table or burn a legitimate peer's nonce.
-    fresh = nonce_store.check_and_add(nonce)
-    if fresh is None:
+    try:
+        fresh = nonce_store.check_and_add(nonce)
+    except NonceStoreUnavailable:
         return False, "nonce_store_unavailable"
     if not fresh:
         return False, "replayed_nonce"

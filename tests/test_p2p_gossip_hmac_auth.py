@@ -407,3 +407,52 @@ def test_nonce_store_fails_closed_when_shared_db_errors(tmp_path):
     assert (ok, reason) == (False, "nonce_store_unavailable")
     # ...and it did not quietly record the nonce in per-process memory.
     assert not store._mem.contains(headers["X-P2P-Nonce"])
+
+
+def test_nonce_store_fails_closed_when_shared_db_unusable_at_startup(tmp_path):
+    # The DB is configured but cannot be opened when the worker starts.
+    # Falling back to per-process memory would let each gunicorn worker
+    # accept the same signed request once, so the request must be refused.
+    db = tmp_path / "not-yet" / "p2p.db"
+    store = gossip.P2PNonceStore(str(db))
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body)
+    ok, reason = gossip.verify_p2p_request_auth(
+        "POST", "/p2p/gossip", body, "localhost", headers, store)
+    assert (ok, reason) == (False, "nonce_store_unavailable")
+    assert not store._mem.contains(headers["X-P2P-Nonce"])
+
+
+def test_nonce_store_recovers_when_shared_db_comes_back(tmp_path):
+    # Two workers start while the DB is unusable, then it becomes reachable:
+    # both must switch to the shared table, so a replay is still caught
+    # across workers.
+    db = tmp_path / "late" / "p2p.db"
+    worker_a = gossip.P2PNonceStore(str(db))
+    worker_b = gossip.P2PNonceStore(str(db))
+    db.parent.mkdir()
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body)
+    assert gossip.verify_p2p_request_auth(
+        "POST", "/p2p/gossip", body, "localhost", headers, worker_a) == (True, "ok")
+    assert gossip.verify_p2p_request_auth(
+        "POST", "/p2p/gossip", body, "localhost", headers, worker_b) == (
+        False, "replayed_nonce")
+
+
+def test_nonce_store_without_db_uses_memory(tmp_path):
+    # No DB configured (single process / tests): memory is the only store.
+    store = gossip.P2PNonceStore(None)
+    assert store.check_and_add("ab" * 16) is True
+    assert store.check_and_add("ab" * 16) is False
+
+
+def test_nonce_store_empty_db_path_fails_closed(tmp_path):
+    # An empty configured path is a broken DB setting, not "use memory".
+    store = gossip.P2PNonceStore("")
+    body = _body()
+    headers = _signed("POST", "/p2p/gossip", body)
+    ok, reason = gossip.verify_p2p_request_auth(
+        "POST", "/p2p/gossip", body, "localhost", headers, store)
+    assert (ok, reason) == (False, "nonce_store_unavailable")
+    assert not store._mem.contains(headers["X-P2P-Nonce"])
