@@ -38,7 +38,7 @@ common way to get stuck.
 > joins consensus, so its credentials (`RC_P2P_SECRET`, a fleet `RC_ADMIN_KEY`)
 > are issued privately and are **never published**. Do not invent or copy these
 > values — a self-generated `RC_P2P_SECRET` can never match the fleet's, and
-> every `/p2p/*` call would answer `401 valid X-P2P-Key required`.
+> every `/p2p/*` call would answer `401 unauthorized`.
 
 > **Set `RC_NODE_ROLE=sync` for a sync node.** The node's default role is
 > `settlement`, which *refuses to start* without `RC_P2P_SECRET` (this is
@@ -99,7 +99,37 @@ The node is configured entirely through **environment variables** (there is no
 | `RC_NODE_ID` | ✅ a label | ✅ a label | A name for this node, e.g. `sync-yourname-1`. |
 | `RC_ADMIN_KEY` | generate your own | fleet key (issued) | Admin API auth. For a sync node, generate your own: `openssl rand -hex 32`. |
 | `RUSTCHAIN_DB_PATH` | ✅ | ✅ | SQLite DB path (fallback env `DB_PATH`; default `./rustchain_v2.db`). |
-| `RC_P2P_SECRET` | — (omit) | issued privately | Authenticated P2P mesh HMAC (`X-P2P-Key`). Settlement nodes only. |
+| `RC_P2P_SECRET` | — (omit) | issued privately | Authenticated P2P mesh HMAC key (signs requests via `X-P2P-Sig`). Settlement nodes only. Only crosses the network as the legacy `X-P2P-Key` while `RC_P2P_SEND_LEGACY_KEY` allows it (see below). |
+| `RC_P2P_SEND_LEGACY_KEY` | — | rollout | Also send the raw secret as legacy `X-P2P-Key`, for peers on old code. Unset = on (step 1). `0` = never. `host1,host2` = only to those peers. |
+| `RC_P2P_ACCEPT_LEGACY_KEY` | — | rollout | Still accept the raw `X-P2P-Key` from old peers (logs a deprecation warning per peer IP). Unset = on. `0` = signed requests only. |
+| `RC_P2P_SELF_URLS` | — | set it | Comma-separated URLs this node is reached at by peers (e.g. `https://50.28.86.153,http://50.28.86.153:8099`). Signed requests must name one of these hosts. Unset = the receiver trusts the request's `Host` header, so a captured request can be replayed to another node. Same variable the block-sync auth uses. |
+| `RC_P2P_ACCEPT_HOSTS` | — | optional | Extra comma-separated bare names/IPs this node may be addressed as. |
+
+### P2P auth rollout (settlement nodes)
+
+Old nodes check only `X-P2P-Key`; new nodes sign requests with `X-P2P-Sig`.
+Upgrade in this order, or the first upgraded node stops gossiping to
+everyone still on old code:
+
+1. **Deploy the new code to every node you control, with both legacy flags
+   left at their default (on).** Each upgraded node sends the signature *and*
+   the raw key, and accepts either. Gossip keeps working with old peers.
+2. **Narrow the raw key.** Once node1 and node2 both run the new code, set
+   `RC_P2P_SEND_LEGACY_KEY` to the comma-separated IPs of the peers still on
+   old code (for example the external peers). Upgraded peers now get only the
+   signature. The secret stays in cleartext toward the listed peers until
+   they upgrade.
+3. **Pin each node's identity.** Set `RC_P2P_SELF_URLS` on every node to the
+   URLs its peers use for it (check each peer's peer list, including any
+   Tailscale URL). Watch for `P2P request signature ... failed (bad_signature);
+   accepted via legacy X-P2P-Key` in the logs: that means a peer signs for a
+   name that is not in the list.
+4. **Close the window.** When the receivers' logs show no more
+   `DEPRECATED: peer ... raw X-P2P-Key` warnings, set
+   `RC_P2P_SEND_LEGACY_KEY=0` and `RC_P2P_ACCEPT_LEGACY_KEY=0` on every node,
+   then rotate `RC_P2P_SECRET` (the old value has been sent in the clear).
+
+Signed requests are valid for 5 minutes, so keep node clocks in NTP sync.
 
 Addresses are `RTC` + 40 hex characters (for example
 `RTCa1b2c3d4e5f6789012345678901234567890abcd`). They are **not** `rust1…`.
@@ -184,12 +214,16 @@ requirements-node.txt`, then run the node with Python/gunicorn per
 
 **Fix:** Set `RC_NODE_ROLE=sync`. Never invent a placeholder secret.
 
-#### `{"error":"unauthorized","message":"valid X-P2P-Key required"}` (HTTP 401)
+#### `{"error":"unauthorized","message":"valid P2P request signature (X-P2P-Sig) required"}` (HTTP 401)
 
 **Cause:** You (or your node) called a fleet-only P2P endpoint — `/p2p/state`,
 `/p2p/attestation_state`, `/p2p/peers`, `/p2p/gossip` — without the fleet's
-shared `RC_P2P_SECRET`. The `X-P2P-Key` header must equal the *receiving*
-node's secret; a secret you generated yourself can never match.
+shared `RC_P2P_SECRET`. Each request must carry an `X-P2P-Sig` HMAC made
+with the *receiving* node's secret (older nodes sent the raw secret as
+`X-P2P-Key`, accepted only during the rollout window,
+`RC_P2P_ACCEPT_LEGACY_KEY`); a secret you generated yourself can never match.
+The response's `reason` field says what failed (`bad_signature`,
+`stale_timestamp` = clock skew over 5 minutes, `replayed_nonce`).
 
 **This is expected for a sync node.** There is no key to request for it — the
 mesh is fleet-only. Verify your node with the public endpoints instead

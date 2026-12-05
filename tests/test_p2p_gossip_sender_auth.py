@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Every /p2p/gossip sender must present X-P2P-Key.
+"""Every /p2p/gossip sender must authenticate, without the raw secret.
 
-The receiving endpoint does not require the header yet. This test exists so
-that requiring it stays a one-line config change instead of a fleet-wide
-outage: if a sender is added without the header and the receiver later starts
-enforcing, `broadcast()` fan-out 401s and inter-node gossip stops. CI cannot
+The receiving endpoint requires P2P transport auth. If a sender is added
+without it, `broadcast()` fan-out 401s and inter-node gossip stops. CI cannot
 catch that, since it needs two live nodes, so the invariant is pinned here.
+
+Senders must build headers with `_gossip_post_headers()` (HMAC request
+signature, X-P2P-Sig) and must not put P2P_SECRET into a header literal:
+the raw secret on the wire is what the signing replaced. The legacy
+X-P2P-Key is only added inside p2p_auth_headers() behind
+RC_P2P_SEND_LEGACY_KEY.
 
 Context: Scottcjn/Rustchain#8190 proposed enforcement on the receiver while
 `_send_to_peer()` still sent no header.
@@ -21,21 +25,31 @@ GOSSIP = os.path.join(
 )
 
 
-def _posts_to_gossip(node):
-    """True if this call is requests.post(...) targeting /p2p/gossip."""
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    if not (isinstance(func, ast.Attribute) and func.attr == "post"):
-        return False
-    for arg in node.args:
-        if isinstance(arg, ast.JoinedStr):
-            for part in arg.values:
-                if isinstance(part, ast.Constant) and "/p2p/gossip" in str(part.value):
-                    return True
-        if isinstance(arg, ast.Constant) and "/p2p/gossip" in str(arg.value):
+def _mentions_gossip_path(node):
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and "/p2p/gossip" in str(sub.value):
             return True
     return False
+
+
+def _gossip_senders(tree):
+    """requests.post(...) calls inside functions that build a /p2p/gossip URL.
+
+    The URL may be passed inline (f"{peer}/p2p/gossip") or via a local
+    variable, since the signer needs the same URL as the request.
+    """
+    found = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _mentions_gossip_path(fn):
+            continue
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "post"):
+                found.append(node)
+    return found
 
 
 class TestGossipSendersAuthenticate(unittest.TestCase):
@@ -45,8 +59,8 @@ class TestGossipSendersAuthenticate(unittest.TestCase):
             self.src = fh.read()
         self.tree = ast.parse(self.src)
 
-    def test_every_gossip_post_sends_the_shared_key(self):
-        senders = [n for n in ast.walk(self.tree) if _posts_to_gossip(n)]
+    def test_every_gossip_post_signs_without_raw_secret(self):
+        senders = _gossip_senders(self.tree)
         self.assertGreater(len(senders), 0, "found no /p2p/gossip senders to check")
 
         missing = []
@@ -57,15 +71,14 @@ class TestGossipSendersAuthenticate(unittest.TestCase):
                 continue
             headers = next(k.value for k in call.keywords if k.arg == "headers")
             text = ast.dump(headers)
-            if "X-P2P-Key" not in text:
+            if "_gossip_post_headers" not in text or "P2P_SECRET" in text:
                 missing.append(call.lineno)
 
         self.assertEqual(
             missing, [],
-            "these /p2p/gossip senders omit the X-P2P-Key header, so gossip "
-            f"from them breaks the moment the receiver enforces it: lines {missing}",
+            "these /p2p/gossip senders do not sign with _gossip_post_headers() "
+            f"or put the raw P2P_SECRET in a header: lines {missing}",
         )
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

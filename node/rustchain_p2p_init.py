@@ -127,7 +127,7 @@ def init_p2p(app, db_path, node_id=None):
     # settlement-node operators. Without this gate the whole node process dies
     # at startup with "[P2P] FATAL: RC_P2P_SECRET ...", or, if the operator
     # invents a secret, every /p2p/* call to the fleet answers 401
-    # "valid X-P2P-Key required". So: no secret + sync role -> run the public
+    # "unauthorized". So: no secret + sync role -> run the public
     # API without the mesh. Settlement nodes keep the fail-closed behaviour.
     if not _p2p_secret_configured():
         role = _node_role()
