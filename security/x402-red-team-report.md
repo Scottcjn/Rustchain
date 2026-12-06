@@ -143,7 +143,7 @@ Admin key comparison uses Python's `!=` operator, which performs a **non-constan
 
 ```python
 def authenticate_admin(provided_key):
-    admin_key = os.environ.get("RC_ADMIN_KEY", "rustchain_admin_key_2025_secure64")
+    admin_key = os.environ.get("RC_ADMIN_KEY", "REDACTED_KEY_ROTATED_2026_12_05")
     if provided_key != admin_key:  # BUG: timing-vulnerable comparison
         raise AuthenticationError("Invalid admin key")
     return True
@@ -177,7 +177,7 @@ The admin key falls back to a hardcoded default value if `RC_ADMIN_KEY` is not s
 ### Vulnerable Code
 
 ```python
-admin_key = os.environ.get("RC_ADMIN_KEY", "rustchain_admin_key_2025_secure64")
+admin_key = os.environ.get("RC_ADMIN_KEY", "REDACTED_KEY_ROTATED_2026_12_05")
 ```
 
 ### Impact

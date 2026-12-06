@@ -23,7 +23,7 @@ import json
 # ─── Config ───────────────────────────────────────────────────────────────────
 
 DEFAULT_TARGET = os.environ.get("X402_TARGET", "http://localhost:8000")
-KNOWN_ADMIN_DEFAULT = "rustchain_admin_key_2025_secure64"
+KNOWN_ADMIN_DEFAULT = "REDACTED_KEY_ROTATED_2026_12_05"
 PAID_ENDPOINT = "/api/v1/query"          # adjust to actual paid endpoint
 ADMIN_ENDPOINT = "/api/v1/admin/status"  # adjust to actual admin endpoint
 
