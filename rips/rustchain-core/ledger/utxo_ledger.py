@@ -243,6 +243,15 @@ class UtxoSet:
         """Get total balance for an address"""
         return sum(box.value for box in self.get_boxes_for_address(address))
 
+    def _output_ids_available(self, outputs: List[Box]) -> bool:
+        output_ids = [output.box_id for output in outputs]
+        if len(output_ids) != len(set(output_ids)):
+            return False
+        return not any(
+            box_id in self._boxes or box_id in self._spent
+            for box_id in output_ids
+        )
+
     def apply_transaction(self, tx: Transaction, block_height: int) -> bool:
         """
         Atomically apply a transaction.
@@ -272,8 +281,12 @@ class UtxoSet:
             if total_out > total_in:
                 return False  # Spending more than available
 
+        if not self._output_ids_available(tx.outputs):
+            return False
+
         # Atomic application: spend inputs, create outputs
         spent_boxes = []
+        created_boxes = []
         try:
             # Spend all inputs
             for inp in tx.inputs:
@@ -291,10 +304,15 @@ class UtxoSet:
                 # Derive owner address from proposition
                 owner = self._proposition_to_address(output.proposition_bytes)
                 self.add_box(output, owner)
+                created_boxes.append((output.box_id, owner))
 
             return True
 
         except Exception as e:
+            for box_id, owner in created_boxes:
+                self._boxes.pop(box_id, None)
+                self._by_address.get(owner, set()).discard(box_id)
+
             # Rollback on failure: restore spent boxes to UTXO set
             # FIX(#4182): Previously, spent boxes were not restored on failure,
             # causing permanent fund destruction when output creation failed.
@@ -383,6 +401,9 @@ class TransactionPool:
 
         # Check for existing tx
         if tx.tx_id in self._pending:
+            return False
+
+        if not self._utxo_set._output_ids_available(tx.outputs):
             return False
 
         # Check for double-spend within pool
