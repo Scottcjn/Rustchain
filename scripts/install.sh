@@ -27,25 +27,18 @@ banner()  { printf "\n${BOLD}${GREEN}%s${NC}\n" "$*"; }
 
 download_file() {
     local primary_url="$1"
-    local fallback_url="$2"
-    local dest="$3"
-    local label="$4"
+    local dest="$2"
+    local label="$3"
 
     case "$primary_url" in
         https://*) ;;
         *) err "Refusing non-HTTPS ${label} URL: ${primary_url}"; exit 1 ;;
     esac
 
-    if curl -fsSL --proto '=https' --tlsv1.2 "${primary_url}" -o "${dest}"; then
-        return 0
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "${primary_url}" -o "${dest}"; then
+        err "Failed to download ${label} from ${primary_url}"
+        return 1
     fi
-
-    warn "Could not download ${label} from repo, trying fallback..."
-    case "$fallback_url" in
-        https://*) ;;
-        *) err "Refusing non-HTTPS ${label} fallback URL: ${fallback_url}"; exit 1 ;;
-    esac
-    curl -fsSL --proto '=https' --tlsv1.2 "${fallback_url}" -o "${dest}"
 }
 
 # --- Constants -------------------------------------------------------------
@@ -56,9 +49,7 @@ REPO_RAW="https://raw.githubusercontent.com/Scottcjn/Rustchain/main"
 # miners/linux/ on macOS returned 404 (Scottcjn/Rustchain#7975). The Linux
 # branch keeps the literal miners/linux/ paths because the installer-contract
 # tests assert on them (they guard the curl|bash install UX).
-# Fallbacks use the jsDelivr GitHub mirror: rustchain.org serves no per-file
-# .py copies, so the old https://rustchain.org/<file>.py fallback 404'd too.
-MIRROR_RAW="https://cdn.jsdelivr.net/gh/Scottcjn/Rustchain@main"
+# Downloads come strictly from this repository (no third-party CDN fallbacks).
 if [ "$(uname -s)" = "Darwin" ]; then
     MINER_FILENAME="rustchain_mac_miner_v2.5.py"
     MINER_URL="${REPO_RAW}/miners/macos/${MINER_FILENAME}"
@@ -66,18 +57,12 @@ if [ "$(uname -s)" = "Darwin" ]; then
     # macOS miner v2.5 does not import miner_crypto; the URL is kept for the
     # installer-contract test but is never downloaded on Darwin.
     MINER_CRYPTO_URL="${REPO_RAW}/miners/macos/miner_crypto.py"
-    MINER_FALLBACK="${MIRROR_RAW}/miners/macos/${MINER_FILENAME}"
-    FINGERPRINT_FALLBACK="${MIRROR_RAW}/miners/macos/fingerprint_checks.py"
     COLOR_LOGS_URL="${REPO_RAW}/miners/macos/color_logs.py"
-    COLOR_LOGS_FALLBACK="${MIRROR_RAW}/miners/macos/color_logs.py"
 else
     MINER_FILENAME="rustchain_linux_miner.py"
     MINER_URL="${REPO_RAW}/miners/linux/rustchain_linux_miner.py"
     FINGERPRINT_URL="${REPO_RAW}/miners/linux/fingerprint_checks.py"
     MINER_CRYPTO_URL="${REPO_RAW}/miners/linux/miner_crypto.py"
-    MINER_FALLBACK="${MIRROR_RAW}/miners/linux/${MINER_FILENAME}"
-    FINGERPRINT_FALLBACK="${MIRROR_RAW}/miners/linux/fingerprint_checks.py"
-    MINER_CRYPTO_FALLBACK="${MIRROR_RAW}/miners/linux/miner_crypto.py"
 fi
 NODE_URL="https://50.28.86.131"
 BOUNTY_URL="https://github.com/Scottcjn/rustchain-bounties/issues/2451"
@@ -581,15 +566,15 @@ main() {
     info "Downloading miner files..."
     local miner_dest="${INSTALL_DIR}/rustchain_linux_miner.py"
     [ "$(uname -s)" = "Darwin" ] && miner_dest="${INSTALL_DIR}/${MINER_FILENAME}"
-    download_file "${MINER_URL}" "${MINER_FALLBACK}" "${miner_dest}" "miner"
-    download_file "${FINGERPRINT_URL}" "${FINGERPRINT_FALLBACK}" "${INSTALL_DIR}/fingerprint_checks.py" "fingerprint helper"
+    download_file "${MINER_URL}" "${miner_dest}" "miner"
+    download_file "${FINGERPRINT_URL}" "${INSTALL_DIR}/fingerprint_checks.py" "fingerprint helper"
 
     if [ "$(uname -s)" = "Darwin" ]; then
         # macOS miner imports the sibling color_logs module.
-        download_file "${COLOR_LOGS_URL}" "${COLOR_LOGS_FALLBACK}" "${INSTALL_DIR}/color_logs.py" "color log helper" || warn "color_logs.py unavailable; colored output disabled"
+        download_file "${COLOR_LOGS_URL}" "${INSTALL_DIR}/color_logs.py" "color log helper" || warn "color_logs.py unavailable; colored output disabled"
     else
         # Linux attestation signing helper (keeps the empty-file guard below).
-        download_file "${MINER_CRYPTO_URL}" "${MINER_CRYPTO_FALLBACK}" "${INSTALL_DIR}/miner_crypto.py" "miner signing helper"
+        download_file "${MINER_CRYPTO_URL}" "${INSTALL_DIR}/miner_crypto.py" "miner signing helper"
     fi
 
     if [ ! -s "${miner_dest}" ]; then

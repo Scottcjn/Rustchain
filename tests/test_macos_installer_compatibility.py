@@ -38,19 +38,22 @@ def test_installer_creates_install_dir_with_sudo_for_non_root_users():
     assert 'if [ "$(id -u)" -ne 0 ] && command -v sudo &>/dev/null; then' in script
 
 
-def test_installer_download_fallbacks_point_at_repo_paths_not_site_root():
-    # rustchain.org serves no per-file .py copies, so every
-    # https://rustchain.org/<file>.py fallback 404'd (Scottcjn/Rustchain#7975).
+def test_installer_downloads_only_from_repo_without_external_fallbacks():
+    # This script is piped to bash and runs with sudo, so it must download
+    # strictly from the upstream repository with no dead site-root or third-party
+    # CDN fallbacks (Scottcjn/Rustchain#7975 / PR #8693 review).
     script = INSTALLER.read_text(encoding="utf-8")
-    for dead in (
+    for forbidden in (
         "https://rustchain.org/rustchain_linux_miner.py",
         "https://rustchain.org/fingerprint_checks.py",
         "https://rustchain.org/color_logs.py",
         "https://rustchain.org/miner_crypto.py",
+        "cdn.jsdelivr.net",
+        "MIRROR_RAW",
     ):
-        assert dead not in script
-    assert 'MIRROR_RAW="https://cdn.jsdelivr.net/gh/Scottcjn/Rustchain@main"' in script
-    assert "${MIRROR_RAW}/miners/" in script
+        assert forbidden not in script, f"unexpected fallback source: {forbidden!r}"
+    assert 'REPO_RAW="https://raw.githubusercontent.com/Scottcjn/Rustchain/main"' in script
+    assert 'Failed to download ${label} from ${primary_url}' in script
 
 
 def test_installer_avoids_gnu_only_and_bash4_constructs():
