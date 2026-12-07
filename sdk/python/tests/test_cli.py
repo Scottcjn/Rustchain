@@ -1,4 +1,4 @@
-"""Click ``CliRunner`` test suite for the RustChain SDK CLI (bounty #17181).
+﻿"""Click ``CliRunner`` test suite for the RustChain SDK CLI (bounty #17181).
 
 Covers every command and group exposed by ``rustchain_sdk.cli``:
 
@@ -88,13 +88,25 @@ def make_raising(exc):
 @pytest.fixture()
 def runner():
     # click 8.1: keep stderr separate so error-path assertions are meaningful
-    return CliRunner(mix_stderr=False)
+    return CliRunner()
 
 
 @pytest.fixture()
 def fake_node(monkeypatch):
     monkeypatch.setattr(cli_mod, "RustChainClient", FakeClient)
     return FakeClient
+
+
+def stderr_of(result):
+    """stderr của CliRunner.
+
+    click < 8.2 gộp stderr vào output trừ khi tạo runner với mix_stderr=False;
+    click >= 8.2 luôn tách stderr và đã bỏ tham số đó. Hàm này chạy được ở cả hai.
+    """
+    try:
+        return result.stderr or ""
+    except Exception:  # ValueError: stderr not separately captured (click 8.1, mixed)
+        return result.output or ""
 
 
 def _walk(group, prefix=()):
@@ -210,7 +222,7 @@ def test_wallet_create_24_words(runner):
 def test_wallet_create_rejects_bad_word_count(runner):
     result = runner.invoke(main, ["wallet", "create", "--words", "13"])
     assert result.exit_code == 1
-    assert result.stderr.strip()
+    assert stderr_of(result).strip()
 
 
 def test_wallet_send_address_mismatch_fails_cleanly(runner, fake_node):
@@ -221,7 +233,7 @@ def test_wallet_send_address_mismatch_fails_cleanly(runner, fake_node):
     )
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "mismatch" in result.stderr.lower()
+    assert "mismatch" in stderr_of(result).lower()
 
 
 def test_wallet_send_success_json(runner, fake_node):
@@ -258,7 +270,7 @@ def test_wallet_send_success_human(runner, fake_node):
 def test_attest_requires_seed_option(runner, fake_node):
     result = runner.invoke(main, ["attest", "RTC1wallet"])
     assert result.exit_code == 2
-    assert "seed" in result.stderr.lower()
+    assert "seed" in stderr_of(result).lower()
 
 
 def test_attest_address_mismatch_fails_cleanly(runner, fake_node):
@@ -267,7 +279,7 @@ def test_attest_address_mismatch_fails_cleanly(runner, fake_node):
     result = runner.invoke(main, ["attest", "RTC1wrongwallet", "--seed", seed])
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "mismatch" in result.stderr.lower()
+    assert "mismatch" in stderr_of(result).lower()
 
 
 # --------------------------------------------------------------------------- #
@@ -284,7 +296,7 @@ def test_typed_sdk_errors_exit_nonzero_without_traceback(runner, monkeypatch, ar
     result = runner.invoke(main, argv)
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert result.stderr.strip()
+    assert stderr_of(result).strip()
 
 
 def test_connection_error_is_reported_not_raised(runner, monkeypatch):
@@ -294,7 +306,7 @@ def test_connection_error_is_reported_not_raised(runner, monkeypatch):
     result = runner.invoke(main, ["node"])
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "unreachable" in result.stderr
+    assert "unreachable" in stderr_of(result)
 
 
 @pytest.mark.parametrize(
@@ -307,7 +319,7 @@ def test_connection_error_is_reported_not_raised(runner, monkeypatch):
 def test_bad_amount_is_rejected_by_the_parser(runner, argv):
     result = runner.invoke(main, argv)
     assert result.exit_code == 2
-    assert result.stderr.strip()
+    assert stderr_of(result).strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -369,4 +381,5 @@ def test_api_error_detail_is_surfaced(runner, monkeypatch):
     )
     result = runner.invoke(main, ["wallet", "balance", "bad"])
     assert result.exit_code != 0
-    assert "invalid address format" in result.stderr
+    assert "invalid address format" in stderr_of(result)
+
