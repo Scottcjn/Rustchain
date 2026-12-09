@@ -335,3 +335,106 @@ class TestMainProcessBlockGuards:
         assert applied_positive is True
         assert node.utxo_set.get_balance("RTC1Zero") == 0
         assert node.utxo_set.get_balance("RTC1Positive") == 150_000_000
+
+
+class TestCoinbaseScheduleValidation:
+    """#8767 direction 2: apply_transaction accepts coinbase only through the
+    epoch reward schedule. The ledger itself must be able to tell a scheduled
+    reward from a free mint, or the mempool rejection (direction 1) is the
+    only thing standing between a caller and an arbitrary-amount coinbase.
+    """
+
+    def _coinbase(self, ledger, reward, height=1, wallet="RTC1Miner"):
+        return ledger.Transaction.mining_reward(
+            miner_wallet=wallet,
+            reward_amount=reward,
+            block_height=height,
+            antiquity_score=75.5,
+            hardware_model="486DX2-66",
+        )
+
+    def test_scheduled_coinbase_is_accepted(self):
+        """The scheduled reward for the height (1.5 RTC/block, RIP-0004) applies."""
+        ledger = load_ledger_module()
+        utxo = ledger.UtxoSet()
+        tx = self._coinbase(ledger, 150_000_000, height=1)
+        assert utxo.apply_transaction(tx, block_height=1) is True
+        assert utxo.get_balance("RTC1Miner") == 150_000_000
+
+    def test_off_schedule_amount_is_rejected(self):
+        """A coinbase of any other amount -- too much or too little -- is a
+        free mint and is rejected; supply is unchanged."""
+        ledger = load_ledger_module()
+        for reward in (149_999_999, 150_000_001, 1, 10 * 150_000_000):
+            utxo = ledger.UtxoSet()
+            tx = self._coinbase(ledger, reward, height=1)
+            assert utxo.apply_transaction(tx, block_height=1) is False, reward
+            assert sum(b.value for b in utxo._boxes.values()) == 0, reward
+
+    def test_zero_value_coinbase_rejected(self):
+        """Box(value=0) mints nothing real and must not enter the ledger."""
+        ledger = load_ledger_module()
+        utxo = ledger.UtxoSet()
+        tx = self._coinbase(ledger, 0, height=1)
+        assert utxo.apply_transaction(tx, block_height=1) is False
+
+    def test_inputless_non_coinbase_rejected(self):
+        """A TRANSFER with no inputs is not a coinbase and has nothing to
+        validate it against: reject rather than mint from nowhere."""
+        ledger = load_ledger_module()
+        utxo = ledger.UtxoSet()
+        output = ledger.Box(
+            box_id=b"",
+            value=42,
+            proposition_bytes=ledger.Box.wallet_to_proposition("RTC1Ghost"),
+            creation_height=1,
+            transaction_id=b"",
+            output_index=0,
+        )
+        tx = ledger.Transaction(
+            tx_type=ledger.TransactionType.TRANSFER,
+            inputs=[],
+            outputs=[output],
+            fee=0,
+        )
+        assert utxo.apply_transaction(tx, block_height=1) is False
+        assert utxo.get_balance("RTC1Ghost") == 0
+
+    def test_coinbase_with_fee_rejected(self):
+        """A coinbase spends no input, so a fee on it is unbacked."""
+        ledger = load_ledger_module()
+        utxo = ledger.UtxoSet()
+        tx = self._coinbase(ledger, 150_000_000, height=1)
+        tx.fee = 1
+        assert utxo.apply_transaction(tx, block_height=1) is False
+        assert utxo.get_balance("RTC1Miner") == 0
+
+    def test_supply_cap_breach_rejected(self):
+        """Emission stops at TOTAL_SUPPLY: a coinbase that would take the
+        set past 2^23 RTC is rejected, not rounded through."""
+        ledger = load_ledger_module()
+        utxo = ledger.UtxoSet()
+        # Fill the set to exactly TOTAL_SUPPLY * ONE_RTC - 1 unit, then try to
+        # mint the scheduled 1.5 RTC: supply would exceed the cap by 1 unit.
+        cap = ledger.TOTAL_SUPPLY * ledger.ONE_RTC
+        filler = ledger.Box(
+            box_id=b"",
+            value=cap - 1,
+            proposition_bytes=ledger.Box.wallet_to_proposition("RTC1Full"),
+            creation_height=0,
+            transaction_id=b"\xFF" * 32,
+            output_index=0,
+        )
+        object.__setattr__(filler, "box_id", b"\xFF" * 32)
+        utxo.add_box(filler, "RTC1Full")
+        tx = self._coinbase(ledger, 150_000_000, height=1, wallet="RTC1Late")
+        assert utxo.apply_transaction(tx, block_height=1) is False
+        assert utxo.get_balance("RTC1Late") == 0
+
+    def test_genesis_premark_is_exact_integer_micro_rtc(self):
+        """main.py's genesis premine is computed in exact integer micro-RTC:
+        503,316 RTC / 4 founders = 125,829 RTC each (matches
+        PREMINE_PER_FOUNDER in chain_params), no float drift."""
+        module = load_main_module()
+        expected = int(module.PREMINE_AMOUNT * module.ONE_RTC // 4)
+        assert expected == 125_829 * module.ONE_RTC

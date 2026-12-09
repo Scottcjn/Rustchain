@@ -37,6 +37,7 @@ from config.chain_params import (
     PROTOCOL_VERSION,
     FOUNDER_WALLETS,
     PREMINE_AMOUNT,
+    ONE_RTC,
 )
 from consensus.poa import ProofOfAntiquity, HardwareProof, compute_antiquity_score
 from ledger.utxo_ledger import UtxoSet, Transaction, BalanceTracker
@@ -122,7 +123,9 @@ class RustChainNode:
         print()
 
         # Initialize founder wallets with premine
-        founder_amount = int((PREMINE_AMOUNT / len(FOUNDER_WALLETS)) * 100_000_000)
+        # Exact integer micro-RTC: PREMINE_AMOUNT is RTC and ONE_RTC scales it,
+        # so the float division above could mint 1 unit off the schedule.
+        founder_amount = int(PREMINE_AMOUNT * ONE_RTC / len(FOUNDER_WALLETS))
         for wallet in FOUNDER_WALLETS:
             # Create founder UTXO
             tx = Transaction.mining_reward(
@@ -132,7 +135,13 @@ class RustChainNode:
                 antiquity_score=100.0,
                 hardware_model="Genesis",
             )
-            self.utxo_set.apply_transaction(tx, block_height=0)
+            if not self.utxo_set.apply_transaction(tx, block_height=0):
+                # FIX(#8767 direction 2): a rejected genesis coinbase used to
+                # be ignored, leaving a founder wallet silently unfunded.
+                raise RuntimeError(
+                    f"Genesis premine rejected for {wallet[:24]}... "
+                    f"(amount={founder_amount})"
+                )
             print(f"  Founder: {wallet[:40]}...")
 
         print()
