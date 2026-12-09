@@ -56,6 +56,21 @@ def load_main_module():
         "networking": ["p2p"],
         "api": ["rpc"],
     }
+    # Other test modules stub the plain top-level names ("config",
+    # "validator", ...) with bare ModuleTypes carrying only the attributes
+    # they need. Those stubs survive in sys.modules and would shadow the
+    # real subpackages below, so evict them first.
+    for sub in subpackages:
+        for name in (sub, *(f"{sub}.{leaf}" for leaf in subpackages[sub])):
+            mod = sys.modules.get(name)
+            if mod is not None and not hasattr(mod, "__path__"):
+                del sys.modules[name]
+        parent = sys.modules.get(PACKAGE_NAME)
+        if parent is not None and sub in vars(parent):
+            mod = vars(parent)[sub]
+            if mod is not None and not hasattr(mod, "__path__"):
+                vars(parent).pop(sub)
+
     for sub, leaves in subpackages.items():
         if sub not in sys.modules:
             mod = importlib.import_module(f"{PACKAGE_NAME}.{sub}")
