@@ -31,11 +31,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-try:
-    import nacl.signing  # noqa: F401
-    HAVE_NACL = True
-except Exception:
-    HAVE_NACL = False
+HAVE_NACL = importlib.util.find_spec("nacl") is not None
+if HAVE_NACL:
+    import nacl.signing
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE_DIR = str(ROOT / "node")
