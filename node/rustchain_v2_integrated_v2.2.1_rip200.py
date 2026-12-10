@@ -6698,10 +6698,20 @@ def _submit_attestation_impl():
     # must never fall through to the "unsigned" path (would strip auth silently).
     # ALWAYS-ON (input validation, not phase enforcement): identical in log_only.
     if bool(sig_hex) != bool(pubkey_hex):
+        # One line per reject so a looping half-signed client can be identified
+        # without a body capture. `miner` already passed the id charset check and
+        # client_ip comes from the trusted-proxy helper (never raw X-Forwarded-For).
+        print(f"[ATTEST/SIG] INCOMPLETE SIGNATURE: miner={str(miner)[:64]} "
+              f"ip={client_ip} sent={'signature' if sig_hex else 'public_key'}_only")
         return jsonify({
             "ok": False,
             "error": "incomplete_signature",
-            "message": "Both signature and public_key are required together",
+            "message": (
+                "Both signature and public_key are required together. "
+                "Send both fields for a signed attestation, or neither for an "
+                "unsigned one. If your miner sends only one of them, update it to "
+                "the latest release (and install PyNaCl + miner_crypto.py to sign)."
+            ),
             "code": "INCOMPLETE_SIGNATURE",
         }), 400
 
