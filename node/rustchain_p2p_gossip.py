@@ -13,6 +13,7 @@ Designed for 3+ nodes with no single point of failure.
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -150,6 +151,29 @@ def _bounded_int(value: Any, default: int, min_value: int, max_value: int) -> in
     except (TypeError, ValueError):
         return default
     return min(max(parsed, min_value), max_value)
+
+
+# PEER_ANNOUNCE limits. Announced peers are a convenience for NAT-discovered
+# URLs; the peers a node was started with are its trust anchor. Announced
+# peers also count toward epoch-vote quorum (known_nodes / total_nodes), so
+# the table must stay small and must never be rewritable from the wire.
+DEFAULT_P2P_MAX_PEERS = 32
+MIN_P2P_MAX_PEERS = 1
+MAX_P2P_MAX_PEERS = 256
+# Hard cap on the whole peer table: configured peers + announced peers.
+P2P_MAX_PEERS = _bounded_int(
+    os.environ.get("RC_P2P_MAX_PEERS"),
+    DEFAULT_P2P_MAX_PEERS,
+    MIN_P2P_MAX_PEERS,
+    MAX_P2P_MAX_PEERS,
+)
+# One PEER_ANNOUNCE message introduces at most this many peers (the sender).
+MAX_PEER_ANNOUNCE_PEERS_PER_MESSAGE = 1
+MAX_PEER_URL_LENGTH = 256
+MAX_PEER_ID_LENGTH = 128
+# Payload keys a single-peer announce may carry. Anything else (for example a
+# batched "peers" list) is refused rather than silently ignored.
+_PEER_ANNOUNCE_ALLOWED_KEYS = frozenset({"node_id", "url"})
 
 
 P2P_PROTOCOL_VERSION = _bounded_int(
@@ -601,6 +625,9 @@ class GossipLayer:
     def __init__(self, node_id: str, peers: Dict[str, str], db_path: str = DB_PATH):
         self.node_id = node_id
         self.peers = peers  # peer_id -> url
+        # Peers this node was configured with at startup. A PEER_ANNOUNCE can
+        # never replace or re-point one of these ids.
+        self._static_peers: Dict[str, str] = dict(peers)
         self.db_path = db_path
         self.seen_messages: TTLCache = TTLCache(ttl=3600, max_size=10000)
         self.message_queue: List[GossipMessage] = []
@@ -635,11 +662,61 @@ class GossipLayer:
 
     @staticmethod
     def _valid_peer_url(peer_url: Any) -> Optional[str]:
+        """Return a normalised announced peer URL, or None when unacceptable.
+
+        Accepts only ``http(s)://host[:port][/path]``. Refuses userinfo
+        (``https://node2@evil``), query strings and fragments, whitespace and
+        control characters, over-long values, unparseable ports, and hosts
+        that can only mean "this machine" (loopback, unspecified, link-local,
+        multicast) so an announce cannot aim outbound gossip, which carries
+        the P2P key header, at a local service. The host check is on the
+        literal only: a DNS name is not resolved here, so it is a filter for
+        obvious cases, not a complete SSRF defence.
+        """
         if not isinstance(peer_url, str):
             return None
         peer_url = peer_url.strip().rstrip("/")
-        parsed = urlparse(peer_url)
+        if not peer_url or len(peer_url) > MAX_PEER_URL_LENGTH:
+            return None
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in peer_url):
+            return None
+        if "\\" in peer_url:
+            return None
+        try:
+            parsed = urlparse(peer_url)
+            port = parsed.port  # raises ValueError on a malformed port
+            hostname = parsed.hostname
+        except ValueError:
+            return None
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return None
+        if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.query or parsed.fragment or parsed.params:
+            return None
+        if not hostname:
+            return None
+        if port is not None and port == 0:
+            return None
+        host = hostname.rstrip(".").lower()
+        if host == "localhost" or host.endswith(".localhost"):
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is None:
+            # Not a canonical IP literal. Refuse the legacy numeric spellings
+            # the resolver still maps to an address ("2130706433", "0x7f.1",
+            # "127.1"); no real DNS name ends in a numeric or hex label.
+            last_label = host.rsplit(".", 1)[-1]
+            if last_label.isdigit() or last_label.startswith("0x"):
+                return None
+        elif ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip is not None and (
+            ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast
+        ):
             return None
         return peer_url
 
@@ -883,7 +960,8 @@ class GossipLayer:
 
     def broadcast(self, msg: GossipMessage, exclude_peer: str = None):
         """Broadcast message to all peers"""
-        for peer_id, peer_url in self.peers.items():
+        # Snapshot: PEER_ANNOUNCE handling may add a peer on another thread.
+        for peer_id, peer_url in list(self.peers.items()):
             if peer_id == exclude_peer:
                 continue
             try:
@@ -973,26 +1051,102 @@ class GossipLayer:
         return {"status": "ok"}
 
     def _handle_peer_announce(self, msg: GossipMessage) -> Dict:
-        """Accept a signed peer announcement for NAT-discovered public URLs."""
-        payload = msg.payload if isinstance(msg.payload, dict) else {}
-        peer_id = payload.get("node_id") or msg.sender_id
-        peer_url = self._valid_peer_url(payload.get("url"))
+        """Accept a signed peer announcement for NAT-discovered public URLs.
 
-        if not isinstance(peer_id, str) or not peer_id.strip():
+        A node announces itself: one message, one peer, the sender's own id.
+        The peer table is a trust anchor (gossip fan-out, sync targets and
+        epoch-vote quorum all read it), so an announce may only ADD a new id:
+
+          * it never replaces or re-points a peer configured at startup;
+          * it never changes the URL of an id that is already known;
+          * it is refused once the table holds P2P_MAX_PEERS entries;
+          * the URL must pass _valid_peer_url().
+
+        Refused announces are not relayed.
+        """
+        payload = msg.payload if isinstance(msg.payload, dict) else {}
+
+        # Per-message cap: exactly one peer. A batched or decorated payload is
+        # refused outright instead of being partly applied.
+        extra_keys = set(payload) - _PEER_ANNOUNCE_ALLOWED_KEYS
+        if extra_keys:
+            return {
+                "status": "invalid_peer_announce",
+                "reason": "unexpected payload fields",
+                "max_peers_per_message": MAX_PEER_ANNOUNCE_PEERS_PER_MESSAGE,
+            }
+
+        raw_peer_id = payload.get("node_id")
+        if raw_peer_id is None or raw_peer_id == "":
+            raw_peer_id = msg.sender_id
+        if not isinstance(raw_peer_id, str) or not raw_peer_id.strip():
             return {"status": "invalid_peer_announce", "reason": "node_id required"}
+        peer_id = raw_peer_id.strip()
+        if len(peer_id) > MAX_PEER_ID_LENGTH:
+            return {"status": "invalid_peer_announce", "reason": "node_id too long"}
         if peer_id == self.node_id:
             return {"status": "ignored_self_announce"}
+        # A node announces itself. The signature covers sender_id, and relays
+        # keep the original sender_id, so this also holds for forwarded copies.
+        if peer_id != msg.sender_id:
+            logger.warning(
+                "PEER_ANNOUNCE from %s refused: announces a different node id",
+                msg.sender_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "node_id_sender_mismatch"}
+
+        peer_url = self._valid_peer_url(payload.get("url"))
         if peer_url is None:
             return {"status": "invalid_peer_announce", "reason": "valid peer url required"}
 
         with self.lock:
-            self.peers[peer_id.strip()] = peer_url
+            static_url = self._static_peers.get(peer_id)
+            current_url = self.peers.get(peer_id)
+            if static_url is not None or current_url is not None:
+                known_url = current_url if current_url is not None else static_url
+                if isinstance(known_url, str) and known_url.rstrip("/") == peer_url:
+                    outcome = "known"
+                elif static_url is not None:
+                    outcome = "static"
+                else:
+                    outcome = "url_change"
+            elif len(self.peers) >= P2P_MAX_PEERS:
+                outcome = "full"
+            else:
+                self.peers[peer_id] = peer_url
+                outcome = "added"
+
+        if outcome == "static":
+            logger.warning(
+                "PEER_ANNOUNCE for configured peer %s refused: static peers "
+                "cannot be re-pointed by gossip", peer_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "static_peer", "node_id": peer_id}
+        if outcome == "url_change":
+            logger.warning(
+                "PEER_ANNOUNCE for known peer %s refused: URL change needs a "
+                "restart or config change, not gossip", peer_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "peer_url_change", "node_id": peer_id}
+        if outcome == "full":
+            logger.warning(
+                "PEER_ANNOUNCE for %s refused: peer table full (%d)",
+                peer_id[:32], P2P_MAX_PEERS,
+            )
+            return {
+                "status": "peer_announce_rejected",
+                "reason": "peer_limit",
+                "max_peers": P2P_MAX_PEERS,
+            }
 
         if msg.ttl > 0:
             msg.ttl -= 1
             self.broadcast(msg, exclude_peer=msg.sender_id)
 
-        return {"status": "peer_added", "node_id": peer_id.strip(), "url": peer_url}
+        if outcome == "known":
+            return {"status": "peer_known", "node_id": peer_id, "url": peer_url}
+        logger.info("PEER_ANNOUNCE: added peer %s", peer_id[:32])
+        return {"status": "peer_added", "node_id": peer_id, "url": peer_url}
 
     def _handle_ping(self, msg: GossipMessage) -> Dict:
         """Respond to ping with pong"""
@@ -1041,6 +1195,15 @@ class GossipLayer:
         SECURITY (#2256 Phase E): schema + timestamp sanity. Reject
         attestations with future ts_ok beyond clock-skew tolerance to
         prevent LWW-pinning of poisoned state. Reject malformed miner_id.
+
+        SECURITY: a gossiped attestation is OBSERVED, never persisted. It is
+        merged into the in-memory attestation CRDT (sync bookkeeping only) and
+        logged, and it does not create or update ``miner_attest_recent`` or
+        any other table. Gossip is authenticated by a fleet-wide shared
+        secret, not by the miner: it carries no fingerprint evidence, no
+        miner signature and no hardware binding. A miner becomes (and stays)
+        reward-eligible only through this node's own /attest/submit path,
+        which checks all three.
         """
         attestation = msg.payload
         if not isinstance(attestation, dict):
@@ -1069,49 +1232,15 @@ class GossipLayer:
             )
             return {"status": "error", "reason": "sender_namespace_mismatch"}
 
-        # Update CRDT
+        # Update the in-memory CRDT only. Deliberately no database write: see
+        # the docstring. Do not add one here; route through /attest/submit.
         if self.attestation_crdt.set(miner_id, attestation, int(ts_ok)):
-            # Also update database
-            self._save_attestation_to_db(attestation, int(ts_ok))
-            logger.info(f"Merged attestation for {miner_id[:16]}...")
+            logger.info(
+                f"Observed gossiped attestation for {miner_id[:16]}... "
+                f"from {msg.sender_id[:16]} (in-memory only, not persisted)"
+            )
 
-        return {"status": "ok"}
-
-    def _save_attestation_to_db(self, attestation: Dict, ts_ok: int):
-        """Save attestation to SQLite database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                # FIX: Prevent P2P-synced attestations from downgrading security-
-                # relevant fields set by the local node's attestation flow.
-                # - fingerprint_passed: MAX() preserves any prior pass (RIP-PoA).
-                # - entropy_score: MAX() preserves the highest observed score; a
-                #   malicious peer sending entropy_score=0 cannot erase a legitimate
-                #   high-entropy measurement (anti-double-mining canonical selection).
-                conn.execute("""
-                    INSERT INTO miner_attest_recent
-                        (miner, ts_ok, device_family, device_arch, entropy_score)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(miner) DO UPDATE SET
-                        ts_ok = excluded.ts_ok,
-                        device_family = excluded.device_family,
-                        device_arch = excluded.device_arch,
-                        entropy_score = MAX(
-                            COALESCE(miner_attest_recent.entropy_score, 0),
-                            excluded.entropy_score),
-                        fingerprint_passed = COALESCE(
-                            MAX(COALESCE(miner_attest_recent.fingerprint_passed, 0),
-                                COALESCE(excluded.fingerprint_passed, miner_attest_recent.fingerprint_passed)),
-                            miner_attest_recent.fingerprint_passed)
-                """, (
-                    attestation.get("miner"),
-                    ts_ok,
-                    attestation.get("device_family", "unknown"),
-                    attestation.get("device_arch", "unknown"),
-                    attestation.get("entropy_score", 0)
-                ))
-                conn.commit()
-        except Exception as e:
-            logger.error(f"Failed to save attestation: {e}")
+        return {"status": "ok", "persisted": False}
 
     def _handle_inv_epoch(self, msg: GossipMessage) -> Dict:
         """Handle epoch settlement inventory"""
@@ -1720,7 +1849,7 @@ class RustChainP2PNode:
     def _sync_loop(self):
         """Periodic sync with peers"""
         while self.running:
-            for peer_id, peer_url in self.peers.items():
+            for peer_id, peer_url in list(self.peers.items()):
                 try:
                     self.gossip.request_full_sync(peer_url)
                 except Exception as e:
@@ -1773,9 +1902,19 @@ class RustChainP2PNode:
         if not self.advertised_url:
             return
 
+        # Send exactly what receivers accept: one peer (this node), a URL that
+        # passes the same validation the receiving handler applies.
+        advertised_url = GossipLayer._valid_peer_url(self.advertised_url)
+        if advertised_url is None:
+            logger.warning(
+                "Not announcing this node: advertised URL is not an acceptable "
+                "peer URL (need http(s)://host[:port], no credentials, not loopback)"
+            )
+            return
+
         msg = self.gossip.create_message(MessageType.PEER_ANNOUNCE, {
             "node_id": self.node_id,
-            "url": self.advertised_url,
+            "url": advertised_url,
         })
         self.gossip.broadcast(msg)
 
