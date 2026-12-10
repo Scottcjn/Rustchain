@@ -14,10 +14,22 @@ Two standing weaknesses in node/rustchain_p2p_gossip.py:
    secret holder could re-point an existing peer (including a configured
    one) at their own URL, or grow the table without bound. The table also
    feeds epoch-vote quorum.
+
+Round 2 (adversarial review of the first patch):
+
+3. PEER_ANNOUNCE is off unless RC_P2P_ACCEPT_ANNOUNCE=1, because a shared
+   secret cannot say which node is announcing.
+4. The announced-URL check must agree with the URL ``requests`` really dials
+   (percent-encoded and non-ASCII hosts).
+5. The peer cap also bounds the peers a node is started with.
+6. A relayed announce is refused at the next hop (ttl is signed, then
+   decremented): issue #8781. Documented here, not fixed here.
 """
+import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -82,6 +94,15 @@ class _Layers:
             gossip.MessageType.PEER_ANNOUNCE, payload, ttl=ttl
         )
         return self.receiver.handle_message(msg)
+
+
+@pytest.fixture(autouse=True)
+def _announce_enabled(monkeypatch):
+    """Most tests here exercise the announce handler, so switch it on.
+
+    The shipped default is off; section 4 tests that default explicitly.
+    """
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", True)
 
 
 @pytest.fixture
@@ -196,7 +217,10 @@ def test_gossip_module_has_no_sql_write_to_reward_eligibility_tables():
 # 2. PEER_ANNOUNCE: caps, no overwrite, URL validation, static peers
 # ---------------------------------------------------------------------------
 
-def test_legitimate_single_peer_announce_is_added_and_relayed(layers):
+def test_legitimate_single_peer_announce_is_added_and_passed_to_broadcast(layers):
+    """Checks the first hop only: the peer is added and one copy, with ttl
+    lowered by one, is handed to broadcast(). Whether the next node accepts
+    that copy is a separate question; see the two relay tests below."""
     result = layers.announce("node-b", "https://node-b.example:8099/")
 
     assert result == {
@@ -207,6 +231,52 @@ def test_legitimate_single_peer_announce_is_added_and_relayed(layers):
     assert layers.receiver.peers == {"node-b": "https://node-b.example:8099"}
     assert len(layers.relayed) == 1
     assert layers.relayed[0].ttl == gossip.GOSSIP_TTL - 1
+
+
+def _relayed_copy_at_next_hop(layers):
+    """node-b announces to node1; node1's relayed copy is delivered to node-c."""
+    assert layers.announce("node-b", "https://node-b.example:8099")["status"] == "peer_added"
+    wire = layers.relayed[0].to_dict()
+    next_hop = gossip.GossipLayer(
+        "node-c", {}, db_path=_make_db(layers.tmp_path, "next-hop.db")
+    )
+    next_hop.broadcast = lambda *a, **k: None
+    return next_hop, next_hop.handle_message(gossip.GossipMessage.from_dict(wire))
+
+
+def test_relayed_announce_copy_keeps_the_original_signature_over_a_changed_ttl(layers):
+    """Why the next hop refuses it: the relay changes a signed field and
+    does not (and, holding only the sender's signature, cannot) re-sign."""
+    msg = layers.sender("node-b").create_message(
+        gossip.MessageType.PEER_ANNOUNCE,
+        {"node_id": "node-b", "url": "https://node-b.example:8099"},
+    )
+    signed_ttl, signature = msg.ttl, msg.signature
+
+    assert layers.receiver.handle_message(msg)["status"] == "peer_added"
+
+    copy = layers.relayed[0]
+    assert copy.sender_id == "node-b"
+    assert copy.signature == signature
+    assert copy.ttl == signed_ttl - 1
+    assert layers.receiver.verify_message(copy) is False
+
+
+# xfail(strict=True) rather than asserting today's "invalid_signature": this
+# states the behaviour a relay is supposed to have, so the suite does not
+# pin a bug as correct, and the day the relay is fixed this test XPASSes,
+# fails the run, and forces whoever fixed it to remove the marker.
+@pytest.mark.xfail(
+    strict=True,
+    reason="Relayed gossip fails signature verification at the next hop: ttl is "
+    "signed, then decremented without re-signing. Pre-existing on main. "
+    "https://github.com/Scottcjn/Rustchain/issues/8781",
+)
+def test_relayed_peer_announce_is_accepted_by_next_hop(layers):
+    next_hop, result = _relayed_copy_at_next_hop(layers)
+
+    assert result["status"] == "peer_added"
+    assert next_hop.peers == {"node-b": "https://node-b.example:8099"}
 
 
 def test_plain_http_ip_announce_from_upnp_still_works(layers):
@@ -295,6 +365,66 @@ def test_peer_cap_counts_configured_peers(tmp_path, monkeypatch):
     assert sorted(layers.receiver.peers) == ["node2", "node3"]
 
 
+def test_startup_peers_over_the_cap_are_trimmed_to_the_first_n(tmp_path, monkeypatch, caplog):
+    """RC_P2P_MAX_PEERS bounds the configured table too. Over the cap the node
+    still starts, keeps the first N in configured order, and logs the rest."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 2)
+    configured = {
+        "node2": "https://n2.example",
+        "node3": "https://n3.example",
+        "node4": "https://n4.example",
+        "node5": "https://n5.example",
+    }
+
+    with caplog.at_level(logging.ERROR, logger=gossip.logger.name):
+        layers = _Layers(tmp_path, peers=configured)
+
+    assert layers.receiver.peers == {"node2": "https://n2.example", "node3": "https://n3.example"}
+    assert len(layers.receiver.peers) <= gossip.P2P_MAX_PEERS
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("RC_P2P_MAX_PEERS=2" in m and "node4" in m and "node5" in m for m in errors)
+
+    # No room for an announced peer either.
+    assert layers.announce("node-x", "https://node-x.example")["reason"] == "peer_limit"
+    # A configured id that was trimmed stays reserved: nobody can announce into it.
+    hijack = layers.announce("node5", "https://attacker.example")
+    assert (hijack["status"], hijack["reason"]) == ("peer_announce_rejected", "static_peer")
+    assert sorted(layers.receiver.peers) == ["node2", "node3"]
+
+
+def test_two_peer_production_list_is_untouched_at_the_default_cap(tmp_path, caplog):
+    """The trim must never touch a normal fleet config."""
+    configured = {"node1_ts": "http://100.125.31.50:8099", "node2": "https://50.28.86.153"}
+
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        layers = _Layers(tmp_path, peers=configured)
+
+    assert gossip.P2P_MAX_PEERS >= 2
+    assert layers.receiver.peers == configured
+    assert not [r for r in caplog.records if "RC_P2P_MAX_PEERS" in r.getMessage()]
+
+
+def test_startup_peers_exactly_at_the_cap_are_all_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 2)
+    configured = {"node2": "https://n2.example", "node3": "https://n3.example"}
+
+    assert _Layers(tmp_path, peers=configured).receiver.peers == configured
+
+
+def test_node_coordinator_and_consensus_use_the_trimmed_table(tmp_path, monkeypatch):
+    """gossip fan-out, the sync loop, /p2p/peers and the consensus node list
+    must all see the same (trimmed) table."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 1)
+    node = gossip.RustChainP2PNode(
+        "node-a", _make_db(tmp_path, "node-a.db"),
+        {"node2": "https://n2.example", "node3": "https://n3.example"},
+    )
+
+    assert node.peers is node.gossip.peers
+    assert node.peers == {"node2": "https://n2.example"}
+    assert node.consensus.nodes == ["node-a", "node2"]
+
+
 def test_default_peer_cap_is_a_small_bounded_number():
     assert 1 <= gossip.P2P_MAX_PEERS <= gossip.MAX_P2P_MAX_PEERS
     assert gossip.DEFAULT_P2P_MAX_PEERS <= 64
@@ -346,6 +476,82 @@ def test_batched_announce_payload_is_refused_whole(layers, extra):
         "http://2130706433:8099",
         "http://0x7f.0.0.1:8099",
         "http://127.1:8099",
+        # --- round 2: percent-encoded host (requests decodes before dialling)
+        "http://%31%32%37%2e%30%2e%30%2e%31:8099",
+        "http://127.0.0.%31:8099",
+        "http://127.0.0%2e1:8099",
+        "http://%6c%6f%63%61%6c%68%6f%73%74:8099",
+        "http://%4c%4f%43%41%4c%48%4f%53%54:8099",
+        "http://%31%36%39%2e%32%35%34%2e%31%36%39%2e%32%35%34",
+        "http://169.254.169.%32%35%34/latest",
+        "http://%5b::1%5d:8099",
+        "http://[::1%25lo]:8099",
+        "http://[fe80::1%25eth0]:8099",
+        "https://node-b.example%2eattacker.example",
+        "https://node-b%00.example",
+        "http://%30:8099",
+        # --- non-ASCII hosts (IDNA / Unicode digits and dots)
+        "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11:8099",
+        "http://127\u30020\u30020\u30021:8099",
+        "http://127.0.0.1\u3002:8099",
+        "http://\u2460\u2461\u2466.0.0.1:8099",
+        "http://loc\u0430lhost:8099",
+        "http://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3:8099",
+        "https://b\u00fccher.example",
+        "https://node-b.example/p\u00e4th",
+        # --- trailing dot
+        "http://127.0.0.1.:8099",
+        "http://localhost.:8099",
+        "http://169.254.169.254.:80",
+        "http://0.0.0.0.:8099",
+        "http://127.0.0.1..:8099",
+        "https://node-b.example..",
+        # --- decimal / octal / hex / short integer IPv4 spellings
+        "http://2130706433",
+        "http://017700000001:8099",
+        "http://0x7f000001:8099",
+        "http://0X7F000001:8099",
+        "http://0177.0.0.1:8099",
+        "http://0177.0.0.01:8099",
+        "http://0x7f.0x0.0x0.0x1:8099",
+        "http://127.0.1:8099",
+        "http://127.0x0.1:8099",
+        "http://0:8099",
+        "http://00.0.0.0:8099",
+        "http://2852039166",          # 169.254.169.254
+        "http://0xa9fea9fe",          # 169.254.169.254
+        "http://0251.0376.0251.0376", # 169.254.169.254
+        "http://169.254.43518",       # 169.254.169.254
+        # --- IPv6 spellings of local addresses
+        "http://[0:0:0:0:0:0:0:1]:8099",
+        "http://[0000:0000:0000:0000:0000:0000:0000:0001]:8099",
+        "http://[::]:8099",
+        "http://[::ffff:7f00:1]:8099",
+        "http://[::ffff:169.254.169.254]",
+        "http://[::ffff:a9fe:a9fe]",
+        "http://[0:0:0:0:0:ffff:127.0.0.1]:8099",
+        "http://[::127.0.0.1]:8099",
+        "http://[::7f00:1]:8099",
+        "http://[64:ff9b::7f00:1]:8099",
+        "http://[64:ff9b::a9fe:a9fe]",
+        "http://[2002:7f00:1::]:8099",
+        "http://[2002:a9fe:a9fe::1]",
+        "http://[fe80::1]:8099",
+        "http://[ff02::1]:8099",
+        "http://[::1",
+        "http://::1:8099",
+        # --- other addresses that are never a peer
+        "http://224.0.0.1:8099",
+        "http://255.255.255.255:8099",
+        "http://240.0.0.1:8099",
+        # --- malformed host labels
+        "https://-node.example",
+        "https://node-.example",
+        "https://node..example",
+        "https://.example",
+        "https://node!b.example",
+        "https://node-b.example:8099:8099",
+        "https://" + "a" * 64 + ".example",
         "https://" + "a" * 300 + ".example",
         "",
         None,
@@ -360,6 +566,91 @@ def test_bad_announce_urls_are_rejected(layers, bad_url):
     assert result["status"] == "invalid_peer_announce"
     assert layers.receiver.peers == {}
     assert layers.relayed == []
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://%31%32%37%2e%30%2e%30%2e%31:8099",
+        "http://127.0.0.%31:8099",
+        "http://%31%36%39%2e%32%35%34%2e%31%36%39%2e%32%35%34",
+        "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11:8099",
+        "http://[::ffff:7f00:1]:8099",
+        "http://127.0.0.1.:8099",
+        "http://017700000001:8099",
+    ],
+)
+def test_url_validator_refuses_bypass_spellings_directly(bad_url):
+    """Same check with no gossip machinery in the way."""
+    assert gossip.GossipLayer._valid_peer_url(bad_url) is None
+
+
+@pytest.mark.parametrize(
+    "good_url, stored",
+    [
+        ("https://node-b.example", "https://node-b.example"),
+        ("https://node-b.example:8099/", "https://node-b.example:8099"),
+        ("https://NODE-B.Example:8099", "https://NODE-B.Example:8099"),
+        ("https://node-b.example./", "https://node-b.example."),
+        ("https://node-b.example/gossip/v1", "https://node-b.example/gossip/v1"),
+        ("https://my_node.internal.example", "https://my_node.internal.example"),
+        ("https://xn--bcher-kva.example", "https://xn--bcher-kva.example"),
+        ("https://50.28.86.153", "https://50.28.86.153"),
+        ("http://203.0.113.7:8099", "http://203.0.113.7:8099"),
+        ("http://100.125.31.50:8099", "http://100.125.31.50:8099"),
+        ("http://192.168.0.160:8099", "http://192.168.0.160:8099"),
+        ("http://[2001:db8::7]:8099", "http://[2001:db8::7]:8099"),
+        ("http://[2001:DB8:0:0:0:0:0:7]:8099", "http://[2001:DB8:0:0:0:0:0:7]:8099"),
+        ("http://[fd7a:115c:a1e0::1]:8099", "http://[fd7a:115c:a1e0::1]:8099"),
+        ("https://7.example", "https://7.example"),
+    ],
+)
+def test_ordinary_peer_urls_are_still_accepted(layers, good_url, stored):
+    """The tighter host check must not refuse real peers: DNS names, public,
+    Tailscale and LAN IPv4, IPv6 literals, punycode."""
+    result = layers.announce("node-b", good_url)
+
+    assert result["status"] == "peer_added"
+    assert layers.receiver.peers == {"node-b": stored}
+
+
+def test_validated_url_and_dialled_url_name_the_same_host():
+    """Validation must look at the host requests will connect to."""
+    from requests.models import PreparedRequest
+    from urllib3.util import parse_url
+
+    for url in (
+        "https://node-b.example:8099",
+        "https://NODE-B.Example",
+        "http://203.0.113.7:8099",
+        "http://[2001:db8::7]:8099",
+    ):
+        accepted = gossip.GossipLayer._valid_peer_url(url)
+        assert accepted == url
+        prepared = PreparedRequest()
+        prepared.prepare_url(f"{accepted}/p2p/gossip", None)
+        dialled = parse_url(prepared.url).host.strip("[]")
+        assert not gossip._peer_host_refused(dialled)
+        assert gossip._requests_view_of_peer_url(accepted)[1] == dialled.lower()
+
+
+def test_url_is_refused_when_requests_would_dial_a_different_host(monkeypatch):
+    """Second line of defence: if requests' view of the URL ever differs from
+    the validator's (a normalisation this code does not know about), refuse."""
+    url = "https://node-b.example:8099"
+    assert gossip.GossipLayer._valid_peer_url(url) == url
+
+    monkeypatch.setattr(gossip, "_requests_view_of_peer_url", lambda u: ("https", "127.0.0.1", 8099))
+    assert gossip.GossipLayer._valid_peer_url(url) is None
+
+    monkeypatch.setattr(gossip, "_requests_view_of_peer_url", lambda u: ("https", "other.example", 8099))
+    assert gossip.GossipLayer._valid_peer_url(url) is None
+
+    monkeypatch.setattr(gossip, "_requests_view_of_peer_url", lambda u: ("https", "node-b.example", 443))
+    assert gossip.GossipLayer._valid_peer_url(url) is None
+
+    monkeypatch.setattr(gossip, "_requests_view_of_peer_url", lambda u: None)
+    assert gossip.GossipLayer._valid_peer_url(url) is None
 
 
 def test_self_announce_is_still_ignored(layers):
@@ -411,3 +702,249 @@ def test_sender_does_not_announce_an_unacceptable_url(tmp_path, bad):
     node.announce_peer()
 
     assert sent == []
+
+
+# ---------------------------------------------------------------------------
+# 4. PEER_ANNOUNCE is off by default (RC_P2P_ACCEPT_ANNOUNCE)
+# ---------------------------------------------------------------------------
+
+def _flag_as_imported(env_value):
+    """P2P_ACCEPT_ANNOUNCE as a fresh interpreter computes it at import."""
+    env = {k: v for k, v in os.environ.items() if k != "RC_P2P_ACCEPT_ANNOUNCE"}
+    env.setdefault("RC_P2P_SECRET", "a" * 64)
+    if env_value is not None:
+        env["RC_P2P_ACCEPT_ANNOUNCE"] = env_value
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); "
+         "import rustchain_p2p_gossip as g; print(g.P2P_ACCEPT_ANNOUNCE)",
+         NODE_DIR],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "env_value, expected",
+    [(None, "False"), ("", "False"), ("0", "False"), ("false", "False"),
+     ("2", "False"), ("enable", "False"), ("1", "True"), (" TRUE ", "True")],
+)
+def test_accept_announce_env_default_is_off(env_value, expected):
+    assert _flag_as_imported(env_value) == expected
+
+
+def test_announce_is_refused_cleanly_when_disabled(layers, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+
+    result = layers.announce("node-b", "https://node-b.example:8099")
+
+    assert result == {"status": "announce_disabled"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == [], "a refused announce must not be relayed"
+
+
+def test_disabled_announce_cannot_fill_slots_or_grow_quorum(layers, monkeypatch):
+    """The review's attack: one shared secret, many invented sender ids."""
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 3)
+
+    statuses = {
+        layers.announce(f"forged-{i}", f"https://forged-{i}.example")["status"] for i in range(5)
+    }
+
+    assert statuses == {"announce_disabled"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+def test_disabled_announce_leaves_configured_peers_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    layers = _Layers(tmp_path, peers={"node2": "https://50.28.86.153"})
+
+    same = layers.announce("node2", "https://50.28.86.153")
+    moved = layers.announce("node2", "https://attacker.example")
+
+    assert same == {"status": "announce_disabled"}
+    assert moved == {"status": "announce_disabled"}
+    assert layers.receiver.peers == {"node2": "https://50.28.86.153"}
+
+
+def test_disabled_announce_over_http_route_is_a_200_not_an_error(tmp_path, monkeypatch):
+    """Mixed versions: an older node that still announces must get a normal
+    reply (its sender only looks at the HTTP status)."""
+    from flask import Flask
+
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    node = gossip.RustChainP2PNode("node1", _make_db(tmp_path, "route.db"), {})
+    node.gossip.broadcast = lambda *a, **k: None
+    app = Flask(__name__)
+    gossip.register_p2p_endpoints(app, node)
+    sender = gossip.GossipLayer("node-old", {}, db_path=_make_db(tmp_path, "old.db"))
+    msg = sender.create_message(
+        gossip.MessageType.PEER_ANNOUNCE,
+        {"node_id": "node-old", "url": "https://node-old.example:8099"},
+    )
+
+    resp = app.test_client().post(
+        "/p2p/gossip", json=msg.to_dict(), headers={"X-P2P-Key": gossip.P2P_SECRET}
+    )
+
+    assert resp.status_code == 200
+    assert resp.get_json() == {"status": "announce_disabled"}
+    assert node.peers == {}
+
+
+def test_other_message_types_still_work_when_announce_is_disabled(layers, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    sender = layers.sender("node2")
+
+    ping = layers.receiver.handle_message(sender.create_ping())
+
+    assert ping["status"] == "ok"
+
+
+def test_node_does_not_send_its_own_announce_when_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    node, sent = _node_with_captured_broadcast(tmp_path, "https://node-a.example:8099")
+
+    node.announce_peer()
+
+    assert sent == []
+
+
+def test_refused_announce_logging_is_rate_limited_per_sender(layers, monkeypatch, caplog):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        for _ in range(25):
+            layers.announce("node-b", "https://node-b.example")
+        layers.announce("node-c", "https://node-c.example")
+
+    lines = [r.getMessage() for r in caplog.records if "PEER_ANNOUNCE from" in r.getMessage()]
+    assert len([m for m in lines if "from 'node-b' " in m]) == 1
+    assert len([m for m in lines if "from 'node-c' " in m]) == 1
+    assert "24 more refused" in [m for m in lines if "from 'node-c' " in m][0]
+
+
+def test_refused_announce_logging_is_bounded_across_forged_senders(layers, monkeypatch, caplog):
+    """sender_id is free text for a secret holder; it must not buy log lines."""
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    monkeypatch.setattr(gossip, "ANNOUNCE_REFUSAL_LOG_SENDERS", 4)
+
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        for i in range(40):
+            layers.announce(f"forged-{i}", f"https://forged-{i}.example")
+
+    lines = [r for r in caplog.records if "PEER_ANNOUNCE from" in r.getMessage()]
+    assert len(lines) == 4
+    assert len(layers.receiver._announce_refusal_logged) == 4
+
+
+def test_refused_announce_is_logged_again_after_the_interval(layers, monkeypatch, caplog):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    monkeypatch.setattr(gossip, "ANNOUNCE_REFUSAL_LOG_INTERVAL", 0)
+
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        layers.announce("node-b", "https://node-b.example")
+        layers.announce("node-b", "https://node-b.example")
+
+    assert len([r for r in caplog.records if "PEER_ANNOUNCE from" in r.getMessage()]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. Enabled + an Ed25519 signing mode: an announce needs a registered key
+# ---------------------------------------------------------------------------
+
+class _Registry:
+    def __init__(self, keys):
+        self._keys = dict(keys)
+
+    def get_pubkey(self, node_id):
+        return self._keys.get(node_id)
+
+
+def _ed25519_layers(tmp_path, registered=True):
+    pytest.importorskip("cryptography")
+    from p2p_identity import LocalKeypair
+
+    layers = _Layers(tmp_path)
+    keypair = LocalKeypair(str(tmp_path / "node-b.pem"))
+    sender = layers.sender("node-b")
+    sender._signing_mode = "dual"
+    sender._keypair = keypair
+    layers.receiver._signing_mode = "dual"
+    layers.receiver._peer_registry = _Registry(
+        {"node-b": keypair.pubkey_hex} if registered else {}
+    )
+    return layers, sender
+
+
+def _announce_from(sender, node_id="node-b"):
+    return sender.create_message(
+        gossip.MessageType.PEER_ANNOUNCE,
+        {"node_id": node_id, "url": f"https://{node_id}.example:8099"},
+    )
+
+
+def test_dual_mode_accepts_announce_signed_by_registered_ed25519_key(tmp_path):
+    layers, sender = _ed25519_layers(tmp_path)
+
+    result = layers.receiver.handle_message(_announce_from(sender))
+
+    assert result["status"] == "peer_added"
+    assert layers.receiver.peers == {"node-b": "https://node-b.example:8099"}
+
+
+def test_dual_mode_refuses_hmac_only_announce(tmp_path):
+    """The shared secret alone must not be enough to announce once per-node
+    keys are in use: this is the forged-identity case from the review."""
+    layers, _sender = _ed25519_layers(tmp_path)
+    forger = layers.sender("node-forged")  # hmac mode: holds only the fleet secret
+
+    msg = _announce_from(forger, "node-forged")
+    assert layers.receiver.verify_message(msg) is True  # a valid gossip message...
+    result = layers.receiver.handle_message(msg)
+
+    assert result == {"status": "peer_announce_rejected", "reason": "ed25519_identity_required"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+def test_dual_mode_refuses_hmac_only_announce_under_a_registered_id(tmp_path):
+    """Pre-empting a real node's id with only the shared secret."""
+    layers, _sender = _ed25519_layers(tmp_path)
+    forger = layers.sender("node-b")  # claims node-b, has no node-b key
+
+    result = layers.receiver.handle_message(_announce_from(forger))
+
+    assert result == {"status": "peer_announce_rejected", "reason": "ed25519_identity_required"}
+    assert layers.receiver.peers == {}
+
+
+def test_dual_mode_refuses_ed25519_announce_from_unregistered_key(tmp_path):
+    layers, sender = _ed25519_layers(tmp_path, registered=False)
+
+    result = layers.receiver.handle_message(_announce_from(sender))
+
+    assert result["status"] in {"invalid_signature", "peer_announce_rejected"}
+    assert layers.receiver.peers == {}
+
+
+def test_hmac_mode_with_announce_enabled_warns_at_startup(tmp_path, caplog):
+    """Opting in without per-node keys is allowed but must be said out loud."""
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        layers = _Layers(tmp_path)
+
+    assert layers.receiver._signing_mode == "hmac"
+    assert any("RC_P2P_ACCEPT_ANNOUNCE=1" in r.getMessage() for r in caplog.records)
+    assert layers.announce("node-b", "https://node-b.example")["status"] == "peer_added"
+
+
+def test_no_startup_warning_when_announce_is_disabled(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        _Layers(tmp_path)
+
+    assert not any("RC_P2P_ACCEPT_ANNOUNCE" in r.getMessage() for r in caplog.records)

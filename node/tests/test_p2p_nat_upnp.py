@@ -78,7 +78,10 @@ def test_malformed_p2p_port_env_falls_back(monkeypatch):
     assert p2p_init._env_int("RC_P2P_PORT", 8099) == 8099
 
 
-def test_peer_announce_adds_signed_public_peer(tmp_path):
+def test_peer_announce_adds_signed_public_peer(tmp_path, monkeypatch):
+    # Announcements are off by default (RC_P2P_ACCEPT_ANNOUNCE); this is the
+    # opted-in path.
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", True)
     db_path = tmp_path / "p2p.db"
     receiver = gossip.GossipLayer("node-a", {}, db_path=str(db_path))
     sender = gossip.GossipLayer("node-b", {}, db_path=str(tmp_path / "sender.db"))
@@ -108,3 +111,17 @@ def test_p2p_health_reports_advertised_url(tmp_path):
 
     assert response.status_code == 200
     assert response.get_json()["advertised_url"] == "https://node-a.example:8099"
+
+
+def test_peer_announce_is_refused_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+    receiver = gossip.GossipLayer("node-a", {}, db_path=str(tmp_path / "p2p.db"))
+    sender = gossip.GossipLayer("node-b", {}, db_path=str(tmp_path / "sender.db"))
+
+    msg = sender.create_message(
+        gossip.MessageType.PEER_ANNOUNCE,
+        {"node_id": "node-b", "url": "https://node-b.example:8099"},
+    )
+
+    assert receiver.handle_message(msg) == {"status": "announce_disabled"}
+    assert receiver.peers == {}
