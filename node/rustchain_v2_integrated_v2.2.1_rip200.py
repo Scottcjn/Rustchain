@@ -11103,7 +11103,7 @@ def api_balances_export():
             conn.execute("BEGIN")
             columns = {
                 str(row["name"])
-                for row in conn.execute("PRAGMA table_info(balances)").fetchall()
+                for row in conn.execute("PRAGMA table_info(balances)").fetchall()  # fetchall-ok: pragma-result
             }
             schema = _balance_export_schema(columns)
             if schema is None:
@@ -11115,7 +11115,7 @@ def api_balances_export():
             total = int(conn.execute("SELECT COUNT(*) FROM balances").fetchone()[0])
             page = conn.execute(
                 _balance_export_query(schema, ledger_exists), (limit, offset)
-            ).fetchall()
+            ).fetchall()  # fetchall-ok: already-paginated (LIMIT <= BALANCE_EXPORT_MAX_LIMIT)
             export_rows = tuple(_balance_export_row(row, schema) for row in page)
     except (sqlite3.Error, TypeError, ValueError):
         app.logger.exception("public balance export failed")
