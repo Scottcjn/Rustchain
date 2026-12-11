@@ -161,9 +161,12 @@ def _bounded_int(value: Any, default: int, min_value: int, max_value: int) -> in
 DEFAULT_P2P_MAX_PEERS = 32
 MIN_P2P_MAX_PEERS = 1
 MAX_P2P_MAX_PEERS = 256
-# Hard cap on the whole peer table: configured peers + announced peers. It is
-# enforced on the startup table too (GossipLayer.__init__ keeps the first
-# P2P_MAX_PEERS configured peers and logs the rest as dropped).
+# Cap on the peer table as far as PEER_ANNOUNCE can grow it: an announce is
+# refused once the table holds max(P2P_MAX_PEERS, number of configured peers)
+# entries. Configured (startup) peers are never dropped to fit the cap: they
+# are the consensus membership, and every node must compute leader and quorum
+# from the same list. A configured list longer than the cap only means there
+# is no room for announced peers (GossipLayer.__init__ logs one warning).
 P2P_MAX_PEERS = _bounded_int(
     os.environ.get("RC_P2P_MAX_PEERS"),
     DEFAULT_P2P_MAX_PEERS,
@@ -209,6 +212,23 @@ _PEER_ANNOUNCE_ALLOWED_KEYS = frozenset({"node_id", "url"})
 _PEER_HOST_LABEL_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$")
 
 
+# IPv6 ranges that carry an IPv4 address a translator will connect to.
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")      # RFC 6052
+_NAT64_LOCAL_USE_NET = ipaddress.ip_network("64:ff9b:1::/48")     # RFC 8215
+_SIIT_TRANSLATABLE_NET = ipaddress.ip_network("::ffff:0:0:0/96")  # RFC 2765 ::ffff:0:a.b.c.d
+_RFC6052_PREFIX_LENGTHS = (32, 40, 48, 56, 64, 96)
+
+
+def _rfc6052_embedded_ipv4(value: int, prefix_len: int) -> ipaddress.IPv4Address:
+    """IPv4 address embedded in the IPv6 integer ``value`` (RFC 6052 2.2).
+
+    The 32 IPv4 bits follow the prefix and skip bits 64-71 (the "u" octet).
+    """
+    octets = value.to_bytes(16, "big")
+    payload = octets[prefix_len // 8:8] + octets[9:] if prefix_len < 96 else octets[12:]
+    return ipaddress.IPv4Address(payload[:4])
+
+
 def _peer_host_refused(host: Any) -> bool:
     """True when an announced peer host must be refused.
 
@@ -218,7 +238,8 @@ def _peer_host_refused(host: Any) -> bool:
     an address (``2130706433``, ``0x7f.1``, ``0177.0.0.1``, ``127.1``), and
     any address that is loopback, unspecified, link-local, multicast or
     reserved, including an IPv4 address embedded in an IPv6 one
-    (IPv4-mapped, IPv4-compatible, 6to4, NAT64, Teredo).
+    (IPv4-mapped, IPv4-compatible, IPv4-translatable/SIIT, 6to4, Teredo,
+    NAT64 well-known prefix, NAT64 local-use prefix).
     """
     if not isinstance(host, str):
         return True
@@ -250,8 +271,16 @@ def _peer_host_refused(host: Any) -> bool:
             embedded.extend(ip.teredo)
         if 1 < value < 2 ** 32:  # deprecated IPv4-compatible ::a.b.c.d
             embedded.append(ipaddress.IPv4Address(value))
-        if ip in ipaddress.ip_network("64:ff9b::/96"):  # NAT64
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _SIIT_TRANSLATABLE_NET:
             embedded.append(ipaddress.IPv4Address(value & 0xFFFFFFFF))
+        if ip in _NAT64_LOCAL_USE_NET:
+            # The operator of the translator picks the prefix length and this
+            # node cannot know it, so every RFC 6052 reading is checked and
+            # one local or reserved result is enough to refuse.
+            embedded.extend(
+                _rfc6052_embedded_ipv4(value, prefix_len)
+                for prefix_len in _RFC6052_PREFIX_LENGTHS
+            )
         candidates.extend(addr for addr in embedded if addr is not None)
     for addr in candidates:
         if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
@@ -733,28 +762,20 @@ class GossipLayer:
     def __init__(self, node_id: str, peers: Dict[str, str], db_path: str = DB_PATH):
         self.node_id = node_id
         # Peers this node was configured with at startup. A PEER_ANNOUNCE can
-        # never replace or re-point one of these ids. This keeps every
-        # configured id, including any dropped by the cap just below, so a
-        # dropped id cannot be claimed by an announce either.
+        # never replace or re-point one of these ids.
         self._static_peers: Dict[str, str] = dict(peers)
-        # P2P_MAX_PEERS bounds the startup table as well. Over the cap, keep
-        # the first P2P_MAX_PEERS entries in configured order and say so
-        # loudly. Refusing to start is not the safer choice here: the node's
-        # callers (wsgi.py, the main module) catch the exception and carry on
-        # with no P2P mesh at all, and a SystemExit would take the whole
-        # attestation node down over one mis-set number.
+        # Configured peers are always kept in full, whatever RC_P2P_MAX_PEERS
+        # says: they are the voter set, and a node that dropped some would
+        # pick leaders and count quorum from a different list than its peers.
+        # The cap only limits what PEER_ANNOUNCE may add on top.
         if len(peers) > P2P_MAX_PEERS:
-            dropped = list(peers)[P2P_MAX_PEERS:]
-            logger.error(
-                "[P2P] %d peers configured but RC_P2P_MAX_PEERS=%d: keeping the "
-                "first %d in configured order, NOT using %s. Raise "
-                "RC_P2P_MAX_PEERS (max %d) or shorten the peer list.",
-                len(peers), P2P_MAX_PEERS, P2P_MAX_PEERS,
-                ", ".join(str(p)[:32] for p in dropped), MAX_P2P_MAX_PEERS,
+            logger.warning(
+                "[P2P] %d peers configured but RC_P2P_MAX_PEERS=%d: all %d "
+                "configured peers are kept, and no announced peer will be "
+                "accepted. Raise RC_P2P_MAX_PEERS (max %d) to leave room for "
+                "announced peers.",
+                len(peers), P2P_MAX_PEERS, len(peers), MAX_P2P_MAX_PEERS,
             )
-            # In place: RustChainP2PNode shares this dict.
-            for peer_id in dropped:
-                del peers[peer_id]
         self.peers = peers  # peer_id -> url
         # sender_id -> monotonic time a refused announce was last logged.
         self._announce_refusal_logged: "OrderedDict[str, float]" = OrderedDict()
@@ -1213,7 +1234,8 @@ class GossipLayer:
 
           * it never replaces or re-points a peer configured at startup;
           * it never changes the URL of an id that is already known;
-          * it is refused once the table holds P2P_MAX_PEERS entries;
+          * it is refused once the table holds P2P_MAX_PEERS entries (or
+            the number of configured peers, if that is larger);
           * the URL must pass _valid_peer_url().
 
         Refused announces are not relayed.
@@ -1284,7 +1306,7 @@ class GossipLayer:
                     outcome = "static"
                 else:
                     outcome = "url_change"
-            elif len(self.peers) >= P2P_MAX_PEERS:
+            elif len(self.peers) >= max(P2P_MAX_PEERS, len(self._static_peers)):
                 outcome = "full"
             else:
                 self.peers[peer_id] = peer_url
@@ -2025,8 +2047,6 @@ class RustChainP2PNode:
 
         # Initialize components
         self.gossip = GossipLayer(node_id, peers, db_path)
-        # One table: the gossip layer may have trimmed it to RC_P2P_MAX_PEERS.
-        self.peers = self.gossip.peers
         self.consensus = EpochConsensus(
             node_id,
             list(self.peers.keys()) + [node_id],

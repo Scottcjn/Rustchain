@@ -21,9 +21,18 @@ Round 2 (adversarial review of the first patch):
    secret cannot say which node is announcing.
 4. The announced-URL check must agree with the URL ``requests`` really dials
    (percent-encoded and non-ASCII hosts).
-5. The peer cap also bounds the peers a node is started with.
+5. (superseded by 7) the peer cap bounded the peers a node is started with.
 6. A relayed announce is refused at the next hop (ttl is signed, then
    decremented): issue #8781. Documented here, not fixed here.
+
+Round 3 (second adversarial review):
+
+7. Configured peers are never dropped to fit RC_P2P_MAX_PEERS. They are the
+   voter set; trimming them made nodes disagree on the leader and let votes
+   of a dropped voter still count. The cap limits announced peers only.
+8. IPv4-translatable (::ffff:0:a.b.c.d) and local-use NAT64 (64:ff9b:1::/48)
+   hosts are checked for the IPv4 address they carry.
+9. Strict signing mode is covered for PEER_ANNOUNCE.
 """
 import logging
 import os
@@ -365,9 +374,9 @@ def test_peer_cap_counts_configured_peers(tmp_path, monkeypatch):
     assert sorted(layers.receiver.peers) == ["node2", "node3"]
 
 
-def test_startup_peers_over_the_cap_are_trimmed_to_the_first_n(tmp_path, monkeypatch, caplog):
-    """RC_P2P_MAX_PEERS bounds the configured table too. Over the cap the node
-    still starts, keeps the first N in configured order, and logs the rest."""
+def test_configured_peers_over_the_cap_are_all_kept_with_one_warning(tmp_path, monkeypatch, caplog):
+    """RC_P2P_MAX_PEERS never removes a configured peer. Over the cap the node
+    keeps the whole list, warns once, and has no room for announced peers."""
     monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 2)
     configured = {
         "node2": "https://n2.example",
@@ -376,24 +385,26 @@ def test_startup_peers_over_the_cap_are_trimmed_to_the_first_n(tmp_path, monkeyp
         "node5": "https://n5.example",
     }
 
-    with caplog.at_level(logging.ERROR, logger=gossip.logger.name):
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
         layers = _Layers(tmp_path, peers=configured)
 
-    assert layers.receiver.peers == {"node2": "https://n2.example", "node3": "https://n3.example"}
-    assert len(layers.receiver.peers) <= gossip.P2P_MAX_PEERS
-    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any("RC_P2P_MAX_PEERS=2" in m and "node4" in m and "node5" in m for m in errors)
+    assert layers.receiver.peers == configured
+    assert list(layers.receiver.peers) == list(configured)
+    cap_records = [r for r in caplog.records if "RC_P2P_MAX_PEERS=2" in r.getMessage()]
+    assert len(cap_records) == 1
+    assert cap_records[0].levelno == logging.WARNING
+    assert "4 peers configured" in cap_records[0].getMessage()
 
-    # No room for an announced peer either.
-    assert layers.announce("node-x", "https://node-x.example")["reason"] == "peer_limit"
-    # A configured id that was trimmed stays reserved: nobody can announce into it.
+    # No room for an announced peer.
+    refused = layers.announce("node-x", "https://node-x.example")
+    assert (refused["status"], refused["reason"]) == ("peer_announce_rejected", "peer_limit")
+    # A configured id still cannot be re-pointed.
     hijack = layers.announce("node5", "https://attacker.example")
     assert (hijack["status"], hijack["reason"]) == ("peer_announce_rejected", "static_peer")
-    assert sorted(layers.receiver.peers) == ["node2", "node3"]
+    assert layers.receiver.peers == configured
 
 
 def test_two_peer_production_list_is_untouched_at_the_default_cap(tmp_path, caplog):
-    """The trim must never touch a normal fleet config."""
     configured = {"node1_ts": "http://100.125.31.50:8099", "node2": "https://50.28.86.153"}
 
     with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
@@ -404,25 +415,42 @@ def test_two_peer_production_list_is_untouched_at_the_default_cap(tmp_path, capl
     assert not [r for r in caplog.records if "RC_P2P_MAX_PEERS" in r.getMessage()]
 
 
-def test_startup_peers_exactly_at_the_cap_are_all_kept(tmp_path, monkeypatch):
+def test_startup_peers_exactly_at_the_cap_are_all_kept_without_warning(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 2)
     configured = {"node2": "https://n2.example", "node3": "https://n3.example"}
 
-    assert _Layers(tmp_path, peers=configured).receiver.peers == configured
+    with caplog.at_level(logging.WARNING, logger=gossip.logger.name):
+        layers = _Layers(tmp_path, peers=configured)
+
+    assert layers.receiver.peers == configured
+    assert not [r for r in caplog.records if "RC_P2P_MAX_PEERS" in r.getMessage()]
+    assert layers.announce("node-x", "https://node-x.example")["reason"] == "peer_limit"
 
 
-def test_node_coordinator_and_consensus_use_the_trimmed_table(tmp_path, monkeypatch):
+def test_cap_leaves_room_for_announced_peers_above_the_configured_ones(tmp_path, monkeypatch):
+    """Cap 3, one configured peer: two announced peers fit, the third does not."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 3)
+    layers = _Layers(tmp_path, peers={"node2": "https://n2.example"})
+
+    statuses = [
+        layers.announce(f"node-{i}", f"https://node-{i}.example")["status"] for i in range(3)
+    ]
+
+    assert statuses == ["peer_added", "peer_added", "peer_announce_rejected"]
+    assert sorted(layers.receiver.peers) == ["node-0", "node-1", "node2"]
+
+
+@pytest.mark.parametrize("cap", [1, 2, 32])
+def test_node_coordinator_and_consensus_use_the_full_configured_table(tmp_path, monkeypatch, cap):
     """gossip fan-out, the sync loop, /p2p/peers and the consensus node list
-    must all see the same (trimmed) table."""
-    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", 1)
-    node = gossip.RustChainP2PNode(
-        "node-a", _make_db(tmp_path, "node-a.db"),
-        {"node2": "https://n2.example", "node3": "https://n3.example"},
-    )
+    all see every configured peer, whatever the cap is."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    configured = {"node2": "https://n2.example", "node3": "https://n3.example"}
+    node = gossip.RustChainP2PNode("node-a", _make_db(tmp_path, "node-a.db"), dict(configured))
 
     assert node.peers is node.gossip.peers
-    assert node.peers == {"node2": "https://n2.example"}
-    assert node.consensus.nodes == ["node-a", "node2"]
+    assert node.peers == configured
+    assert node.consensus.nodes == ["node-a", "node2", "node3"]
 
 
 def test_default_peer_cap_is_a_small_bounded_number():
@@ -583,6 +611,97 @@ def test_bad_announce_urls_are_rejected(layers, bad_url):
 def test_url_validator_refuses_bypass_spellings_directly(bad_url):
     """Same check with no gossip machinery in the way."""
     assert gossip.GossipLayer._valid_peer_url(bad_url) is None
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        # IPv4-translatable / SIIT, ::ffff:0:a.b.c.d (::ffff:0:0:0/96)
+        "http://[::ffff:0:7f00:1]:8099",
+        "http://[::ffff:0:127.0.0.1]:8099",
+        "http://[0:0:0:0:FFFF:0:7F00:1]:8099",
+        "http://[::ffff:0:a9fe:a9fe]",          # 169.254.169.254
+        "http://[::ffff:0:0:0]:8099",           # 0.0.0.0
+        "http://[::ffff:0:e000:1]:8099",        # 224.0.0.1
+        "http://[::ffff:0:f000:1]:8099",        # 240.0.0.1
+        "http://[::ffff:0:ffff:ffff]:8099",     # 255.255.255.255
+        # RFC 8215 local-use NAT64 64:ff9b:1::/48, 127.0.0.1 embedded the
+        # RFC 6052 way for each prefix length that fits inside the /48
+        "http://[64:ff9b:1:7f00:0:100::]:8099",       # /48
+        "http://[64:ff9b:1:7f:0:1::]:8099",           # /56
+        "http://[64:ff9b:1:0:7f:0:100:0]:8099",       # /64
+        "http://[64:ff9b:1::7f00:1]:8099",            # /96
+        "http://[64:ff9b:1::127.0.0.1]:8099",         # /96, dotted
+        "http://[64:FF9B:1:0:0:0:7F00:1]:8099",       # /96, upper case, long form
+        "http://[64:ff9b:1:abcd:0:0:7f00:1]:8099",    # /96 under another /64 of the /48
+        # 169.254.169.254 (cloud metadata) in the same four positions
+        "http://[64:ff9b:1:a9fe:a9:fe00::]",          # /48
+        "http://[64:ff9b:1:a9:fe:a9fe::]",            # /56
+        "http://[64:ff9b:1:0:a9:fea9:fe00:0]",        # /64
+        "http://[64:ff9b:1::a9fe:a9fe]",              # /96
+        # multicast / reserved through the local-use prefix
+        "http://[64:ff9b:1::e000:1]:8099",
+        "http://[64:ff9b:1::f000:1]:8099",
+    ],
+)
+def test_ipv4_translatable_and_local_use_nat64_hosts_are_refused(layers, bad_url):
+    """Codex r2 finding 3: the two IPv4-in-IPv6 forms round 2 missed."""
+    assert gossip.GossipLayer._valid_peer_url(bad_url) is None
+
+    result = layers.announce("node-b", bad_url)
+
+    assert result["status"] == "invalid_peer_announce"
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+@pytest.mark.parametrize(
+    "ipv6, prefix_len, ipv4",
+    [
+        # RFC 6052 section 2.4, table of examples for 192.0.2.33
+        ("2001:db8:c000:221::", 32, "192.0.2.33"),
+        ("2001:db8:1c0:2:21::", 40, "192.0.2.33"),
+        ("2001:db8:122:c000:2:2100::", 48, "192.0.2.33"),
+        ("2001:db8:122:3c0:0:221::", 56, "192.0.2.33"),
+        ("2001:db8:122:344:c0:2:2100::", 64, "192.0.2.33"),
+        ("2001:db8:122:344::192.0.2.33", 96, "192.0.2.33"),
+    ],
+)
+def test_rfc6052_extraction_matches_the_rfc_examples(ipv6, prefix_len, ipv4):
+    import ipaddress
+
+    value = int(ipaddress.IPv6Address(ipv6))
+
+    assert str(gossip._rfc6052_embedded_ipv4(value, prefix_len)) == ipv4
+
+
+@pytest.mark.parametrize(
+    "good_url",
+    [
+        # ordinary global IPv6
+        "https://[2001:4860:4860::8888]:8099",
+        "https://[2606:4700:4700::1111]",
+        "http://[2a00:1450:4001:81b::200e]:8099",
+        "http://[2001:db8:64:ff9b::1]:8099",
+        # the translation forms themselves stay usable for a public IPv4
+        "http://[::ffff:0:808:808]:8099",                # SIIT, 8.8.8.8
+        "http://[64:ff9b::808:808]:8099",                # well-known NAT64, 8.8.8.8
+        "http://[64:ff9b:1:808:8:808:808:808]:8099",     # local-use, every reading public
+    ],
+)
+def test_global_ipv6_and_public_embedded_ipv4_are_still_accepted(layers, good_url):
+    assert gossip.GossipLayer._valid_peer_url(good_url) == good_url
+
+    result = layers.announce("node-b", good_url)
+
+    assert result["status"] == "peer_added"
+    assert layers.receiver.peers == {"node-b": good_url}
+
+
+def test_local_use_nat64_is_refused_if_any_prefix_length_reads_as_local():
+    """The translator's prefix length is not known here, so one local reading
+    refuses the address: 8.8.8.8 at /96 leaves 0.0.0.0 at /48, /56 and /64."""
+    assert gossip.GossipLayer._valid_peer_url("http://[64:ff9b:1::808:808]:8099") is None
 
 
 @pytest.mark.parametrize(
@@ -864,16 +983,16 @@ class _Registry:
         return self._keys.get(node_id)
 
 
-def _ed25519_layers(tmp_path, registered=True):
+def _ed25519_layers(tmp_path, registered=True, mode="dual"):
     pytest.importorskip("cryptography")
     from p2p_identity import LocalKeypair
 
     layers = _Layers(tmp_path)
     keypair = LocalKeypair(str(tmp_path / "node-b.pem"))
     sender = layers.sender("node-b")
-    sender._signing_mode = "dual"
+    sender._signing_mode = mode
     sender._keypair = keypair
-    layers.receiver._signing_mode = "dual"
+    layers.receiver._signing_mode = mode
     layers.receiver._peer_registry = _Registry(
         {"node-b": keypair.pubkey_hex} if registered else {}
     )
@@ -923,12 +1042,86 @@ def test_dual_mode_refuses_hmac_only_announce_under_a_registered_id(tmp_path):
 
 
 def test_dual_mode_refuses_ed25519_announce_from_unregistered_key(tmp_path):
+    """An Ed25519 bundle from a key the registry does not know fails message
+    verification itself; it must not fall back to the bundled HMAC."""
     layers, sender = _ed25519_layers(tmp_path, registered=False)
+    msg = _announce_from(sender)
+    from p2p_identity import unpack_signature
+    hmac_sig, ed25519_sig, _version = unpack_signature(msg.signature)
+    assert hmac_sig and ed25519_sig  # dual bundle: a valid HMAC rides along
+
+    assert layers.receiver.verify_message(msg) is False
+    result = layers.receiver.handle_message(msg)
+
+    assert result == {"status": "invalid_signature"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+# --- strict signing mode ---------------------------------------------------
+
+def test_strict_mode_accepts_announce_signed_by_registered_ed25519_key(tmp_path):
+    layers, sender = _ed25519_layers(tmp_path, mode="strict")
+    msg = _announce_from(sender)
+    from p2p_identity import unpack_signature
+    hmac_sig, ed25519_sig, _version = unpack_signature(msg.signature)
+    assert hmac_sig is None and ed25519_sig  # strict senders carry no HMAC
+
+    result = layers.receiver.handle_message(msg)
+
+    assert result["status"] == "peer_added"
+    assert layers.receiver.peers == {"node-b": "https://node-b.example:8099"}
+
+
+def test_strict_mode_refuses_hmac_only_announce(tmp_path):
+    """In strict mode the fleet secret alone does not even verify."""
+    layers, _sender = _ed25519_layers(tmp_path, mode="strict")
+    forger = layers.sender("node-b")  # hmac mode, claims the registered id
+
+    msg = _announce_from(forger)
+    assert layers.receiver.verify_message(msg) is False
+    result = layers.receiver.handle_message(msg)
+
+    assert result == {"status": "invalid_signature"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+def test_strict_mode_refuses_ed25519_announce_from_unregistered_key(tmp_path):
+    layers, sender = _ed25519_layers(tmp_path, registered=False, mode="strict")
+
+    msg = _announce_from(sender)
+    assert layers.receiver.verify_message(msg) is False
+    result = layers.receiver.handle_message(msg)
+
+    assert result == {"status": "invalid_signature"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
+
+
+def test_strict_mode_refuses_announce_signed_with_a_different_key(tmp_path):
+    """Registered id, wrong private key."""
+    from p2p_identity import LocalKeypair
+
+    layers, sender = _ed25519_layers(tmp_path, mode="strict")
+    sender._keypair = LocalKeypair(str(tmp_path / "other.pem"))
 
     result = layers.receiver.handle_message(_announce_from(sender))
 
-    assert result["status"] in {"invalid_signature", "peer_announce_rejected"}
+    assert result == {"status": "invalid_signature"}
     assert layers.receiver.peers == {}
+
+
+def test_strict_mode_registered_key_is_still_refused_when_announce_is_off(tmp_path, monkeypatch):
+    """The flag decides first: a perfectly signed announce is not applied."""
+    layers, sender = _ed25519_layers(tmp_path, mode="strict")
+    monkeypatch.setattr(gossip, "P2P_ACCEPT_ANNOUNCE", False)
+
+    result = layers.receiver.handle_message(_announce_from(sender))
+
+    assert result == {"status": "announce_disabled"}
+    assert layers.receiver.peers == {}
+    assert layers.relayed == []
 
 
 def test_hmac_mode_with_announce_enabled_warns_at_startup(tmp_path, caplog):
@@ -948,3 +1141,194 @@ def test_no_startup_warning_when_announce_is_disabled(tmp_path, monkeypatch, cap
         _Layers(tmp_path)
 
     assert not any("RC_P2P_ACCEPT_ANNOUNCE" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 6. Membership does not depend on RC_P2P_MAX_PEERS (second review, 1 and 2)
+# ---------------------------------------------------------------------------
+# The peer lists the two production nodes end up with (PEER_NODES in
+# node/rustchain_p2p_init.py minus the node's own id), in configured order.
+NODE1_PEERS = {"node1_ts": "http://100.125.31.50:8099", "node2": "https://50.28.86.153"}
+NODE2_PEERS = {"node1": "https://rustchain.org", "node1_ts": "http://100.125.31.50:8099"}
+PRODUCTION_IDS = ["node1", "node1_ts", "node2"]
+CAPS = [1, 2, 32]
+EPOCH = 4242
+PROPOSAL = "ab" * 32
+
+
+def _coordinator(tmp_path, node_id, peers):
+    node = gossip.RustChainP2PNode(node_id, _make_db(tmp_path, f"{node_id}.db"), dict(peers))
+    node.gossip.broadcast = lambda *a, **k: None
+    return node
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_production_nodes_pick_the_same_leaders_at_any_cap(tmp_path, monkeypatch, cap):
+    """With cap=1 the old trim left node1 with {node1, node1_ts} and node2
+    with {node1, node2}, so they disagreed on the leader of odd epochs."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    node1 = _coordinator(tmp_path, "node1", NODE1_PEERS)
+    node2 = _coordinator(tmp_path, "node2", NODE2_PEERS)
+
+    assert node1.peers == NODE1_PEERS
+    assert node2.peers == NODE2_PEERS
+    assert node1.consensus.nodes == node2.consensus.nodes == PRODUCTION_IDS
+    leaders1 = [node1.consensus.get_leader(e) for e in range(12)]
+    leaders2 = [node2.consensus.get_leader(e) for e in range(12)]
+    assert leaders1 == leaders2 == [PRODUCTION_IDS[e % 3] for e in range(12)]
+    for epoch in range(12):
+        assert [node1.consensus.is_leader(epoch), node2.consensus.is_leader(epoch)].count(True) <= 1
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_every_node_in_the_shipped_peer_list_agrees_on_leaders_at_any_cap(tmp_path, monkeypatch, cap):
+    """Same check driven by the real PEER_NODES, so it follows the list."""
+    import rustchain_p2p_init as p2p_init
+
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    expected = sorted(p2p_init.PEER_NODES)
+    for node_id in p2p_init.PEER_NODES:
+        peers = {k: v for k, v in p2p_init.PEER_NODES.items() if k != node_id}
+        node = _coordinator(tmp_path, node_id, peers)
+        assert node.peers == peers
+        assert node.consensus.nodes == expected
+        assert [node.consensus.get_leader(e) for e in range(9)] == [
+            expected[e % len(expected)] for e in range(9)
+        ]
+
+
+def _voting_receiver(tmp_path, node_id, peers, persisted_votes=()):
+    """A GossipLayer in dual signing mode whose DB already holds votes, plus
+    one Ed25519 sender per peer id (registered with the receiver)."""
+    pytest.importorskip("cryptography")
+    from p2p_identity import LocalKeypair
+
+    db_path = _make_db(tmp_path, f"{node_id}-votes.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE p2p_epoch_votes (epoch INTEGER NOT NULL, proposal_hash TEXT NOT NULL, "
+            "voter TEXT NOT NULL, vote TEXT NOT NULL, ts INTEGER NOT NULL, "
+            "PRIMARY KEY (epoch, proposal_hash, voter))"
+        )
+        conn.executemany(
+            "INSERT INTO p2p_epoch_votes VALUES (?, ?, ?, ?, ?)",
+            [(EPOCH, PROPOSAL, voter, vote, int(time.time())) for voter, vote in persisted_votes],
+        )
+    receiver = gossip.GossipLayer(node_id, dict(peers), db_path=db_path)
+    sent = []
+    receiver.broadcast = lambda msg, exclude_peer=None: sent.append(msg)
+    receiver._signing_mode = "dual"
+    senders, keys = {}, {}
+    for n, peer_id in enumerate(peers):
+        sender = gossip.GossipLayer(peer_id, {}, db_path=_make_db(tmp_path, f"{node_id}-s{n}.db"))
+        sender._signing_mode = "dual"
+        sender._keypair = LocalKeypair(str(tmp_path / f"{node_id}-{peer_id}.pem"))
+        keys[peer_id] = sender._keypair.pubkey_hex
+        senders[peer_id] = sender
+    receiver._peer_registry = _Registry(keys)
+    return receiver, senders, sent
+
+
+def _vote(sender, vote="accept"):
+    return sender.create_message(
+        gossip.MessageType.EPOCH_VOTE,
+        {"epoch": EPOCH, "proposal_hash": PROPOSAL, "voter": sender.node_id, "vote": vote},
+    )
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_persisted_votes_of_every_configured_voter_count_as_members_at_any_cap(
+    tmp_path, monkeypatch, caplog, cap
+):
+    """Codex r2 finding 1, on node2's production list. node2's DB holds
+    accepts from itself and node1_ts; node1 then votes. With cap=1 the old
+    trim dropped node1_ts from membership but still counted its stored vote:
+    "3/2 accept" and a commit naming a voter the node no longer knew."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    receiver, senders, sent = _voting_receiver(
+        tmp_path, "node2", NODE2_PEERS,
+        persisted_votes=[("node2", "accept"), ("node1_ts", "accept")],
+    )
+    members = set(receiver.peers) | {receiver.node_id}
+    assert members == set(PRODUCTION_IDS)
+    assert set(receiver._epoch_votes[(EPOCH, PROPOSAL)]) <= members
+
+    with caplog.at_level(logging.INFO, logger=gossip.logger.name):
+        result = receiver.handle_message(_vote(senders["node1"]))
+
+    assert result == {"status": "committed", "epoch": EPOCH, "accept_count": 3}
+    text = caplog.text
+    assert "(accept=3, reject=0, quorum=3)" in text
+    assert "(3/3 accept)" in text
+    assert "3/2 accept" not in text
+    commit = [m for m in sent if m.msg_type == gossip.MessageType.EPOCH_COMMIT.value]
+    assert len(commit) == 1
+    assert set(commit[0].payload["voters"]) == set(PRODUCTION_IDS)
+    assert set(commit[0].payload["voters"]) <= members
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_two_of_three_votes_never_reach_quorum_at_any_cap(tmp_path, monkeypatch, cap):
+    """Quorum is 3 of the 3 configured ids at every cap, not 3 of a shorter list."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    receiver, senders, sent = _voting_receiver(
+        tmp_path, "node2", NODE2_PEERS, persisted_votes=[("node2", "accept")],
+    )
+
+    result = receiver.handle_message(_vote(senders["node1"]))
+
+    assert result == {"status": "ok", "epoch": EPOCH, "votes_so_far": 2}
+    assert not receiver.epoch_crdt.contains(EPOCH)
+    assert sent == []
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_commit_naming_every_configured_voter_is_accepted_at_any_cap(tmp_path, monkeypatch, cap):
+    """The other half of finding 1: a node that had trimmed its table refused
+    a correct commit with unknown_voter, so finality differed between nodes."""
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    all_accept = [(voter, "accept") for voter in PRODUCTION_IDS]
+    results = {}
+    for node_id, peers in (("node1", NODE1_PEERS), ("node2", NODE2_PEERS)):
+        receiver, senders, _sent = _voting_receiver(tmp_path, node_id, peers, persisted_votes=all_accept)
+        committer = next(iter(senders.values()))
+        commit = committer.create_message(
+            gossip.MessageType.EPOCH_COMMIT,
+            {"epoch": EPOCH, "proposal_hash": PROPOSAL, "accept_count": 3, "voters": list(PRODUCTION_IDS)},
+        )
+        results[node_id] = receiver.handle_message(commit)
+        assert receiver.epoch_crdt.contains(EPOCH)
+
+    expected = {"status": "committed", "epoch": EPOCH, "accept_count": 3}
+    assert results == {"node1": expected, "node2": expected}
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_vote_from_any_configured_peer_is_not_an_unknown_voter_at_any_cap(tmp_path, monkeypatch, cap):
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    receiver, senders, _sent = _voting_receiver(tmp_path, "node2", NODE2_PEERS)
+
+    statuses = [receiver.handle_message(_vote(senders[peer]))["status"] for peer in NODE2_PEERS]
+
+    assert statuses == ["ok", "ok"]
+    assert set(receiver._epoch_votes[(EPOCH, PROPOSAL)]) == set(NODE2_PEERS)
+
+
+@pytest.mark.parametrize("cap", CAPS)
+def test_proposer_duty_calendar_matches_runtime_leaders_at_any_cap(tmp_path, monkeypatch, cap):
+    """/epoch/proposer-duty-calendar parses RC_P2P_PEERS on its own. For a node
+    whose peers come from RC_P2P_PEERS (the standalone path) the calendar and
+    the running consensus must name the same proposers."""
+    import proposer_duty_calendar as calendar
+
+    monkeypatch.setattr(gossip, "P2P_MAX_PEERS", cap)
+    raw = "node1=https://n1.example,node2=https://n2.example,node3=https://n3.example"
+    node = _coordinator(tmp_path, "node2", gossip._load_demo_peers("node2", raw))
+
+    calendar_nodes = calendar.normalize_nodes("node2", calendar.parse_peer_config(raw))
+    schedule = calendar.build_proposer_schedule(100, calendar_nodes, lookahead=8)
+
+    assert calendar_nodes == node.consensus.nodes == ["node1", "node2", "node3"]
+    assert [row["proposer"] for row in schedule] == [
+        node.consensus.get_leader(row["epoch"]) for row in schedule
+    ]
