@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple, Any
 from enum import Enum
 
-from ..config.chain_params import ONE_RTC, GENESIS_HASH
+from ..config.chain_params import ONE_RTC, GENESIS_HASH, TOTAL_SUPPLY, calculate_block_reward
 
 
 # =============================================================================
@@ -271,6 +271,41 @@ class UtxoSet:
             total_out = tx.total_output_value() + tx.fee
             if total_out > total_in:
                 return False  # Spending more than available
+        else:
+            # FIX(#8767 direction 2): a coinbase is minted by the block
+            # producer for the scheduled reward, so validate it against the
+            # epoch schedule here -- the one path both the block producer and
+            # genesis use. Without this, apply_transaction would accept a
+            # MINING_REWARD of any amount (any multiple outputs, any value),
+            # and the ledger alone could not tell a scheduled reward from a
+            # free mint.
+            if tx.tx_type != TransactionType.MINING_REWARD:
+                return False  # Input-less non-coinbase: nothing validates it
+            if tx.fee != 0:
+                return False  # A coinbase consumes no input; a fee is unbacked
+            minted = sum(output.value for output in tx.outputs)
+            if minted <= 0:
+                return False  # Zero-value coinbase mints nothing real
+            scheduled = int(calculate_block_reward(block_height) * ONE_RTC)
+            if minted != scheduled:
+                return False  # Off-schedule amount: reject, do not round through
+            supply_after = sum(box.value for box in self._boxes.values()) + minted
+            if supply_after > TOTAL_SUPPLY * ONE_RTC:
+                return False  # Emission would breach the 2^23 RTC supply cap
+
+        # FIX(#8767): Output box IDs must be unique within the transaction and
+        # must not collide with an existing or already-spent UTXO. A collision
+        # used to raise inside add_box mid-loop, and the rollback restored only
+        # the spent inputs -- outputs created before the failure stayed behind,
+        # silently minting value (a probe with a 100-unit input grew supply
+        # from 100 to 150). Reject up front, before anything is spent.
+        seen_output_ids: Set[bytes] = set()
+        for output in tx.outputs:
+            if output.box_id in seen_output_ids:
+                return False  # Duplicate output ID within the transaction
+            seen_output_ids.add(output.box_id)
+            if output.box_id in self._boxes or output.box_id in self._spent:
+                return False  # Collides with an existing or spent UTXO
 
         # Atomic application: spend inputs, create outputs
         spent_boxes = []
@@ -383,6 +418,14 @@ class TransactionPool:
 
         # Check for existing tx
         if tx.tx_id in self._pending:
+            return False
+
+        # FIX(#8767): Coinbase (input-less MINING_REWARD) is minted by the
+        # block producer only, and validated against the epoch reward schedule
+        # when it is applied. The mempool has no schedule, so admitting an
+        # input-less reward would become a free-mint path the moment pool
+        # transactions feed a block. Reject it outright here.
+        if tx.tx_type == TransactionType.MINING_REWARD and not tx.inputs:
             return False
 
         # Check for double-spend within pool
