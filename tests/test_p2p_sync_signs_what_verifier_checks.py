@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from flask import Flask, jsonify
@@ -35,9 +36,11 @@ class _Resp:
     """The bit of requests.Response that sync_from_peers touches."""
 
     def __init__(self, flask_response):
+        self.headers = dict(flask_response.headers)
         self.status_code = flask_response.status_code
         self.ok = flask_response.status_code < 400
         self._json = flask_response.get_json()
+        self.content = flask_response.get_data()
 
     def json(self):
         return self._json
@@ -49,6 +52,9 @@ def rig(monkeypatch):
     db_path = os.path.join(tempfile.mkdtemp(), "peers.db")
     manager = p2p.SecurePeerManager(db_path=db_path, local_host="127.0.0.1", local_port=8099)
     sync = p2p.SecureBlockSync(manager, db_path=db_path)
+    # Both "nodes" run in this process; give the local one a distinct id so the
+    # remote isn't mistaken for ourselves.
+    sync.local_fingerprint = "local-test-node"
 
     with __import__("sqlite3").connect(db_path) as conn:
         conn.execute(
@@ -72,7 +78,16 @@ def rig(monkeypatch):
     seen = []
 
     def fake_get(url, headers=None, timeout=None):
-        resp = client.get("/p2p/blocks", headers=headers or {})
+        # Address the request to the peer's host, as the real network would.
+        parts = urlsplit(url)
+        # The remote only accepts requests addressed to its configured own
+        # ids; set them for the remote's side of the call only (both "nodes"
+        # share this process's environment).
+        with monkeypatch.context() as m:
+            m.setenv("RC_P2P_SELF_URLS", PEER_URL)
+            resp = client.get(parts.path, query_string=parts.query,
+                              base_url=f"{parts.scheme}://{parts.netloc}",
+                              headers=headers or {})
         seen.append(resp.status_code)
         return _Resp(resp)
 
