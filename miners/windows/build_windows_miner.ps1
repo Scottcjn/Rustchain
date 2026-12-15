@@ -13,7 +13,6 @@ pyinstaller `
     --onefile `
     --name rustchain_windows_miner `
     --collect-submodules tkinter `
-    --collect-data tkinter `
     --hidden-import tkinter `
     --hidden-import tkinter.ttk `
     --hidden-import tkinter.messagebox `

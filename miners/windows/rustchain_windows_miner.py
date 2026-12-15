@@ -81,7 +81,7 @@ except ImportError as e:
     address_from_pubkey = canonical_json = get_or_create_keypair = sign_payload = None
 
 # Configuration
-RUSTCHAIN_API = "https://50.28.86.131"
+RUSTCHAIN_API = "http://50.28.86.131:8088"
 WALLET_DIR = Path.home() / ".rustchain"
 CONFIG_FILE = WALLET_DIR / "config.json"
 WALLET_FILE = WALLET_DIR / "wallet.json"

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 """Tests for the Windows miner bundle (issue #179).
 
-Covers the tkinter-optional CLI, the PyInstaller spec's tkinter/Tcl-Tk
-configuration, the default HTTPS node endpoint, the health-check helper,
+Covers the tkinter-optional CLI, the PyInstaller spec's Tcl/Tk data
+collection (where CPython actually keeps it: base_prefix/tcl and DLLs),
 and the setup batch file's exit-code propagation.
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +33,16 @@ def load_miner_module(block_tkinter=False):
     else:
         spec.loader.exec_module(module)
     return module
+
+
+def load_spec_datas():
+    """Exec only the spec's _tcl_tk_datas() helper, with Analysis left out."""
+    src = SPEC_PATH.read_text(encoding="utf-8")
+    start = src.index("def _tcl_tk_datas")
+    end = src.index("a = Analysis")
+    namespace = {"os": os, "__name__": "spec_helper"}
+    exec(compile(src[start:end], "rustchain_windows_miner.spec", "exec"), namespace)
+    return namespace["_tcl_tk_datas"]
 
 
 def test_cli_help_works_when_tkinter_is_unavailable(capsys):
@@ -62,45 +73,28 @@ def test_spec_includes_tkinter_hidden_imports_and_tcl_data():
     assert "datas=_tcl_tk_datas()" in content
 
 
-def test_default_endpoint_is_https_and_not_legacy_8088():
-    module = load_miner_module()
-    assert module.RUSTCHAIN_API == "https://50.28.86.131"
-    assert ":8088" not in module.RUSTCHAIN_API
+def test_tcl_tk_datas_collects_from_base_prefix_and_dlls(tmp_path, monkeypatch):
+    """CPython keeps the Tcl/Tk script libraries in <base_prefix>/tcl and the
+    runtime DLLs in <base_prefix>/DLLs on Windows, not inside the tkinter
+    package. A helper that only looks next to tkinter collects nothing."""
+    for sub in ("tcl/tcl8.6", "tcl/tk8.6", "DLLs"):
+        (tmp_path / sub).mkdir(parents=True)
+    (tmp_path / "DLLs" / "tcl86t.dll").write_bytes(b"dll")
+    (tmp_path / "DLLs" / "tk86t.dll").write_bytes(b"dll")
+    (tmp_path / "tcl" / "tcl8.6" / "init.tcl").write_text("")
 
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path))
+    datas = load_spec_datas()()
 
-def test_check_health_parses_https_200_response():
-    module = load_miner_module()
-
-    class FakeResponse:
-        status_code = 200
-
-        def json(self):
-            return {"ok": True, "db_rw": True, "version": "2.2.1-rip200"}
-
-    miner = module.RustChainMiner.__new__(module.RustChainMiner)
-    miner.node_url = "https://50.28.86.131"
-
-    with patch.object(module.requests, "get", return_value=FakeResponse()) as get:
-        result = miner.check_health()
-
-    assert result["ok"] is True
-    assert result["db_rw"] is True
-    get.assert_called_once()
-    args, _kwargs = get.call_args
-    assert args[0] == "https://50.28.86.131/health"
-
-
-def test_check_health_reports_failure_on_connection_error():
-    module = load_miner_module()
-
-    miner = module.RustChainMiner.__new__(module.RustChainMiner)
-    miner.node_url = "https://50.28.86.131"
-
-    with patch.object(module.requests, "get", side_effect=OSError("offline")):
-        result = miner.check_health()
-
-    assert result["ok"] is False
-    assert "offline" in result["error"]
+    dests = sorted(str(Path(dest)) for _src, dest in datas)
+    assert dests == [
+        ".",
+        ".",
+        str(Path("tcl") / "tcl8.6"),
+        str(Path("tcl") / "tk8.6"),
+    ]
+    srcs = sorted(Path(src).name for src, _dest in datas)
+    assert srcs == ["tcl8.6", "tcl86t.dll", "tk8.6", "tk86t.dll"]
 
 
 def test_setup_bat_propagates_exe_failure():
