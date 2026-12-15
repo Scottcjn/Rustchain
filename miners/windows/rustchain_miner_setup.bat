@@ -89,6 +89,19 @@ echo    python "%MINER_SCRIPT%"
 echo If you still get a tkinter error, run headless:
 echo    python "%MINER_SCRIPT%" --headless --wallet YOUR_WALLET_ID --node https://rustchain.org
 echo You can create a scheduled task or shortcut to keep it running.
+
+REM Verify the bundled exe starts. A nonzero exit code here means the
+REM bundle is broken (e.g. missing tkinter) and setup must fail loudly.
+if exist "%SCRIPT_DIR%rustchain_windows_miner.exe" (
+    echo Verifying bundled miner executable...
+    "%SCRIPT_DIR%rustchain_windows_miner.exe" --help >nul 2>&1
+    if errorlevel 1 (
+        echo.
+        echo ERROR: rustchain_windows_miner.exe failed to start.
+        echo        The bundle may be missing runtime dependencies.
+        exit /b 1
+    )
+)
 goto :eof
 
 :verify_miner
