@@ -291,10 +291,9 @@ class NodeTransport:
     def _probe_transport(self):
         """Test if we can reach the node directly via HTTPS.
 
-        Use verify=False consistently with all subsequent API calls
-        (self.get/self.post). The probe's only job is to detect whether
-        direct connectivity works — TLS verification is handled by the
-        proxy tunnel or pinned cert when present.
+        Uses the same TLS_VERIFY setting as every later request
+        (self.get/self.post): certificates are verified unless the operator
+        sets RUSTCHAIN_TLS_VERIFY=0.
         """
         try:
             r = requests.get(
