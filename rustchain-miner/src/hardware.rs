@@ -246,6 +246,19 @@ fn macos_cpu_brand() -> Option<String> {
     (!brand.is_empty()).then_some(brand)
 }
 
+/// Validate one `networksetup` "Ethernet Address:" value: exactly six
+/// two-digit hex groups separated by ':', not all zero. Returns it lowercased.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_hw_mac(raw: &str) -> Option<String> {
+    let mac = raw.trim().to_lowercase();
+    let groups: Vec<&str> = mac.split(':').collect();
+    let well_formed = groups.len() == 6
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()));
+    (well_formed && mac != "00:00:00:00:00:00").then_some(mac)
+}
+
 /// Get hardware serial number (platform-specific)
 #[cfg(target_os = "macos")]
 fn get_hardware_serial() -> Option<String> {
@@ -374,9 +387,10 @@ fn get_mac_addresses() -> Vec<String> {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 if let Some(rest) = line.trim().strip_prefix("Ethernet Address:") {
-                    let mac = rest.trim().to_lowercase();
-                    if mac.len() == 17 && mac != "00:00:00:00:00:00" && !macs.contains(&mac) {
-                        macs.push(mac);
+                    if let Some(mac) = normalize_hw_mac(rest) {
+                        if !macs.contains(&mac) {
+                            macs.push(mac);
+                        }
                     }
                 }
             }
@@ -385,6 +399,11 @@ fn get_mac_addresses() -> Vec<String> {
 
     #[cfg(target_os = "macos")]
     if macs.is_empty() {
+        eprintln!(
+            "[hardware] networksetup gave no burned-in MAC; falling back to ifconfig. \
+             On modern macOS these may be private (randomized) Wi-Fi addresses, \
+             so the hardware fingerprint can change between networks."
+        );
         if let Ok(output) = std::process::Command::new("ifconfig").output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
@@ -432,4 +451,33 @@ fn get_mac_addresses() -> Vec<String> {
 // Need hostname crate
 fn _hostname_fallback() -> String {
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod mac_tests {
+    use super::normalize_hw_mac;
+
+    #[test]
+    fn accepts_well_formed_mac_and_lowercases() {
+        assert_eq!(
+            normalize_hw_mac(" A4:83:E7:0B:1C:2D "),
+            Some("a4:83:e7:0b:1c:2d".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_zero_mac() {
+        for bad in [
+            "",
+            "N/A",
+            "00:00:00:00:00:00",
+            "zz:83:e7:0b:1c:2d", // non-hex, right length
+            "a4:83:e7:0b:1c",    // too few groups
+            "a4:83:e7:0b:1c:2d:ee",
+            "a4-83-e7-0b-1c-2d",  // wrong separator
+            "a483:e7:0b:1c:2d:0", // 17 chars, wrong grouping
+        ] {
+            assert_eq!(normalize_hw_mac(bad), None, "{bad:?} should be rejected");
+        }
+    }
 }
