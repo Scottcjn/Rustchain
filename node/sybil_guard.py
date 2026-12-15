@@ -1129,7 +1129,7 @@ def hold_for_settlement(conn, epoch, miners, weights=None, record=True,
             w = (weights or {}).get(m)
             try:
                 units = int(w) if w is not None else 0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):  # #8619: int(inf) -> OverflowError
                 units = 0
             if units > 0:
                 record_review_escrow_safe(conn, epoch, m, units, reason)

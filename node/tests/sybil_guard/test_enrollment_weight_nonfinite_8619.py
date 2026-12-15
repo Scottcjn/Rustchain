@@ -95,3 +95,22 @@ def test_apply_temporal_consistency_with_probation_fails_closed_on_garbage(node)
         for st in STATES.values():
             out = node.apply_temporal_consistency_to_weight(bad, {}, st)
             assert isinstance(out, float) and math.isfinite(out) and out == 0.0
+
+
+def test_hold_for_settlement_never_raises_on_nonfinite_escrow_weight():
+    # #8619 / #8621: settle_epoch_rip200's standard path passes RAW epoch_enroll
+    # values; SQLite keeps +inf as REAL even in an INTEGER column. The hold must
+    # still apply and the escrow row is skipped, never an OverflowError that
+    # rolls back the whole settlement.
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    sg.init_schema(conn)
+    conn.execute(
+        "INSERT INTO miner_probation (miner, state, first_seen, last_seen, needs_review, "
+        "review_reason, updated_at) VALUES ('m', ?, 1, 1, 1, 'incident', 1)",
+        (sg.STATE_PROBATION,),
+    )
+    for bad in (INF, -INF, NAN):
+        assert sg.hold_for_settlement(conn, 7, ["m"], weights={"m": bad}) == {"m"}
+    assert conn.execute("SELECT COUNT(*) FROM sybil_review_escrow").fetchone()[0] == 0
