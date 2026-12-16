@@ -12,7 +12,14 @@
 - Multiplier: 0.8x (modern)
 
 ### PowerPC (G4/G5)
-- See `../ppc/` for native C miners
+- `rustchain_mac_miner_v2.5.py` runs on PowerPC Macs with a modern Python.
+  Leopard's own Python and OpenSSL are too old for HTTPS: build a current
+  stack in your home folder with [`leopard-tls/`](leopard-tls/README.md)
+  (OpenSSL 3.5 + Python 3.12, tested on a G5), then
+  `python3.12 -m pip install requests`.
+- No PyNaCl needed: without it, attestations are signed by the pure-Python
+  Ed25519 signer in `ed25519_pure.py`.
+- See `../ppc/` for the native C miners
 - Multiplier: G4 2.5x, G5 2.0x (antiquity bonus)
 
 ## Auto-Start (launchd)
