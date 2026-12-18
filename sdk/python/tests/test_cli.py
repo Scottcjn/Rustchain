@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """
 Test suite for rustchain_sdk.cli using click.testing.CliRunner.
 Fulfills Bounty #17181 on Scottcjn/rustchain-bounties for Scottcjn/Rustchain.
