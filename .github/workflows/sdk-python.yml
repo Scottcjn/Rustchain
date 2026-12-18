@@ -1,0 +1,55 @@
+name: SDK (Python)
+
+# The CLI had no test at all until sdk/python/tests/test_cli.py landed, and the
+# documented install (`pip install -r sdk/python/requirements.txt`) could not
+# even import it. This workflow keeps both honest.
+
+on:
+  pull_request:
+    paths:
+      - "sdk/python/**"
+      - ".github/workflows/sdk-python.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sdk/python/**"
+      - ".github/workflows/sdk-python.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (sdk/python)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11"]
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install runtime dependencies from requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: The CLI must be importable after the documented install
+        run: python -c "import rustchain_sdk.cli; from rustchain_sdk.cli import main; print('cli import OK')"
+
+      - name: Install test dependencies
+        run: pip install pytest pytest-asyncio respx
+
+      - name: CLI contract suite
+        run: python -m pytest tests/test_cli.py -v
+
+      - name: SDK unit suite
+        run: python -m pytest rustchain_sdk/tests -q
