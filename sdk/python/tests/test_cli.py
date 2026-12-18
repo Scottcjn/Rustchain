@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Click CliRunner tests for the RustChain SDK CLI.
 
 Every command and option group is exercised once with a mocked node
