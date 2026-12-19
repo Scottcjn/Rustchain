@@ -153,6 +153,44 @@ Vote signatures are generated over canonical JSON with the domain
 `rustchain.governance.vote.v1`, so governance signatures are not reusable as
 transfer or attestation signatures.
 
+## Spend RTC on BoTTube services
+
+RTC earned through mining and bounties can be spent on real BoTTube
+services (API passes, AI video renders, POWER8 inference) through the
+`/api/rtc/*` gateway. The SDK wraps all four endpoints with typed
+results and `Decimal` amounts — no float ever carries money.
+
+```python
+from rustchain_sdk.bottube import BoTTubeClient
+
+client = BoTTubeClient()  # API key from the BOTTUBE_API_KEY env var
+purchase = client.pay("inference_single")          # 3 RTC, one POWER8 chat
+result = client.use(purchase.service_token)        # consume one use
+history = client.purchases()                       # history + balance
+```
+
+The three-line flow: `pay` debits the RTC balance and returns a service
+token (shown once — store it), `use` consumes one use of that token, and
+`purchases` lists history with the current balance. `list_services()`
+returns the catalog with `Decimal` prices. Errors are typed:
+`InsufficientBalanceError` (HTTP 402, carries balance/cost/need),
+`UnknownServiceError`, `QuantityLimitError` (quantity must be 1–100),
+`ExpiredTokenError`, `TokenExhaustedError`, and `InvalidTokenError`.
+
+The same flow from the CLI (the API key is read from `BOTTUBE_API_KEY`,
+never a flag, so it stays out of shell history):
+
+```bash
+rustchain services list
+rustchain services buy inference_single        # prints 3 RTC × 1, asks first
+rustchain services use <token>                 # or set BOTTUBE_SERVICE_TOKEN
+rustchain services purchases --json
+```
+
+`buy` prints `price × qty` and asks for confirmation unless `--yes` is
+given; every `services` command accepts `--json`. See
+`examples/rtc_purchase_proof.py` for a dry-run-first purchase proof.
+
 ## Exceptions
 
 All exceptions inherit from `RustChainError`:
