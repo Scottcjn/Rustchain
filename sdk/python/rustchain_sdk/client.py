@@ -12,6 +12,8 @@ from .exceptions import (
     RustChainError,
     ConnectionError as RCConnectionError,
     APIError,
+    NonJSONResponseError,
+    TransferResultUnknownError,
 )
 
 
@@ -91,7 +93,7 @@ class RustChainClient:
             return response.json()
         except Exception:
             excerpt = (response.text or "")[:200]
-            raise APIError(
+            raise NonJSONResponseError(
                 f"Node returned a non-JSON response "
                 f"(HTTP {response.status_code}): {excerpt!r}",
                 status_code=response.status_code,
@@ -519,7 +521,22 @@ class RustChainClient:
         if chain_id:
             payload["chain_id"] = chain_id
 
-        return await self._post_object("/wallet/transfer/signed", json_data=payload)
+        try:
+            return await self._post_object(
+                "/wallet/transfer/signed", json_data=payload
+            )
+        except NonJSONResponseError as e:
+            # The signed transfer was submitted, but the reply was not
+            # JSON, so nothing confirms whether it was accepted. Say so
+            # plainly: a blind retry signs a new transfer and could pay
+            # twice. The balance check has to come first.
+            raise TransferResultUnknownError(
+                "Transfer result unknown: the signed transfer was "
+                f"submitted, but the reply was not JSON ({e}). "
+                "Check the sender balance before trying again -- "
+                "a retry signs a new transfer and could pay twice.",
+                status_code=e.status_code,
+            ) from e
 
     # ─────────────────────────────────────────────────────────────────
     # Beacon

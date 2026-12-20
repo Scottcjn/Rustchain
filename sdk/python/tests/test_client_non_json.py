@@ -22,7 +22,11 @@ import httpx
 import pytest
 
 from rustchain_sdk.client import RustChainClient
-from rustchain_sdk.exceptions import APIError
+from rustchain_sdk.exceptions import (
+    APIError,
+    NonJSONResponseError,
+    TransferResultUnknownError,
+)
 
 NODE = "https://node.fixture.test"
 FROM_ADDR = "RTC" + "a" * 40
@@ -154,12 +158,56 @@ def test_wallet_transfer_non_json_200_raises_without_chain_retry():
         },
         calls=calls,
     )
-    with pytest.raises(APIError) as excinfo:
+    with pytest.raises(TransferResultUnknownError) as excinfo:
         run(client.wallet_transfer_with_wallet(_FakeWallet(), TO_ADDR, "1", "0"))
+    # Still an APIError for existing callers, with the HTTP status kept.
+    assert isinstance(excinfo.value, APIError)
     assert excinfo.value.status_code == 200
+    # Maintainer follow-up on #8796: say the result is unknown and to
+    # check the balance before retrying (a retry could pay twice).
+    message = str(excinfo.value)
+    assert "Transfer result unknown" in message
+    assert "Check the sender balance before trying again" in message
+    assert "could pay twice" in message
     # A non-JSON 200 is not a chain_id mismatch: no refetch/re-sign retry.
     assert calls.count(("POST", "/wallet/transfer/signed")) == 1
     assert calls.count(("GET", "/network/info")) == 1
+
+
+def test_transfer_signed_non_json_200_result_unknown():
+    client = make_client(
+        {
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                200, text="gateway splash page"
+            ),
+        }
+    )
+    with pytest.raises(TransferResultUnknownError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert excinfo.value.status_code == 200
+    assert "result unknown" in str(excinfo.value)
+
+
+def test_non_json_read_endpoint_is_not_unknown_transfer():
+    # A non-JSON reply on a read path is a plain typed API error; the
+    # unknown-result warning is reserved for submitted transfers.
+    client = make_client(
+        {("GET", "/health"): httpx.Response(200, text="not json")}
+    )
+    with pytest.raises(NonJSONResponseError) as excinfo:
+        run(client.health())
+    assert not isinstance(excinfo.value, TransferResultUnknownError)
+    assert "result unknown" not in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

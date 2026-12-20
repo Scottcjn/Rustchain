@@ -22,7 +22,7 @@ import click
 from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
 from . import __version__
-from .exceptions import RustChainError
+from .exceptions import RustChainError, TransferResultUnknownError
 
 
 @click.group()
@@ -215,6 +215,23 @@ async def _wallet_send(
                 click.echo(f"   Fee:      {fee} RTC")
                 click.echo(f"   Status:   {status}")
                 click.echo(f"   TX Hash:  {tx_hash}")
+    except TransferResultUnknownError as e:
+        # Not a plain failure: the transfer may have been accepted.
+        # Never let this read as "safe to retry".
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "status": "unknown",
+                        "error": str(e),
+                        "action": "check_balance_before_retry",
+                    }
+                ),
+                err=True,
+            )
+        else:
+            click.echo(f"⚠️  {e}", err=True)
+        sys.exit(1)
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)

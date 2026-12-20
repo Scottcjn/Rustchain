@@ -233,15 +233,43 @@ class TestNonJson200:
         result = runner.invoke(cli.main, send_args())
         assert_clean_error(result, exit_code=1, needle="non-JSON")
         assert "Transfer submitted" not in result.output
+        # Maintainer follow-up on #8796: a non-JSON reply to a submitted
+        # transfer means the result is unknown, not merely failed. The
+        # message must tell the user to check the balance before any
+        # retry, because a retry signs a new transfer (double-pay risk).
+        err = stderr_of(result)
+        assert "Transfer result unknown" in err
+        assert "Check the sender balance before trying again" in err
+        assert "could pay twice" in err
+
+    def test_send_non_json_200_json_mode_reports_unknown(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                200, text="gateway splash page")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args() + ["--json"])
+        assert_clean_error(result, exit_code=1, needle="unknown")
+        payload = json.loads(stderr_of(result).strip())
+        assert payload["status"] == "unknown"
+        assert payload["action"] == "check_balance_before_retry"
+        assert "could pay twice" in payload["error"]
+        assert "Transfer submitted" not in result.output
 
     def test_send_non_json_network_info_exits_1(
             self, runner, monkeypatch, fake_wallet):
         routes = ok_routes({
             ("GET", "/network/info"): httpx.Response(200, text="not json")
         })
-        install_transport(monkeypatch, routes)
+        log = install_transport(monkeypatch, routes)
         result = runner.invoke(cli.main, send_args())
         assert_clean_error(result, exit_code=1, needle="non-JSON")
+        # The failure happened before signing/submitting, so the result
+        # is NOT unknown: no double-pay warning, and no transfer POST.
+        assert "result unknown" not in stderr_of(result)
+        assert "could pay twice" not in stderr_of(result)
+        assert ("POST", "/wallet/transfer/signed") not in log.paths()
 
     def test_node_non_json_200_exits_1(self, runner, monkeypatch):
         routes = ok_routes({
