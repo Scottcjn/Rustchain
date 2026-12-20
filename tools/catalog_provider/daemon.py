@@ -214,11 +214,23 @@ class ProviderDaemon:
             except Exception as exc:
                 if self._status_of(exc) in (429,) or (self._status_of(exc) or 0) >= 500:
                     self._back_off(exc)
-                    return
+                    # Surface the failure in the cycle summary: a backed-off
+                    # watch must never look identical to a clean one.
+                    summary["backing_off"] = True
+                    summary["payment_watch_error"] = f"{type(exc).__name__}: {exc}"
+                    break
                 log.warning("payment watch %s: %s", order_id, exc)
+                summary["payment_watch_errors"] += 1
                 continue
             server_status = order.get("status")
-            payment = order.get("payment") or {}
+            raw_payment = order.get("payment")
+            payment = raw_payment if isinstance(raw_payment, dict) else {}
+            if server_status == "accepted" and not isinstance(raw_payment, dict):
+                # Accepted with no payment object is an anomaly, not a
+                # silent "unpaid": count it so the cycle summary shows it.
+                log.warning("order %s accepted but payment object missing/"
+                            "malformed; treating as unpaid", order_id)
+                summary["payment_missing"] += 1
             if server_status == "rejected":
                 self.state.transition(order_id, "rejected", "buyer rejected")
                 summary["rejected"] += 1
@@ -403,7 +415,10 @@ class ProviderDaemon:
         summary: Dict[str, Any] = {"stopped": False, "backing_off": False,
                                    "delivered": 0, "accepted": 0, "paid": 0,
                                    "rejected": 0, "cancelled": 0, "failed": 0,
-                                   "hash_conflicts": 0, "reclaimed": 0}
+                                   "hash_conflicts": 0, "reclaimed": 0,
+                                   "payment_watch_errors": 0,
+                                   "payment_missing": 0,
+                                   "payment_watch_error": None}
         if self._kill_switch_on():
             log.warning("kill switch %s present; stopping before any API call",
                         self.config.kill_switch_path)

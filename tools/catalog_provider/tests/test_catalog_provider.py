@@ -367,6 +367,39 @@ class TestPaymentWatch(DaemonTestBase):
             self.assertNotIn("total", key.lower())
         self.assertNotIn("amount", json.dumps(status).lower())
 
+    def test_accepted_without_payment_object_is_counted_not_silent(self):
+        # Regression (falsegreen FG005): `order.get("payment") or {}` made
+        # a missing payment object indistinguishable from a real unpaid
+        # state. The cycle summary must surface the anomaly.
+        self.catalog.add_order("ord_1")
+        daemon = self.make_daemon()
+        daemon.run_once()
+        self.assertEqual(daemon.state.get("ord_1")["status"], "delivered")
+        self.catalog.orders["ord_1"]["status"] = "accepted"
+        self.catalog.orders["ord_1"]["payment"] = None
+        summary = daemon.run_once()
+        self.assertEqual(summary["payment_missing"], 1)
+        self.assertEqual(summary["paid"], 0)
+        self.assertNotEqual(daemon.state.get("ord_1")["status"], "paid")
+
+    def test_payment_watch_5xx_surfaces_backoff_in_summary(self):
+        # Regression (falsegreen FG001): the 429/5xx branch returned from
+        # inside the except handler, so a backed-off watch looked like a
+        # clean cycle. The summary must carry the failure.
+        self.catalog.add_order("ord_1")
+        daemon = self.make_daemon()
+        daemon.run_once()
+        self.assertEqual(daemon.state.get("ord_1")["status"], "delivered")
+
+        def boom(order_id, signed=True):
+            raise FakeCatalogError("catalog down", status=503)
+
+        self.catalog.get_order = boom
+        summary = daemon.run_once()
+        self.assertTrue(summary["backing_off"])
+        self.assertIn("catalog down", summary["payment_watch_error"] or "")
+        self.assertEqual(summary["paid"], 0)
+
     def test_rejected_order_is_terminal(self):
         self.catalog.add_order("ord_1")
         daemon = self.make_daemon()
