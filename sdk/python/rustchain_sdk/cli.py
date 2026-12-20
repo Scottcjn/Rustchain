@@ -186,7 +186,11 @@ async def _wallet_send(
     as_json: bool,
 ):
     try:
-        wallet = RustChainWallet.from_seed_phrase(seed_phrase)
+        try:
+            wallet = RustChainWallet.from_seed_phrase(seed_phrase)
+        except ValueError as e:
+            click.echo(f"❌  Error: Seed phrase: {e}", err=True)
+            sys.exit(1)
         if wallet.address != from_address:
             click.echo(
                 f"❌  Address mismatch: seed phrase produces {wallet.address}, "
@@ -405,7 +409,11 @@ def attest(wallet_address: str, seed_phrase: str, node: str, as_json: bool):
 
 async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bool):
     try:
-        wallet = RustChainWallet.from_seed_phrase(seed_phrase)
+        try:
+            wallet = RustChainWallet.from_seed_phrase(seed_phrase)
+        except ValueError as e:
+            click.echo(f"❌  Error: Seed phrase: {e}", err=True)
+            sys.exit(1)
         if wallet.address != wallet_address:
             click.echo(
                 f"❌  Address mismatch: seed phrase produces {wallet.address}, "
@@ -427,8 +435,11 @@ async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bo
             challenge = challenge_result.get("challenge", "")
 
             if not challenge:
-                click.echo(f"⚠️  No challenge received. Status: {status}")
-                return
+                click.echo(
+                    f"❌  Error: No challenge received from node. Status: {status}",
+                    err=True,
+                )
+                sys.exit(1)
 
             # Step 3: Sign the challenge
             signature = wallet.sign(challenge.encode()).hex()

@@ -76,6 +76,27 @@ class RustChainClient:
             )
         return self._client
 
+    @staticmethod
+    def _parse_json_response(response: httpx.Response) -> Any:
+        """
+        Parse a 2xx response body as JSON.
+
+        A 2xx body that is not JSON (gateway splash page, captive portal,
+        wrong service behind the URL) is an API error, never a success:
+        callers must not mistake it for a completed operation, above all
+        not for a submitted transfer. The body excerpt in the error is
+        truncated so an unbounded response is never echoed back.
+        """
+        try:
+            return response.json()
+        except Exception:
+            excerpt = (response.text or "")[:200]
+            raise APIError(
+                f"Node returned a non-JSON response "
+                f"(HTTP {response.status_code}): {excerpt!r}",
+                status_code=response.status_code,
+            )
+
     async def _post(
         self,
         path: str,
@@ -105,10 +126,7 @@ class RustChainClient:
                 json=json_data,
             )
             response.raise_for_status()
-            try:
-                return response.json()
-            except Exception:
-                return {"raw_response": response.text}
+            return self._parse_json_response(response)
         except httpx.ConnectError as e:
             raise RCConnectionError(f"Failed to connect to {self._base_url}: {e}")
         except httpx.HTTPStatusError as e:
@@ -123,6 +141,8 @@ class RustChainClient:
                 status_code=e.response.status_code,
                 response_body=error_body if isinstance(error_body, dict) else None,
             )
+        except RustChainError:
+            raise
         except Exception as e:
             raise RustChainError(f"Unexpected error: {e}")
 
@@ -155,10 +175,7 @@ class RustChainClient:
                     status_code=response.status_code,
                 )
             response.raise_for_status()
-            try:
-                return response.json()
-            except Exception:
-                return {"raw_response": response.text}
+            return self._parse_json_response(response)
         except httpx.ConnectError as e:
             raise RCConnectionError(f"Failed to connect to {self._base_url}: {e}")
         except httpx.HTTPStatusError as e:
@@ -173,6 +190,8 @@ class RustChainClient:
                 status_code=e.response.status_code,
                 response_body=error_body if isinstance(error_body, dict) else None,
             )
+        except RustChainError:
+            raise
         except Exception as e:
             raise RustChainError(f"Unexpected error: {e}")
 
