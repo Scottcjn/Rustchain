@@ -45,10 +45,17 @@ else:
 
 try:
     from nacl.signing import SigningKey
-    SIGNING_AVAILABLE = True
+    SIGNING_BACKEND = "pynacl"
 except Exception:
-    SigningKey = None
-    SIGNING_AVAILABLE = False
+    # Old PowerPC Macs often cannot install PyNaCl (no ssl module for pip,
+    # no ppc wheel). Fall back to the bundled pure-Python Ed25519 signer.
+    try:
+        from ed25519_pure import SigningKey
+        SIGNING_BACKEND = "pure-python"
+    except Exception:
+        SigningKey = None
+        SIGNING_BACKEND = None
+SIGNING_AVAILABLE = SigningKey is not None
 
 # Import fingerprint checks
 try:
@@ -217,6 +224,53 @@ def _load_wallet_signing_key(wallet, wallet_file=None):
     return signing_key, public_key_hex, path
 
 
+ATTEST_KEY_DIR = os.path.expanduser("~/.rustchain/attest_keys")
+
+
+def _attest_key_path(wallet, key_dir=None):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", wallet)
+    return os.path.join(key_dir or ATTEST_KEY_DIR, safe + ".json")
+
+
+def _load_or_create_attest_key(wallet, key_dir=None):
+    """Per-install Ed25519 key for signing attestations of a NAMED wallet.
+
+    RTC... wallets sign with the wallet's own key (_load_wallet_signing_key).
+    A named wallet such as "g5-selena-179" has no wallet key, so the miner
+    keeps its own: generated once, saved owner-only, reused on every run.
+    The node pins the first key it sees for a miner, so this file must
+    survive restarts; deleting it locks the miner out until an admin resets
+    the pin. Used only for /attest/submit, never for header submission.
+    """
+    if not SIGNING_AVAILABLE or not wallet or wallet.startswith("RTC"):
+        return None, None, None
+    path = _attest_key_path(wallet, key_dir)
+    if os.path.exists(path):
+        with open(path) as f:
+            data = json.load(f)
+        if data.get("wallet") != wallet:
+            raise ValueError("attestation key file belongs to another wallet")
+        signing_key = SigningKey(bytes.fromhex(data["seed_hex"]))
+        public_key_hex = signing_key.verify_key.encode().hex()
+        if public_key_hex != data.get("public_key_hex", "").lower():
+            raise ValueError("attestation key file public key does not match its seed")
+        return signing_key, public_key_hex, path
+
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    signing_key = SigningKey(os.urandom(32))
+    public_key_hex = signing_key.verify_key.encode().hex()
+    record = {
+        "wallet": wallet,
+        "seed_hex": signing_key.encode().hex(),
+        "public_key_hex": public_key_hex,
+        "created": datetime.now().isoformat(),
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f)
+    return signing_key, public_key_hex, path
+
+
 # ── Transport Layer (HTTPS direct or HTTP proxy) ────────────────────
 
 class NodeTransport:
@@ -237,10 +291,9 @@ class NodeTransport:
     def _probe_transport(self):
         """Test if we can reach the node directly via HTTPS.
 
-        Use verify=False consistently with all subsequent API calls
-        (self.get/self.post). The probe's only job is to detect whether
-        direct connectivity works — TLS verification is handled by the
-        proxy tunnel or pinned cert when present.
+        Uses the same TLS_VERIFY setting as every later request
+        (self.get/self.post): certificates are verified unless the operator
+        sets RUSTCHAIN_TLS_VERIFY=0.
         """
         try:
             r = requests.get(
@@ -684,6 +737,20 @@ class MacMiner:
         except Exception as e:
             print(warning("[SIGNING] Wallet signing key unavailable: {}".format(e)))
 
+        # Named wallets (not RTC...) sign attestations with a local per-install key.
+        self.attest_key = None
+        self.attest_pubkey_hex = None
+        if not self.signing_key:
+            try:
+                self.attest_key, self.attest_pubkey_hex, attest_key_path = _load_or_create_attest_key(
+                    self.wallet
+                )
+                if self.attest_key:
+                    print(success("[SIGNING] Attestations signed with {} key {} ({})".format(
+                        SIGNING_BACKEND, self.attest_pubkey_hex[:16], attest_key_path)))
+            except Exception as e:
+                print(warning("[SIGNING] Attestation key unavailable, attesting unsigned: {}".format(e)))
+
         # Set up transport (HTTPS direct or HTTP proxy)
         self.transport = NodeTransport(
             node_url or NODE_URL,
@@ -870,8 +937,11 @@ class MacMiner:
             "miner_version": MINER_VERSION,
         }
 
-        if self.signing_key:
-            attestation["public_key"] = self.signing_pubkey_hex
+        attest_key = self.signing_key or getattr(self, "attest_key", None)
+        if attest_key:
+            attestation["public_key"] = (
+                self.signing_pubkey_hex if self.signing_key else self.attest_pubkey_hex
+            )
             sign_message = _canonical_attestation_bytes(
                 {
                     key: value
@@ -879,7 +949,7 @@ class MacMiner:
                     if key != "public_key"
                 }
             )
-            attestation["signature"] = self.signing_key.sign(sign_message).signature.hex()
+            attestation["signature"] = attest_key.sign(sign_message).signature.hex()
             attestation["signature_type"] = "canonical_json"
 
         try:

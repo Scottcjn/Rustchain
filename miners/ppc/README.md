@@ -2,6 +2,10 @@
 
 Native C miners for PowerPC Macs with hardware entropy collection.
 
+> The Python Mac miner (`../macos/rustchain_mac_miner_v2.5.py`) also runs on
+> G4/G5 Macs and signs its attestations. To give Leopard a Python with working
+> HTTPS (OpenSSL 3.5 + Python 3.12), see [`../macos/leopard-tls/`](../macos/leopard-tls/README.md).
+
 ## G4 (2.5x Antiquity Multiplier)
 - `rustchain_miner_v6.c` - Latest C miner for G4 with entropy attestation
 - `rustchain_miner_g4` - Pre-compiled binary for Mac OS X Tiger (10.4)
