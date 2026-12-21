@@ -1,6 +1,6 @@
 [package]
 name = "rustchain-wallet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.70"
 authors = ["RustChain Contributors"]
@@ -24,7 +24,7 @@ aes-gcm = "0.10"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-base64 = "0.22"
+base64 = "0.23"
 
 # CLI
 clap = { version = "4.4", features = ["derive", "env"] }

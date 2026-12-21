@@ -16,11 +16,13 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-info()    { printf "${CYAN}[INFO]${NC}  %s\n" "$*"; }
-ok()      { printf "${GREEN}[OK]${NC}    %s\n" "$*"; }
-warn()    { printf "${YELLOW}[WARN]${NC}  %s\n" "$*"; }
-err()     { printf "${RED}[ERROR]${NC} %s\n" "$*"; }
-banner()  { printf "\n${BOLD}${GREEN}%s${NC}\n" "$*"; }
+# Messages go to stderr: ensure_python and ensure_pip_deps return a path on
+# stdout, and a message mixed into it ends up in the service's start command.
+info()    { printf "${CYAN}[INFO]${NC}  %s\n" "$*" >&2; }
+ok()      { printf "${GREEN}[OK]${NC}    %s\n" "$*" >&2; }
+warn()    { printf "${YELLOW}[WARN]${NC}  %s\n" "$*" >&2; }
+err()     { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
+banner()  { printf "\n${BOLD}${GREEN}%s${NC}\n" "$*" >&2; }
 
 download_file() {
     local primary_url="$1"
@@ -57,6 +59,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     MINER_FILENAME="rustchain_mac_miner_v2.5.py"
     MINER_URL="${REPO_RAW}/miners/macos/${MINER_FILENAME}"
     FINGERPRINT_URL="${REPO_RAW}/miners/macos/fingerprint_checks.py"
+    MINER_CRYPTO_URL="${REPO_RAW}/miners/macos/miner_crypto.py"
 else
     MINER_FILENAME="rustchain_linux_miner.py"
     MINER_URL="${REPO_RAW}/miners/linux/rustchain_linux_miner.py"
@@ -330,7 +333,7 @@ ensure_python() {
                 exit 1
             fi
             ;;
-    esac
+    esac >&2
 
     py=$(command -v python3)
     if [ -z "$py" ]; then
@@ -345,16 +348,16 @@ ensure_python() {
 ensure_pip_deps() {
     local py="$1"
     info "Installing Python dependencies..."
-    "$py" -m pip install --quiet --break-system-packages requests psutil PyNaCl 2>/dev/null || \
-    "$py" -m pip install --quiet requests psutil PyNaCl 2>/dev/null || \
-    "$py" -m pip install --user --quiet requests psutil PyNaCl 2>/dev/null || \
+    "$py" -m pip install --quiet --break-system-packages requests psutil PyNaCl 2>/dev/null >&2 || \
+    "$py" -m pip install --quiet requests psutil PyNaCl 2>/dev/null >&2 || \
+    "$py" -m pip install --user --quiet requests psutil PyNaCl 2>/dev/null >&2 || \
     warn "Could not install pip packages globally. Trying venv..."
 
     if ! "$py" -c "import requests, psutil, nacl" 2>/dev/null; then
         info "Creating virtual environment..."
-        "$py" -m venv "${INSTALL_DIR}/venv"
+        "$py" -m venv "${INSTALL_DIR}/venv" >&2
         source "${INSTALL_DIR}/venv/bin/activate"
-        pip install --quiet requests psutil PyNaCl
+        pip install --quiet requests psutil PyNaCl >&2
         py="${INSTALL_DIR}/venv/bin/python3"
         ok "Virtual environment created at ${INSTALL_DIR}/venv"
     fi
@@ -602,7 +605,15 @@ CFGEOF
 
     # --- Generate miner ID ---
     local miner_id
-    miner_id=$(echo -n "${wallet}-${arch}-$(hostname)" | sha256sum 2>/dev/null | cut -c1-16 || echo "${wallet}")
+    if command -v sha256sum &>/dev/null; then
+        miner_id=$(printf '%s-%s-%s' "$wallet" "$arch" "$(hostname)" | sha256sum | cut -c1-16)
+    elif command -v shasum &>/dev/null; then
+        miner_id=$(printf '%s-%s-%s' "$wallet" "$arch" "$(hostname)" | shasum -a 256 | cut -c1-16)
+    elif command -v python3 &>/dev/null; then
+        miner_id=$(python3 -c 'import sys, hashlib; print(hashlib.sha256(f"{sys.argv[1]}-{sys.argv[2]}-{sys.argv[3]}".encode()).hexdigest()[:16])' "$wallet" "$arch" "$(hostname)" 2>/dev/null || echo "$wallet")
+    else
+        miner_id="${wallet}"
+    fi
 
     # --- Create service ---
     echo ""

@@ -300,7 +300,7 @@ This document provides an objective, technical comparison between **RustChain** 
 |------|----------|-----------|
 | **Network Security** | Validators economically invested (stake at risk) | Miners incentivized to maintain hardware |
 | **Decentralization** | Low barrier (relative to PoW), but capital-intensive | Ultra-low barrier, hardware-gated |
-| **Long-term Alignment** | Validators benefit from ETH appreciation | Miners benefit from RTC + hardware appreciation |
+| **Long-term Alignment** | Validators are economically tied to ETH | Miners keep vintage hardware running and attested (preservation, not price) |
 | **Anti-Centralization** | No direct mechanism (pools dominate) | Natural limit (finite vintage hardware) |
 | **Speculative Pressure** | High (DeFi, NFTs, trading) | Low (niche collector market) |
 
@@ -467,7 +467,6 @@ This document provides an objective, technical comparison between **RustChain** 
 |----------|--------------|---------------|--------|
 | **Store of Value** | Good (deflationary potential) | Moderate (fixed supply, niche) | Ethereum |
 | **Community Building** | Good (large ecosystem) | Excellent (tight-knit niche) | RustChain |
-| **Speculative Trading** | Excellent (liquidity) | Moderate (limited markets) | Ethereum |
 | **Educational Tool** | Moderate (complexity) | Excellent (simplicity) | RustChain |
 | **Environmental Statement** | Good (PoS efficiency) | Excellent (anti-e-waste) | RustChain |
 

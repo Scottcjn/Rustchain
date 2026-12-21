@@ -2,6 +2,12 @@
 
 Complete OpenAPI 3.0 specification and Swagger UI for the RustChain REST API.
 
+> **Compatibility contract:** The normative, implementation-derived contract for
+> `GET /health`, `GET /epoch`, `GET /api/miners`, and `GET /wallet/balance` is the
+> [RustChain Read-Only API Contract](../READ_ONLY_API_CONTRACT.md). Its generated
+> reference, offline fixtures, and GET-only probe are checked together in CI. The
+> broader OpenAPI file in this directory remains a general API catalog.
+
 ## Quick Start
 
 ### View Documentation
@@ -48,7 +54,6 @@ open http://localhost:8080/swagger.html
 | GET | `/rewards/epoch/{epoch}` | Historical settlement data |
 | GET | `/wallet/balance?miner_id=X` | Wallet balance |
 | GET | `/wallet/history?miner_id=X` | Transaction history |
-| GET | `/wallet/swap-info` | Swap/bridge information |
 | GET | `/lottery/eligibility?miner_id=X` | Epoch eligibility |
 | GET | `/explorer` | Block explorer UI (HTML) |
 | GET | `/governance/proposals` | List proposals |
@@ -71,7 +76,7 @@ open http://localhost:8080/swagger.html
 |--------|----------|-------------|
 | POST | `/wallet/transfer` | Admin transfer |
 | POST | `/rewards/settle` | Trigger epoch settlement |
-| POST | `/api/bridge/initiate` | Initiate bridge transfer |
+| POST | `/api/bridge/initiate` | Retired: 410 Gone (wRTC bridge disabled) |
 | POST | `/api/bridge/void` | Void bridge transfer |
 | POST | `/api/lock/release` | Release lock |
 | POST | `/api/lock/forfeit` | Forfeit lock |

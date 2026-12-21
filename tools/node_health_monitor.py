@@ -16,8 +16,211 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urljoin, urlparse
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Any
+from pathlib import Path
+
+# One shared /health body validator. In a checkout this imports the
+# canonical implementation from monitoring/node_probe.py; when this file is
+# copied out on its own (it is a standalone, stdlib-only script) the
+# vendored copy below is used instead. The parity test in
+# monitoring/test_impostor_across_monitors.py asserts both agree.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from monitoring.node_probe import (
+        STATE_DEGRADED,
+        STATE_IMPOSTOR,
+        ProbeResult,
+        classify_health,
+    )
+    _PROBE_SHARED = True
+except ImportError:  # standalone copy: use the vendored classifier below
+    _PROBE_SHARED = False
+    # Everything between these markers is copied verbatim into
+    # health-dashboard/server.py and into the fallback path of
+    # tools/node_health_monitor.py and tools/node-health-cli/node_health.py.
+    # It must stay self-contained: only json / dataclasses / typing names.
+    # The parity test in monitoring/test_impostor_across_monitors.py asserts
+    # every copy returns the canonical verdict on all fixtures.
+    STATE_UP = "up"
+    STATE_DOWN = "down"
+    STATE_IMPOSTOR = "impostor"
+    STATE_DEGRADED = "degraded"
+    STATE_UNREACHABLE = "unreachable"
+
+    STATES = (STATE_UP, STATE_DOWN, STATE_IMPOSTOR, STATE_DEGRADED, STATE_UNREACHABLE)
+
+    # A /health body without any of these is not a node body.
+    REQUIRED_KEYS = ("ok", "version", "uptime_s")
+
+    # Slots behind the tip before a live node counts as degraded (slots are
+    # 600 s each, so 6 = ~1 h).
+    DEFAULT_TIP_AGE_SLOTS_THRESHOLD = 6
+
+
+    @dataclass
+    class ProbeResult:
+        """The verdict of one /health probe."""
+
+        state: str
+        status_code: Optional[int] = None
+        ok: Optional[bool] = None
+        version: Optional[str] = None
+        uptime_s: Optional[int] = None
+        db_rw: Optional[bool] = None
+        tip_age_slots: Optional[int] = None
+        detail: str = ""
+        response_ms: Optional[float] = None
+        content_type: Optional[str] = None
+        # Parsed JSON object when the body was one, else None. Monitors read
+        # extra fields (active_miners, epoch, ...) from here without re-parsing.
+        body: Optional[Dict] = None
+
+
+    def _coerce_content_type(content_type) -> str:
+        if isinstance(content_type, str):
+            return content_type
+        return ""
+
+
+    def _coerce_body(body) -> bytes:
+        if isinstance(body, (bytes, bytearray)):
+            return bytes(body)
+        if isinstance(body, str):
+            return body.encode("utf-8")
+        return b""
+
+
+    def _is_number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+    def classify_health(status_code, content_type, body, *,
+                        tip_age_slots_threshold: int = DEFAULT_TIP_AGE_SLOTS_THRESHOLD
+                        ) -> ProbeResult:
+        """Classify one /health answer. Pure function — no I/O.
+
+        ``status_code`` is the HTTP status (None when there was no response),
+        ``content_type`` the response Content-Type header, ``body`` the raw
+        response bytes (a str is accepted for convenience).
+        """
+        content_type = _coerce_content_type(content_type)
+        raw = _coerce_body(body)
+        media = content_type.split(";")[0].strip().lower()
+
+        if status_code is None:
+            return ProbeResult(state=STATE_UNREACHABLE, detail="no HTTP response")
+
+        head = raw.lstrip()[:200].decode("utf-8", errors="replace").lower()
+        is_html = (
+            media == "text/html"
+            or head.startswith("<!doctype html")
+            or head.startswith("<html")
+        )
+        if is_html:
+            if status_code == 200:
+                return ProbeResult(
+                    state=STATE_IMPOSTOR,
+                    status_code=status_code,
+                    content_type=content_type,
+                    detail=("HTTP 200 with text/html body — an unrelated site "
+                            "(e.g. a single-page app) is answering on this address, "
+                            "not a RustChain node"),
+                )
+            # An HTML error page from a proxy is the node being down, not an impostor.
+            return ProbeResult(
+                state=STATE_DOWN,
+                status_code=status_code,
+                content_type=content_type,
+                detail="HTTP %s" % status_code,
+            )
+
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        data = parsed if isinstance(parsed, dict) else None
+        if data is None:
+            if status_code == 200:
+                return ProbeResult(
+                    state=STATE_IMPOSTOR,
+                    status_code=status_code,
+                    content_type=content_type,
+                    detail="HTTP 200 but /health body is not a JSON object",
+                )
+            return ProbeResult(
+                state=STATE_DOWN,
+                status_code=status_code,
+                content_type=content_type,
+                detail="HTTP %s" % status_code,
+            )
+
+        missing = [key for key in REQUIRED_KEYS if key not in data]
+        if "ok" in data and not isinstance(data["ok"], bool):
+            missing.append("ok (not a boolean)")
+        if "version" in data and not (isinstance(data["version"], str)
+                                      and data["version"]):
+            missing.append("version (not a non-empty string)")
+        if "uptime_s" in data and (not _is_number(data["uptime_s"])
+                                   or data["uptime_s"] < 0):
+            missing.append("uptime_s (not a number >= 0)")
+        if missing:
+            if status_code == 200:
+                return ProbeResult(
+                    state=STATE_IMPOSTOR,
+                    status_code=status_code,
+                    content_type=content_type,
+                    body=data,
+                    detail=("HTTP 200 but /health JSON is missing required field(s): "
+                            + ", ".join(missing)),
+                )
+            return ProbeResult(
+                state=STATE_DOWN,
+                status_code=status_code,
+                content_type=content_type,
+                body=data,
+                detail="HTTP %s" % status_code,
+            )
+
+        ok = data["ok"]
+        db_rw = data.get("db_rw")
+        tip_age = data.get("tip_age_slots")
+        tip_age = tip_age if _is_number(tip_age) else None
+
+        result = ProbeResult(
+            state=STATE_UP,
+            status_code=status_code,
+            ok=ok,
+            version=data["version"],
+            uptime_s=data["uptime_s"],
+            db_rw=db_rw if isinstance(db_rw, bool) else None,
+            tip_age_slots=tip_age,
+            content_type=content_type,
+            body=data,
+        )
+        if ok is False:
+            result.state = STATE_DEGRADED
+            result.detail = "node reports ok:false"
+            return result
+        if db_rw is False:
+            result.state = STATE_DEGRADED
+            result.detail = "node reports db_rw:false"
+            return result
+        if tip_age is not None and tip_age > tip_age_slots_threshold:
+            result.state = STATE_DEGRADED
+            result.detail = ("tip_age_slots %s is above threshold %s"
+                             % (tip_age, tip_age_slots_threshold))
+            return result
+        if status_code != 200:
+            # A valid healthy body behind an HTTP error status: the transport
+            # says something is wrong, so do not call it up.
+            result.state = STATE_DOWN
+            result.detail = "HTTP %s" % status_code
+            return result
+        return result
 
 # ── ANSI color codes ─────────────────────────────────────────────────────────
 GREEN  = "\033[92m"
@@ -40,6 +243,12 @@ SLOW_THRESHOLD_MS = 1000   # response times above this are "yellow"
 STATUS_ENDPOINTS = ("/epoch", "/status", "/health")
 REQUEST_TIMEOUT   = 5      # seconds per HTTP request
 
+# Steady state is a lag of 1: the current epoch is in progress and the previous
+# one is settled. 3 tolerates one late settlement plus clock skew without
+# crying wolf, while still catching a real stall on its second day rather than
+# its eighty-fourth.
+SETTLEMENT_LAG_THRESHOLD = 3
+
 # ── Known attestation nodes ───────────────────────────────────────────────────
 DEFAULT_NODES = [
     "http://50.28.86.131:8088",
@@ -56,6 +265,19 @@ class NodeStatus:
     epoch: Optional[int]
     miners: Optional[int]
     error: Optional[str]
+    # Epochs since this node last settled one. The epoch number advances off
+    # wall-clock whether or not anybody is being paid, so `epoch` alone stayed
+    # perfectly healthy through the 84-epoch settlement outage of 2026-03-03 to
+    # 2026-05-27. None means the node does not report it (older build).
+    settlement_lag_epochs: Optional[int] = None
+    # Verdict of the shared /health body probe for this node ("up" |
+    # "degraded" | "impostor" | "down" | "unreachable"; None when the probe
+    # did not run). Kept separate from `status`: the status vocabulary
+    # ("online" | "slow" | "offline") is pinned by
+    # tests/test_node_liveness_requires_node_state.py, where an impostor
+    # reads as "offline" — this field says why.
+    health_state: Optional[str] = None
+    health_detail: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -69,9 +291,78 @@ class NetworkHealth:
     consensus_ok: bool
     split_brain: bool
     alerts: List[str]
+    # True when any online node has not settled an epoch in a while. Kept
+    # separate from consensus_ok/split_brain because nodes can agree perfectly
+    # on the epoch number and still be paying nobody — which is exactly what
+    # happened for 84 consecutive epochs in 2026.
+    settlement_stalled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _CrossHostRedirect(ValueError):
+    """A fetch redirected to a different host: impostor, not up."""
+
+
+class _NoFollowRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not follow redirects: surface the 3xx as an HTTPError instead.
+
+    urllib follows redirects by default, so a dead node's address that 302s
+    to a different host would read as "up" for the wrong machine. Returning
+    None here makes ``http_error_302`` fall through to the default error
+    handler, which raises HTTPError carrying the Location header.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen_nofollow(request, timeout):
+    """Open one request without following cross-host redirects.
+
+    Same-host hops (e.g. http -> https) are followed, up to 5. Returns the
+    final response; raises _CrossHostRedirect on a cross-host hop and
+    HTTPError for other error statuses, like urlopen.
+    """
+    opener = urllib.request.build_opener(_NoFollowRedirectHandler())
+    current = request
+    for _hop in range(6):
+        try:
+            resp = opener.open(current, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            try:
+                location = exc.headers.get("Location", "") or ""
+            except Exception:
+                location = ""
+            if exc.code in _REDIRECT_STATUSES and location:
+                nxt = urljoin(current.full_url, location)
+                if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                    raise _CrossHostRedirect(
+                        "cross-host redirect from %s to %s: %s"
+                        % (urlparse(current.full_url).hostname,
+                           urlparse(nxt).hostname, location))
+                current = urllib.request.Request(
+                    nxt, headers=dict(current.header_items()))
+                continue
+            raise
+        location = resp.headers.get("Location", "") or ""
+        status = getattr(resp, "status", 200)
+        if status in _REDIRECT_STATUSES and location:
+            nxt = urljoin(current.full_url, location)
+            if urlparse(nxt).hostname != urlparse(current.full_url).hostname:
+                raise _CrossHostRedirect(
+                    "cross-host redirect from %s to %s: %s"
+                    % (urlparse(current.full_url).hostname,
+                       urlparse(nxt).hostname, location))
+            current = urllib.request.Request(
+                nxt, headers=dict(current.header_items()))
+            continue
+        return resp
+    raise ValueError("too many redirects fetching %s" % request.full_url)
 
 
 class NodeHealthMonitor:
@@ -83,9 +374,9 @@ class NodeHealthMonitor:
 
     # ── Per-node check ────────────────────────────────────────────────────────
 
-    def check_node(self, url: str) -> NodeStatus:
+    def _check_node_epoch(self, url: str) -> NodeStatus:
         """
-        Probe a single node. Returns a NodeStatus with:
+        Probe a single node via /epoch (or /status). Returns a NodeStatus with:
           status            "online" | "slow" | "offline"
           response_time_ms  round-trip in milliseconds (None if unreachable)
           epoch             current epoch number from node (None if unavailable)
@@ -99,7 +390,7 @@ class NodeHealthMonitor:
                 f"{url}{path}",
                 headers={"Accept": "application/json", "User-Agent": "RustChain-HealthMonitor/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _urlopen_nofollow(req, timeout=self.timeout) as resp:
                 elapsed_ms = (time.monotonic() - start) * 1000
                 raw = resp.read().decode("utf-8", errors="replace")
                 try:
@@ -158,14 +449,29 @@ class NodeHealthMonitor:
                         error="/status carried no epoch (not a RustChain node?)",
                     )
 
+                lag = data.get("settlement_lag_epochs")
+                try:
+                    lag = int(lag) if lag is not None else None
+                except (TypeError, ValueError):
+                    lag = None
+
                 status = "slow" if elapsed_ms > SLOW_THRESHOLD_MS else "online"
+                # A settlement stall does not make the node offline — it is
+                # answering, and miners must keep enrolling so the stalled
+                # epochs stay reconstructible. Report it, do not hide it in
+                # the status word.
+                err = None
+                if lag is not None and lag >= SETTLEMENT_LAG_THRESHOLD:
+                    err = (f"settlement stalled: {lag} epochs since last settled "
+                           f"(miners are enrolling and being paid nothing)")
                 return NodeStatus(
                     url=url,
                     status=status,
                     response_time_ms=round(elapsed_ms, 1),
                     epoch=epoch,
                     miners=miners,
-                    error=None,
+                    error=err,
+                    settlement_lag_epochs=lag,
                 )
 
         except urllib.error.HTTPError as exc:
@@ -180,7 +486,7 @@ class NodeHealthMonitor:
                 for nxt in remaining:
                     self._status_path = nxt
                     try:
-                        result = self.check_node(url)
+                        result = self._check_node_epoch(url)
                     finally:
                         self._status_path = None
                     if result.status != "offline" or "404" not in (result.error or ""):
@@ -203,6 +509,67 @@ class NodeHealthMonitor:
                 miners=None,
                 error=str(exc),
             )
+
+    def check_node(self, url: str) -> NodeStatus:
+        """
+        Probe a single node: the epoch probe first (it carries the epoch and
+        miner count), then the shared /health body probe, whose verdict is
+        attached as ``health_state`` / ``health_detail``.
+
+        ``status`` keeps its existing vocabulary ("online" | "slow" |
+        "offline") — the epoch probe decides it, exactly as before. The
+        /health verdict is surfaced separately so an impostor is named as
+        one (table, JSON, alerts) instead of silently counting as online.
+        """
+        result = self._check_node_epoch(url)
+        probe = self._probe_health(url)
+        result.health_state = probe.state
+        result.health_detail = probe.detail or None
+        return result
+
+    def _probe_health(self, url: str) -> ProbeResult:
+        """Classify ``<url>/health`` with the shared probe. Never raises."""
+        target = "%s/health" % url.rstrip("/")
+        try:
+            req = urllib.request.Request(
+                target,
+                headers={"Accept": "application/json",
+                         "User-Agent": "RustChain-HealthMonitor/1.0"},
+            )
+            with _urlopen_nofollow(req, timeout=self.timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if not isinstance(status, int) or isinstance(status, bool):
+                    # urlopen only returns a response object for 2xx.
+                    status = 200
+                headers = getattr(resp, "headers", None)
+                content_type = ""
+                if headers is not None:
+                    get_type = getattr(headers, "get_content_type", None)
+                    if callable(get_type):
+                        try:
+                            content_type = get_type() or ""
+                        except Exception:
+                            content_type = ""
+                    else:
+                        try:
+                            content_type = headers.get("Content-Type", "") or ""
+                        except Exception:
+                            content_type = ""
+                    if not isinstance(content_type, str):
+                        content_type = ""
+                return classify_health(status, content_type, resp.read())
+        except _CrossHostRedirect as exc:
+            return ProbeResult(state="impostor",
+                               detail=str(exc))
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read() or b""
+            except Exception:
+                raw = b""
+            return classify_health(exc.code, "", raw)
+        except Exception as exc:  # timeout, refused, DNS, ...
+            return ProbeResult(state="unreachable",
+                               detail="unreachable: %s" % exc)
 
     # ── Multi-node checks ─────────────────────────────────────────────────────
 
@@ -245,10 +612,32 @@ class NodeHealthMonitor:
         if slow_nodes:
             urls = ", ".join(f"{s.url} ({s.response_time_ms:.0f}ms)" for s in slow_nodes)
             alerts.append(f"Slow response from: {urls}")
+        impostors = [s for s in statuses if s.health_state == STATE_IMPOSTOR]
+        degraded_nodes = [s for s in statuses
+                          if s.health_state == STATE_DEGRADED]
+        if impostors:
+            urls = ", ".join(s.url for s in impostors)
+            alerts.append(f"IMPOSTOR: {urls} — /health answers 200 but is "
+                          f"not a node (see health_state)")
+        if degraded_nodes:
+            detail = ", ".join(f"{s.url} ({s.health_detail})"
+                               for s in degraded_nodes)
+            alerts.append(f"DEGRADED: {detail}")
         if split_brain:
             alerts.append(f"SPLIT BRAIN detected — divergent epochs: {sorted(epochs)}")
         if nodes_online == 0:
             alerts.append("ALL NODES OFFLINE — network unreachable")
+
+        stalled = [s for s in online
+                   if s.settlement_lag_epochs is not None
+                   and s.settlement_lag_epochs >= SETTLEMENT_LAG_THRESHOLD]
+        if stalled:
+            detail = ", ".join(f"{s.url} ({s.settlement_lag_epochs} epochs)"
+                               for s in stalled)
+            alerts.append(
+                f"SETTLEMENT STALLED — no epoch settled recently: {detail}. "
+                f"Miners are still enrolling and earning nothing."
+            )
 
         return NetworkHealth(
             nodes_online=nodes_online,
@@ -257,6 +646,7 @@ class NodeHealthMonitor:
             consensus_ok=consensus_ok,
             split_brain=split_brain,
             alerts=alerts,
+            settlement_stalled=bool(stalled),
         )
 
     def detect_split_brain(self, statuses: Optional[List[NodeStatus]] = None) -> bool:
@@ -272,7 +662,13 @@ class NodeHealthMonitor:
 
 # ── Rendering helpers ─────────────────────────────────────────────────────────
 
-def _color_status(status: str) -> str:
+def _color_status(status: str, health_state: Optional[str] = None) -> str:
+    # The /health verdict names the failure: an impostor is not merely
+    # offline, and a degraded node is still answering.
+    if health_state == STATE_IMPOSTOR:
+        return f"{RED}{BOLD}◆ impostor{RESET}"
+    if health_state == STATE_DEGRADED:
+        return f"{YELLOW}{BOLD}◐ degraded{RESET}"
     if status == "online":
         return f"{GREEN}{BOLD}●  online{RESET}"
     if status == "slow":
@@ -309,7 +705,7 @@ def print_table(statuses: List[NodeStatus], health: NetworkHealth) -> None:
 
     for s in statuses:
         node_label = s.url.replace("http://", "")
-        status_str = _color_status(s.status)
+        status_str = _color_status(s.status, s.health_state)
         rt_str     = _color_ms(s.response_time_ms)
         epoch_str  = _color_val(s.epoch)
         miners_str = _color_val(s.miners)

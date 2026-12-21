@@ -53,7 +53,7 @@ class _Resp(io.BytesIO):
 
 def _probe(payload: bytes):
     mon = MOD.NodeHealthMonitor(nodes=["http://example.invalid"])
-    with mock.patch.object(MOD.urllib.request, "urlopen",
+    with mock.patch.object(MOD, "_urlopen_nofollow",
                            return_value=_Resp(payload)):
         return mon.check_node("http://example.invalid")
 
@@ -161,7 +161,7 @@ class EndpointDiscoveryTest(unittest.TestCase):
                     req.full_url, 404, "NOT FOUND", {}, None)
             return _Resp(b'{"epoch": 99, "miners": 2}')
 
-        with mock.patch.object(MOD.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(MOD, "_urlopen_nofollow", fake_urlopen):
             st = mon.check_node("http://example.invalid")
 
         self.assertEqual(st.status, "online", st.error)
@@ -177,7 +177,7 @@ class EndpointDiscoveryTest(unittest.TestCase):
             raise MOD.urllib.error.HTTPError(
                 req.full_url, 500, "SERVER ERROR", {}, None)
 
-        with mock.patch.object(MOD.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(MOD, "_urlopen_nofollow", fake_urlopen):
             st = mon.check_node("http://example.invalid")
         self.assertEqual(st.status, "slow")
         self.assertIn("500", st.error)

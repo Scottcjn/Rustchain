@@ -71,6 +71,37 @@ def test_validate_gpu_fingerprint_rejects_synthetic_or_noisy_warp_jitter():
     assert high_reason.startswith("high_latency_noise:")
 
 
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("data", [
+    {"cv": float("nan")},
+    {"cv": float("inf")},
+    {"cv": float("-inf")},
+    {},
+    {"cv": None},
+    {"cv": "abc"},
+    {"cv": True},
+    {"cv": -0.02},
+])
+def test_validate_gpu_fingerprint_rejects_non_finite_or_missing_warp_jitter(data):
+    module = load_gpu_attestation()
+    ok, reason = module.validate_gpu_fingerprint(
+        {"gpu_name": "generic gpu", "channels": [{"name": "8c: Warp Jitter", "data": data}]}
+    )
+    assert ok is False
+    assert reason.startswith("synthetic_timing:")
+
+
+@pytest.mark.parametrize("cv", [0.02, "0.05", 0.4])
+def test_validate_gpu_fingerprint_accepts_realistic_warp_jitter(cv):
+    module = load_gpu_attestation()
+    ok, reason = module.validate_gpu_fingerprint(
+        {"gpu_name": "generic gpu", "channels": [{"name": "8c: Warp Jitter", "data": {"cv": cv}}]}
+    )
+    assert ok is True, reason
+
+
 def test_validate_gpu_fingerprint_checks_rtx_tensor_and_igpu_fabric_signals():
     module = load_gpu_attestation()
 

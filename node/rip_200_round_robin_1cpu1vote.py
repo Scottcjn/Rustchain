@@ -15,6 +15,12 @@ Key Changes:
 
 import hashlib
 import json
+# SYBIL-GUARD settlement guard. Hard import (round-2 review): a missing module
+# must fail loudly, never silently settle held miners.
+try:
+    import sybil_guard as _sybil_guard
+except ImportError:
+    from node import sybil_guard as _sybil_guard
 import logging
 import sqlite3
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -468,7 +474,41 @@ ANTIQUITY_MULTIPLIERS = {
 }
 
 # Time decay parameters
-DECAY_RATE_PER_YEAR = 0.15  # 15% decay per year (vintage bonus → 0 after ~16.67 years)
+DECAY_RATE_PER_YEAR = 0.15  # 15% decay per year (vintage bonus → 0 after ~6.67 years)
+
+# x86 tiers whose antiquity premium the node only grants when the enrollment
+# path corroborates them from fingerprint measurements (bounty #16271). Mirrors
+# _X86_VINTAGE_REWARD_ARCHES in rustchain_v2_integrated_v2.2.1_rip200.py — kept
+# as a literal because this module is deployed to settlement workers without the
+# node, exactly like GENESIS_TIMESTAMP above is duplicated for the same reason.
+X86_VINTAGE_REWARD_ARCHES = frozenset((
+    "386", "486", "pentium", "pentium_mmx", "pentium_pro",
+    "pentium_ii", "pentium_iii", "pentium_m_banias",
+    "pentium_m_dothan", "pentium_m_yonah",
+))
+
+
+def sanitize_unvouched_x86_vintage_arch(device_arch: str) -> str:
+    """Clamp a self-reported x86-vintage label to the neutral modern rate.
+
+    Settlement paths weight a miner from ``miner_attest_recent.device_arch``
+    whenever no ``epoch_enroll`` snapshot exists for the epoch. That stored arch
+    is the general classifier identity (#16271 requirement 4), not a reward-
+    vouched tier: the corroboration clamp lives in the node's enroll-weight path
+    and its verdict is exactly what gets snapshotted into ``epoch_enroll``. A
+    miner with no snapshot therefore has no vouch, and an x86-vintage claim paid
+    on its own label is the 2.0x-3.0x spoof this bounty closes.
+
+    Down-only and scoped to x86 keys: honest vintage miners settle from their
+    corroborated ``epoch_enroll`` snapshot, non-x86 antiquity keys (g4/g5/68k/
+    MIPS/console/ARM) are untouched, and unknown/'modern'/'default' pass through
+    unchanged. Mirrors the RIP-201 rule in the node: failing to prove vintage
+    costs the bonus, never participation.
+    """
+    arch = str(device_arch or "").strip().lower()
+    if arch in X86_VINTAGE_REWARD_ARCHES:
+        return "modern"
+    return device_arch
 
 
 def get_chain_age_years(current_slot: int) -> float:
@@ -483,8 +523,8 @@ def get_time_aged_multiplier(device_arch: str, chain_age_years: float) -> float:
 
     Vintage hardware bonus decays linearly over time:
     - Year 0: Full multiplier (e.g., G4 = 2.5x)
-    - Year 10: Equal to modern (1.0x)
-    - Year 16.67: Vintage bonus fully decayed (0 additional reward)
+    - Year 3.33: Vintage bonus halved (e.g., G4 = 1.75x)
+    - Year 6.67: Vintage bonus fully decayed (0 additional reward)
 
     Modern hardware always stays at 1.0x (becomes optimal over time)
     """
@@ -727,6 +767,21 @@ def calculate_epoch_rewards_time_aged(
                 """, (epoch_start_ts - ATTESTATION_TTL, epoch_end_ts))
             epoch_miners = cursor.fetchall()
 
+        # SYBIL-GUARD: needs_review / incident-cohort miners settle at 0 even
+        # if flagged after enrollment. Tuple index 3 is enrolled_weight (index
+        # 2 is fingerprint_passed). Setting it to 0 (not None) keeps the
+        # arch-multiplier fallback below from re-weighting the miner. Read-only
+        # here; the caller (settle_epoch_rip200) escrows on its settlement
+        # transaction, and this separate read connection runs while that
+        # transaction holds the write lock, so no hold can land in between.
+        # settlement_held_miners never raises.
+        _held = _sybil_guard.settlement_held_miners(conn, [m[0] for m in epoch_miners], epoch)
+        if _held:
+            epoch_miners = [
+                (m[0], m[1], m[2], 0) + tuple(m[4:]) if m[0] in _held else tuple(m)
+                for m in epoch_miners
+            ]
+
     if not epoch_miners:
         return {}
 
@@ -761,8 +816,13 @@ def calculate_epoch_rewards_time_aged(
         elif enrolled_weight is not None:
             weight = _normalize_epoch_weight_units(enrolled_weight)
         else:
+            # No epoch_enroll snapshot -> no corroboration vouch (#16271): an
+            # x86-vintage label settles at the neutral modern rate. The
+            # snapshot branch above keeps every honestly-vouched tier intact.
             weight = _weight_to_units(
-                get_time_aged_multiplier(device_arch, chain_age_years)
+                get_time_aged_multiplier(
+                    sanitize_unvouched_x86_vintage_arch(device_arch), chain_age_years
+                )
             )
 
         # Apply Warthog dual-mining bonus (1.0x/1.1x/1.15x)

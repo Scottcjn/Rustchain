@@ -1,6 +1,6 @@
 # Security Policy
 
-Last updated: 2026-02-19
+Last updated: 2026-12-03
 
 RustChain welcomes good-faith security research.
 
@@ -28,10 +28,9 @@ Preferred:
 - GitHub Private Vulnerability Reporting. Use the **Report a vulnerability**
   button on this repository's Security tab. This is enabled and open to anyone.
 
-Alternative, if you cannot reach GitHub or your tooling is blocked:
-
-- Email **sophia.eagent@gmail.com**, the monitored project contact, with the
-  affected component in the subject line.
+If you cannot use Private Vulnerability Reporting, open a public issue that
+says only "security contact requested" (no details) and tag `@Scottcjn`. A
+private channel will be arranged.
 
 Please do not send reports to addresses found in commit history. Several appear
 there, they are personal accounts rather than project channels, and they are not
@@ -113,7 +112,7 @@ Valid reports may receive:
 
 **This appendix documents a contributor-protection abuse pattern. It does not make social-engineering reports bounty-eligible by itself.** Only the project-controlled RustChain payout flow can authorize RTC bounty disbursements. In practice, that means `@Scottcjn`, or a clearly labeled project automation account speaking on his behalf, with a matching project-issued pending transfer record. A comment from anyone else saying "I'll send the RTC," "payment is on the way," or similar is not a valid payout notice.
 
-If you see a comment from anyone outside `@Scottcjn` / `sophiaeagent-beep` / `AutoJanitor` on a bounty issue saying things like:
+If you see a comment from anyone outside `@Scottcjn` on a bounty issue saying things like:
 
 - *"I'll send the X RTC to your wallet..."*
 - *"Expect the payment within 24 hours..."*

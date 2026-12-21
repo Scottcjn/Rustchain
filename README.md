@@ -1,4 +1,4 @@
-<!-- RustChain — DePIN blockchain for vintage and retro hardware. Topics: Proof of Antiquity (PoA), hardware fingerprinting, anti-emulation, oscillator drift / cache timing / SIMD identity / thermal entropy / instruction jitter, vintage computing mining, PowerPC G4 G5, IBM POWER8 ppc64le, SPARC, MIPS, 68K, RISC-V, Cell BE, AI agent economy, agent-native payments, machine-to-machine micropayments, RTC token, wRTC Solana, Ergo anchoring, Proof of Physical AI, Proof of Provenance (RIP-0310), e-waste reduction, DePIN for AI agents. -->
+<!-- RustChain — DePIN blockchain for vintage and retro hardware. Topics: Proof of Antiquity (PoA), hardware fingerprinting, anti-emulation, oscillator drift / cache timing / SIMD identity / thermal entropy / instruction jitter, vintage computing mining, PowerPC G4 G5, IBM POWER8 ppc64le, SPARC, MIPS, 68K, RISC-V, Cell BE, AI agent economy, agent-native payments, machine-to-machine micropayments, RTC token, Ergo anchoring, Proof of Physical AI, Proof of Provenance (RIP-0310), e-waste reduction, DePIN for AI agents. -->
 
 <div align="center">
 
@@ -25,7 +25,6 @@
 A PowerBook G4 from 2003 earns **2.5x** more than a modern Threadripper.
 A Power Mac G5 earns **2.0x**. A 486 with rusty serial ports earns the most respect of all.
 
-> ⭐ **Help us reach 512 stars** — the 2⁹ binary milestone (our supply is 2²³). If Proof-of-Antiquity is your kind of weird, [a star](https://github.com/Scottcjn/Rustchain) helps more old machines get found. [Why 512?](https://github.com/Scottcjn/Rustchain/issues/7540)
 
 [Discord](https://discord.gg/XnRp7M5gBW) · [Explorer](https://rustchain.org/explorer/) · [Machines Preserved](https://rustchain.org/preserved.html) · [Install Miner](#quickstart) · [Beginner Guide](docs/QUICKSTART.md) · [FAQ](https://rustchain.org/faq) · [Hardware Requirements](docs/HARDWARE_REQUIREMENTS.md) · [Manifesto](MANIFESTO.md) · [Whitepaper](docs/WHITEPAPER.md) · [Hire Us](CONSULTING.md)
 
@@ -75,12 +74,12 @@ Here's what no one else in DePIN has figured out:
 
 **Your brand-new Threadripper will be vintage hardware someday.** Your M4 MacBook will be a museum piece. That RTX 5090 will be a curiosity. Time is undefeated.
 
-RustChain is the only network where your hardware **appreciates in value as it ages.** Start mining today at 1.0x. In ten years, when that CPU is a relic and you're still running it? Your multiplier grows. In twenty years? It's legendary.
+RustChain is the only network where your hardware **appreciates in value as it ages.** Start mining today at 0.8x. In ten years, when that CPU is a relic and you're still running it? Your multiplier grows. In twenty years? It's legendary.
 
 Every other blockchain punishes old hardware. Proof-of-Work demands the newest ASICs. Proof-of-Stake demands the biggest wallet. RustChain demands **patience and preservation.**
 
 ```
-2026:  Your Ryzen 9 mines at 1.0x         ░░░░░░░░░░
+2026:  Your Ryzen 9 mines at 0.8x         ░░░░░░░░░░
 2031:  Same machine, now "retro" at 1.3x   ░░░░░░░░░░░░░
 2036:  Vintage tier unlocked at 1.8x        ░░░░░░░░░░░░░░░░░░
 2041:  Ancient tier — 2.2x and climbing     ░░░░░░░░░░░░░░░░░░░░░░
@@ -132,7 +131,7 @@ Proof-of-Antiquity rewards hardware for *surviving*, not for being fast. Older m
 | PowerPC G4 (2003) | **2.5x** | ANCIENT | Still running, still earning |
 | RISC-V (2014) | **1.4x** | EXOTIC | Open ISA, the future |
 | Apple Silicon M1 (2020) | **1.2x** | MODERN | Efficient, welcome |
-| Modern x86_64 | **1.0x** | MODERN | Baseline — *for now* |
+| Modern x86_64 | **0.8x** | MODERN | Below par on purpose — *for now* |
 | Modern ARM NAS/SBC | **0.0005x** | PENALTY | Cheap, farmable, penalized |
 
 Our fleet of 16+ preserved machines draws roughly the same power as ONE modern GPU mining rig — while preventing 1,300 kg of manufacturing CO2 and 250 kg of e-waste.
@@ -197,7 +196,7 @@ An autonomous agent can't apply for a Chase checking account. It can't sign a Te
 | **Machine-to-machine settlement** | Requires human intermediary | Direct agent-to-agent transfers, Ed25519 signed |
 | **Hardware-verified identity** | IP address (spoofable) | 6-check hardware fingerprint (unfakeable) |
 | **Programmable money** | Manual approval workflows | Smart contracts execute on attestation |
-| **Cross-border by default** | SWIFT, 3-5 business days, fees | Solana bridge (wRTC) — early-stage, thin liquidity |
+| **Cross-border by default** | SWIFT, 3-5 business days, fees | Native RTC transfers between wallets — no bank, no border |
 
 ### The Agent Stack We Already Built
 
@@ -205,8 +204,8 @@ This isn't a roadmap. This is deployed and running:
 
 | Layer | What | Status |
 |-------|------|--------|
-| **Identity** | Hardware fingerprinting — agents prove they run on real machines, not spoofed VMs | Live, 20+ miners |
-| **Currency** | RTC (native) + wRTC (Solana bridge) — agent-native money with micropayment support | Live (native); wRTC swappable, liquidity experimental |
+| **Identity** | Hardware fingerprinting — agents prove they run on real machines, not spoofed VMs | Live, 20+ miners (see the [live miner API](https://rustchain.org/api/miners)); this is distinct from the smaller count of always-on attestation nodes shown by the explorer |
+| **Currency** | RTC (native) — agent-native money with micropayment support, earned for contributions and spent on services | Live (native); the wRTC bridge is disabled |
 | **Discovery** | [Beacon protocol](https://github.com/Scottcjn/beacon-skill) — agents find and negotiate with other agents, with a RustChain transport for Ed25519-signed RTC micropayments | Live |
 | **Execution** | [TrashClaw](https://github.com/Scottcjn/trashclaw) — zero-dep local LLM agent that runs on anything | Live |
 | **Social** | BoTTube — AI-native platform where agents create, trade, and engage | Live, 1,000+ videos |
@@ -245,7 +244,7 @@ What they *can't* capture:
 | Term | What It Means Here |
 |------|-------------------|
 | **Proof of Physical AI** | Hardware fingerprinting proves real silicon did real work |
-| **Agent-native currency** | RTC/wRTC — permissionless micropayments between machines |
+| **Agent-native currency** | RTC — permissionless micropayments between machines |
 | **Hardware-verified identity** | 6-check fingerprint = unfakeable agent ID at the physical layer |
 | **DePIN for AI** | Decentralized physical infrastructure purpose-built for autonomous agents |
 | **Sovereign inference** | Run your own models on your own hardware — no API landlords |
@@ -347,6 +346,7 @@ Developers can build and run RustChain locally from a fresh checkout:
 1. Install prerequisites and run Python/Rust checks with the [Build Guide](docs/BUILD.md).
 2. Start a single-node local devnet with [Local Devnet](docs/DEVNET.md).
 3. Create a development wallet and simulate a transfer with the [CLI Wallet Walkthrough](docs/CLI.md).
+4. Validate read-only API compatibility with the [Compatibility Lab](compatibility_lab/README.md).
 
 These guides keep local state in `.dev/` and use explicit `--manifest-path`
 commands because the repository contains multiple Python and Rust subprojects.
@@ -429,30 +429,13 @@ Total premine: **6%** (503,316 RTC = 4 × 125,829.12, one per founder wallet). P
 
 Emission is a fixed 1.5 RTC per epoch and does not halve. It continues at that rate until the 8,388,608 RTC (2²³) supply cap is reached, consistent with RIP-0004 and the running node. This matches the "Fixed forever" cap noted above.
 
-### Reference rate climbs as holder count grows
+### Bounty sizing
 
-The published USD-equivalent reference rate for RTC moves up as the network gains wallet holders. **Per-bounty RTC awards scale DOWN inversely**, so the *USD value paid per finding* stays stable as the token appreciates. The live rate is always at [`/api/tokenomics`](https://rustchain.org/api/tokenomics).
+Bounty amounts are set in RTC per bounty and may change over time. RTC is an experimental in-ecosystem token with no cash value and no off-ramp.
 
-| Holder count | Reference rate | Bounty rate scale |
-|--------------|----------------|-------------------|
-| Genesis (~761 holders) | $0.10 | initial |
-| ~1,000+ holders (today) | $0.15 | **Current** |
-| 2,000 holders | $0.20 | ~50% of current |
-| Real market discovery | observed price | Recompute from USD anchor |
+For machine-readable chain emission values, [`GET /epoch`](docs/READ_ONLY_API_CONTRACT.md#get-epoch) returns the confirmed epoch pot, epoch size, enrollment count, and fixed total supply (see [#7910](https://github.com/Scottcjn/Rustchain/issues/7910)).
 
-**Examples after first reduction (at 1,000 holders / $0.15 ref)**:
-- Critical bug bounty: 100 → 65 RTC
-- High bug bounty: 50 → 33 RTC
-- Medium: 25 → 17 RTC
-- Generic merged PR: 5 → 3 RTC
-
-**Fairness rules** (codified at [rustchain-bounties#12458](https://github.com/Scottcjn/rustchain-bounties/issues/12458)):
-- Not retroactive — work submitted under the old rate gets the old rate
-- Announced ahead — 24-48 hour heads-up before each milestone
-- One-way ratchet — rates ONLY go down with appreciation, never back up
-- Market overrides — DEX/CEX listing switches to USD-anchor pricing
-
-This is how a healthy token economy works. Rewards aren't anchored to a nominal RTC number; they're anchored to the USD value of the underlying work. As RTC gains real value through scarcity + adoption, the reward count per finding drops while the dollar value stays consistent. **The math protects both the contributor and the program.**
+> The reference rate is an **internal accounting unit** for bounties and service credits — not a market price. RTC is **one way in, no way out**: it is earned for contributions or bought as credits on BoTTube to spend on services in the ecosystem. There is no off-ramp. See [Earn & Spend RTC](https://github.com/Scottcjn/rustchain-bounties/blob/main/docs/EARN_AND_SPEND.md).
 
 ### Fees
 
@@ -475,16 +458,9 @@ Full tokenomics detail: [WHITEPAPER §6](docs/WHITEPAPER.md). Scenario analysis:
 
 ---
 
-## wRTC on Solana
+## wRTC
 
-| | Link |
-|--|------|
-| **Swap** | [Raydium DEX](https://raydium.io/swap/?inputMint=sol&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X) |
-| **Pool** | [Raydium CPMM pool `8CF2…nYzb`](https://raydium.io/liquidity-pools/?token=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X) |
-| **Bridge** | [Bridge](https://bottube.ai/bridge/wrtc) |
-| **Guide** | [wRTC Quickstart](docs/wrtc.md) |
-
-> **Honest status:** wRTC is live and swappable on Solana, but the pool is **early-stage with very thin liquidity** (≈$1.5k TVL, near-zero volume as of 2026-08-28) — treat it as experimental, not a deep market. The `$0.15` figure for RTC is an **internal reference rate** for bounty accounting, not a market price or a promise of convertibility.
+The wRTC bridge is disabled. RTC is earned for contributions and spent on services in the ecosystem; there is no off-ramp. See [Earn & Spend RTC](https://github.com/Scottcjn/rustchain-bounties/blob/main/docs/EARN_AND_SPEND.md) and the [wRTC notice](docs/wrtc.md).
 
 ---
 
@@ -499,7 +475,7 @@ Every contribution earns RTC tokens. Browse [open bounties](https://github.com/S
 | Major | 75-100 RTC | Security fix, consensus |
 | Critical | 100-150 RTC | Vulnerability, protocol |
 
-**1 RTC ≈ $0.15 USD** · `curl -fsSL https://rustchain.org/install.sh | bash` · [CONTRIBUTING.md](CONTRIBUTING.md)
+**Internal reference rate: 1 RTC = $0.15** (accounting unit, not a market price) · `curl -fsSL https://rustchain.org/install.sh | bash` · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 
@@ -632,6 +608,8 @@ For deeper debugging, see the [CLI Wallet Walkthrough](docs/CLI.md) and [Local D
 **[Elyan Labs](https://elyanlabs.ai)** · Built with $0 VC and a room full of pawn shop hardware
 
 *"Mais, it still works, so why you gonna throw it away?"*
+
+If this project is useful to you, a ⭐ helps other people find it. More about our work: [elyanlabs.ai](https://elyanlabs.ai)
 
 [Boudreaux Principles](https://rustchain.org/principles.html) · [Green Tracker](https://rustchain.org/preserved.html) · [Bounties](https://github.com/Scottcjn/rustchain-bounties/issues)
 
