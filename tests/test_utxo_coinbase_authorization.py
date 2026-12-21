@@ -56,28 +56,44 @@ def load_main_module():
         "networking": ["p2p"],
         "api": ["rpc"],
     }
-    for sub, leaves in subpackages.items():
-        if sub not in sys.modules:
+    # main.py's absolute imports ("from config.chain_params import ...") are
+    # resolved through these plain top-level names. Other test modules (e.g.
+    # tests/test_setup_validator_release_year.py) park bare ModuleType stubs
+    # under the same names, and a stub that is already present must not be
+    # reused: it lacks TOTAL_SUPPLY etc. So: snapshot whatever is registered,
+    # force the real modules in for the duration of the load, then put the
+    # snapshot back so this helper leaks nothing into later tests either.
+    names = [n for sub, leaves in subpackages.items()
+             for n in (sub, *(f"{sub}.{leaf}" for leaf in leaves))]
+    missing = object()
+    saved = {name: sys.modules.get(name, missing) for name in names}
+    try:
+        for sub, leaves in subpackages.items():
             mod = importlib.import_module(f"{PACKAGE_NAME}.{sub}")
             sys.modules[sub] = mod
             setattr(package, sub, mod)
-        for leaf in leaves:
-            leaf_name = f"{sub}.{leaf}"
-            if leaf_name not in sys.modules:
-                leaf_mod = importlib.import_module(f"{PACKAGE_NAME}.{leaf_name}")
-                sys.modules[leaf_name] = leaf_mod
+            for leaf in leaves:
+                sys.modules[f"{sub}.{leaf}"] = importlib.import_module(
+                    f"{PACKAGE_NAME}.{sub}.{leaf}"
+                )
 
-    sys.path.insert(0, str(RUSTCHAIN_CORE))
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"{PACKAGE_NAME}.main", RUSTCHAIN_CORE / "main.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[f"{PACKAGE_NAME}.main"] = module
-        spec.loader.exec_module(module)
-        return module
+        sys.path.insert(0, str(RUSTCHAIN_CORE))
+        try:
+            spec = importlib.util.spec_from_file_location(
+                f"{PACKAGE_NAME}.main", RUSTCHAIN_CORE / "main.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[f"{PACKAGE_NAME}.main"] = module
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            sys.path.pop(0)
     finally:
-        sys.path.pop(0)
+        for name, mod in saved.items():
+            if mod is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
 
 
 def _mint_utxo(ledger, address, value, creation_height=0, tx_seed=b"\x00" * 32):
