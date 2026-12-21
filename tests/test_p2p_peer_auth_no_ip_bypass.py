@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from flask import Flask, jsonify
 
 
@@ -16,6 +17,12 @@ spec = importlib.util.spec_from_file_location("rustchain_p2p_sync_secure", MODUL
 p2p = importlib.util.module_from_spec(spec)
 sys.modules["rustchain_p2p_sync_secure"] = p2p
 spec.loader.exec_module(p2p)
+
+
+@pytest.fixture(autouse=True)
+def _self_urls(monkeypatch):
+    # The server only accepts signatures addressed to its configured own ids.
+    monkeypatch.setenv("RC_P2P_SELF_URLS", "http://localhost")
 
 
 def make_client():
@@ -47,15 +54,12 @@ def test_trusted_ip_without_signature_is_rejected():
 def test_former_trusted_peer_ip_still_requires_valid_signature():
     client, auth_manager = make_client()
     body = '{"height":1}'
-    signature, timestamp = auth_manager.generate_signature(body)
+    headers = auth_manager.sign_request("POST", "http://localhost/p2p/blocks", body.encode())
 
     response = client.post(
         "/p2p/blocks",
         data=body,
-        headers={
-            "X-Peer-Signature": signature,
-            "X-Peer-Timestamp": timestamp,
-        },
+        headers=headers,
         environ_overrides={"REMOTE_ADDR": "50.28.86.131"},
     )
 
@@ -65,15 +69,13 @@ def test_former_trusted_peer_ip_still_requires_valid_signature():
 
 def test_former_trusted_peer_ip_with_bad_signature_is_rejected():
     client, auth_manager = make_client()
-    _, timestamp = auth_manager.generate_signature("{}")
+    headers = auth_manager.sign_request("POST", "http://localhost/p2p/blocks", b"{}")
+    headers["X-Peer-Signature"] = "bad-signature"
 
     response = client.post(
         "/p2p/blocks",
         data="{}",
-        headers={
-            "X-Peer-Signature": "bad-signature",
-            "X-Peer-Timestamp": timestamp,
-        },
+        headers=headers,
         environ_overrides={"REMOTE_ADDR": "50.28.86.153"},
     )
 

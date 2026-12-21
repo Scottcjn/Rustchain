@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import subprocess
 from typing import Dict, Tuple
@@ -43,8 +44,14 @@ def validate_gpu_fingerprint(fingerprint_data: Dict) -> Tuple[bool, str]:
         # Real hardware has jitter (CV > 0.005). Perfect 0 is a sign of emulation.
         ch8c = next((ch for ch in fingerprint_data.get("channels", []) if "8c" in ch["name"]), None)
         if ch8c:
-            cv = ch8c.get("data", {}).get("cv", 0)
-            if cv < 0.005:
+            cv = ch8c.get("data", {}).get("cv")
+            # NaN compares False against both bounds and used to pass; a
+            # missing, boolean, non-numeric or infinite cv is no measurement.
+            try:
+                cv = float(cv) if not isinstance(cv, bool) else float("nan")
+            except (TypeError, ValueError):
+                cv = float("nan")
+            if not math.isfinite(cv) or cv < 0.005:
                 return False, "synthetic_timing: Warp jitter too low (likely emulated)"
             if cv > 0.8:
                 return False, "high_latency_noise: Warp jitter too high (likely high-overhead VM)"

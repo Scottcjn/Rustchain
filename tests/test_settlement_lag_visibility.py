@@ -57,7 +57,7 @@ class _Resp(io.BytesIO):
 
 def _probe(payload: dict):
     mon = MON.NodeHealthMonitor(nodes=["http://example.invalid"])
-    with mock.patch.object(MON.urllib.request, "urlopen",
+    with mock.patch.object(MON, "_urlopen_nofollow",
                            return_value=_Resp(json.dumps(payload).encode())):
         return mon.check_node("http://example.invalid")
 
