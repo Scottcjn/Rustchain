@@ -21,7 +21,7 @@ Audit of the RustChain v2.2.1 integrated node server covering SQL injection, aut
 
 Multiple endpoints compare the admin key against a hardcoded fallback default:
 ```python
-if admin_key != os.environ.get("RC_ADMIN_KEY", "rustchain_admin_key_2025_secure64"):
+if admin_key != os.environ.get("RC_ADMIN_KEY", "REDACTED_KEY_ROTATED_2026_12_05"):
 ```
 
 If `RC_ADMIN_KEY` is not set in the environment, any attacker who knows this default string (which is committed to source control) can authenticate as admin to:

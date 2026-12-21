@@ -13,10 +13,13 @@ Designed for 3+ nodes with no single point of failure.
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
+from contextlib import closing
 import threading
 import time
 from dataclasses import dataclass, asdict, field
@@ -150,6 +153,165 @@ def _bounded_int(value: Any, default: int, min_value: int, max_value: int) -> in
     except (TypeError, ValueError):
         return default
     return min(max(parsed, min_value), max_value)
+
+
+# PEER_ANNOUNCE limits. Announced peers are a convenience for NAT-discovered
+# URLs; the peers a node was started with are its trust anchor. Announced
+# peers also count toward epoch-vote quorum (known_nodes / total_nodes), so
+# the table must stay small and must never be rewritable from the wire.
+DEFAULT_P2P_MAX_PEERS = 32
+MIN_P2P_MAX_PEERS = 1
+MAX_P2P_MAX_PEERS = 256
+# Cap on the peer table as far as PEER_ANNOUNCE can grow it: an announce is
+# refused once the table holds max(P2P_MAX_PEERS, number of configured peers)
+# entries. Configured (startup) peers are never dropped to fit the cap: they
+# are the consensus membership, and every node must compute leader and quorum
+# from the same list. A configured list longer than the cap only means there
+# is no room for announced peers (GossipLayer.__init__ logs one warning).
+P2P_MAX_PEERS = _bounded_int(
+    os.environ.get("RC_P2P_MAX_PEERS"),
+    DEFAULT_P2P_MAX_PEERS,
+    MIN_P2P_MAX_PEERS,
+    MAX_P2P_MAX_PEERS,
+)
+
+
+def _env_enabled(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# PEER_ANNOUNCE is OFF unless RC_P2P_ACCEPT_ANNOUNCE=1.
+#
+# In shared-secret (HMAC) signing mode the sender id of a gossip message is
+# whatever the sender writes: every holder of the fleet secret can sign as any
+# id. An announce therefore cannot prove who is announcing, and a secret holder
+# can fill the peer table with invented ids, claim an id before its real owner
+# does, and grow the node count that epoch-vote quorum is computed from. So by
+# default a node neither accepts announcements nor sends its own; its peers are
+# the ones it was configured with.
+#
+# With RC_P2P_ACCEPT_ANNOUNCE=1:
+#   * signing mode dual / ed25519 / strict: an announce is accepted only when
+#     it carries an Ed25519 signature that verifies against the sender's key in
+#     the root-signed peer registry (an HMAC-only announce is refused);
+#   * signing mode hmac: announces are accepted on the shared secret alone.
+#     That is the unauthenticated behaviour described above; the operator has
+#     opted into it and a warning is logged at startup.
+P2P_ACCEPT_ANNOUNCE = _env_enabled(os.environ.get("RC_P2P_ACCEPT_ANNOUNCE", "0"))
+# Refused-announce logging: one line per sender per interval, and at most this
+# many distinct senders tracked, so forged sender ids cannot flood the log.
+ANNOUNCE_REFUSAL_LOG_INTERVAL = 300
+ANNOUNCE_REFUSAL_LOG_SENDERS = 64
+# One PEER_ANNOUNCE message introduces at most this many peers (the sender).
+MAX_PEER_ANNOUNCE_PEERS_PER_MESSAGE = 1
+MAX_PEER_URL_LENGTH = 256
+MAX_PEER_ID_LENGTH = 128
+# Payload keys a single-peer announce may carry. Anything else (for example a
+# batched "peers" list) is refused rather than silently ignored.
+_PEER_ANNOUNCE_ALLOWED_KEYS = frozenset({"node_id", "url"})
+# One DNS label of an announced host: letters, digits, "-" and "_" only.
+_PEER_HOST_LABEL_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+# IPv6 ranges that carry an IPv4 address a translator will connect to.
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")      # RFC 6052
+_NAT64_LOCAL_USE_NET = ipaddress.ip_network("64:ff9b:1::/48")     # RFC 8215
+_SIIT_TRANSLATABLE_NET = ipaddress.ip_network("::ffff:0:0:0/96")  # RFC 2765 ::ffff:0:a.b.c.d
+_RFC6052_PREFIX_LENGTHS = (32, 40, 48, 56, 64, 96)
+
+
+def _rfc6052_embedded_ipv4(value: int, prefix_len: int) -> ipaddress.IPv4Address:
+    """IPv4 address embedded in the IPv6 integer ``value`` (RFC 6052 2.2).
+
+    The 32 IPv4 bits follow the prefix and skip bits 64-71 (the "u" octet).
+    """
+    octets = value.to_bytes(16, "big")
+    payload = octets[prefix_len // 8:8] + octets[9:] if prefix_len < 96 else octets[12:]
+    return ipaddress.IPv4Address(payload[:4])
+
+
+def _peer_host_refused(host: Any) -> bool:
+    """True when an announced peer host must be refused.
+
+    ``host`` is a URL host with any IPv6 brackets already removed. Refused:
+    anything that is not a plain ASCII DNS name or a canonical IP literal,
+    ``localhost``, the legacy numeric IPv4 spellings a resolver still maps to
+    an address (``2130706433``, ``0x7f.1``, ``0177.0.0.1``, ``127.1``), and
+    any address that is loopback, unspecified, link-local, multicast or
+    reserved, including an IPv4 address embedded in an IPv6 one
+    (IPv4-mapped, IPv4-compatible, IPv4-translatable/SIIT, 6to4, Teredo,
+    NAT64 well-known prefix, NAT64 local-use prefix).
+    """
+    if not isinstance(host, str):
+        return True
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]  # one root dot only; "a.." has an empty label
+    if not host or len(host) > 253:
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is None:
+        labels = host.split(".")
+        if any(not _PEER_HOST_LABEL_RE.match(label) for label in labels):
+            return True  # also catches "%", ":" and anything non-ASCII
+        # No real DNS name ends in a numeric or hex label; these are the
+        # inet_aton() spellings of an IPv4 address.
+        last_label = labels[-1]
+        return last_label.isdigit() or last_label.startswith("0x")
+
+    candidates = [ip]
+    if ip.version == 6:
+        value = int(ip)
+        embedded = [ip.ipv4_mapped, ip.sixtofour]
+        if ip.teredo is not None:
+            embedded.extend(ip.teredo)
+        if 1 < value < 2 ** 32:  # deprecated IPv4-compatible ::a.b.c.d
+            embedded.append(ipaddress.IPv4Address(value))
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _SIIT_TRANSLATABLE_NET:
+            embedded.append(ipaddress.IPv4Address(value & 0xFFFFFFFF))
+        if ip in _NAT64_LOCAL_USE_NET:
+            # The operator of the translator picks the prefix length and this
+            # node cannot know it, so every RFC 6052 reading is checked and
+            # one local or reserved result is enough to refuse.
+            embedded.extend(
+                _rfc6052_embedded_ipv4(value, prefix_len)
+                for prefix_len in _RFC6052_PREFIX_LENGTHS
+            )
+        candidates.extend(addr for addr in embedded if addr is not None)
+    for addr in candidates:
+        if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+            return True
+        if addr.version == 4 and addr.is_reserved:
+            return True
+    return False
+
+
+def _requests_view_of_peer_url(peer_url: str) -> Optional[Tuple[str, str, Optional[int]]]:
+    """(scheme, host, port) of the URL ``requests`` will really connect to.
+
+    _send_to_peer() posts to ``f"{peer_url}/p2p/gossip"``. requests rewrites
+    the URL before connecting (it decodes percent-escapes of unreserved
+    characters and IDNA-encodes the host), so the host that validation looked
+    at and the host that is dialled can differ. This returns the dialled one.
+    """
+    try:
+        from requests.models import PreparedRequest
+        from urllib3.util import parse_url
+
+        prepared = PreparedRequest()
+        prepared.prepare_url(f"{peer_url}/p2p/gossip", None)
+        target = parse_url(prepared.url)
+        host = target.host or ""
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return (target.scheme or "").lower(), host.lower(), target.port
+    except Exception:
+        return None
 
 
 P2P_PROTOCOL_VERSION = _bounded_int(
@@ -335,6 +497,326 @@ else:
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [P2P] %(message)s')
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# P2P TRANSPORT AUTHENTICATION (request HMAC; replaces raw X-P2P-Key)
+# =============================================================================
+#
+# Before: every authenticated /p2p/* request carried `X-P2P-Key: <RC_P2P_SECRET>`
+# and the receiver compared it to its own secret. Peers talk over plain
+# http://<ip>:8099, so the fleet secret crossed the network in cleartext on
+# every gossip and every 30s sync.
+#
+# Now: the sender signs each request and the secret never leaves the node.
+#
+#   X-P2P-Ts:    unix seconds
+#   X-P2P-Nonce: 32 hex chars, single use
+#   X-P2P-Sig:   hex HMAC-SHA256(RC_P2P_SECRET, canonical)
+#
+#   canonical = "rc-p2p-v1\n" METHOD "\n" PATH[?QUERY] "\n" sha256hex(BODY)
+#               "\n" TS "\n" NONCE "\n" TARGET_HOSTNAME
+#
+# TARGET_HOSTNAME is the lowercase hostname/IP of the URL the sender called,
+# without port. The port is left out because nginx's `$host` drops it.
+# The receiver checks it against its OWN names, taken from RC_P2P_SELF_URLS
+# (comma-separated URLs this node is reached at; the same variable the block
+# sync auth uses) plus RC_P2P_ACCEPT_HOSTS (extra bare names/IPs). Only then
+# can a request captured on its way to node A not be replayed against node B.
+# If neither is set, the receiver falls back to its Host header. That keeps
+# zero-config nodes working, but the Host header is chosen by the client, so
+# in that mode a captured request CAN be replayed to another node (with a
+# forged Host) within the window. Set RC_P2P_SELF_URLS before turning the
+# legacy flags off.
+#
+# The receiver checks: |now - ts| <= P2P_AUTH_WINDOW_S, constant-time
+# signature compare, and the nonce was not seen before (shared SQLite table
+# so all gunicorn workers see it; if that DB is unusable the request is
+# refused, never checked against a per-process cache).
+#
+# ROLLOUT (two steps, because external peers may run older code):
+#   Step 1  Deploy this code everywhere. Both legacy flags default ON, so
+#           an upgraded node still interoperates with every old peer:
+#           receivers accept the new headers or the legacy X-P2P-Key
+#           (RC_P2P_ACCEPT_LEGACY_KEY) and log a rate-limited deprecation
+#           warning naming each peer IP that still uses the raw key; senders
+#           send the HMAC headers AND the raw key (RC_P2P_SEND_LEGACY_KEY),
+#           because old receivers check only X-P2P-Key. Upgraded receivers
+#           verify the HMAC first and ignore the legacy header.
+#   Step 1b Once two nodes both run this code, narrow the raw key to the
+#           peers that still need it: RC_P2P_SEND_LEGACY_KEY=<host,host>
+#           (comma-separated hostnames/IPs of un-upgraded peers).
+#   Step 2  When no deprecation warnings appear any more, set
+#           RC_P2P_SEND_LEGACY_KEY=0 and RC_P2P_ACCEPT_LEGACY_KEY=0 on every
+#           node. A later release should flip both defaults to 0 and remove
+#           the legacy path, then rotate RC_P2P_SECRET, because the old value
+#           has been on the wire.
+# =============================================================================
+
+P2P_AUTH_VERSION = "rc-p2p-v1"
+P2P_AUTH_WINDOW_S = 300
+P2P_LEGACY_WARN_INTERVAL_S = 300
+_HEX_CHARS = set("0123456789abcdef")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def p2p_accept_legacy_key() -> bool:
+    """Receiver: still accept the raw X-P2P-Key header (rollout window)."""
+    return _env_flag("RC_P2P_ACCEPT_LEGACY_KEY", True)
+
+
+def p2p_send_legacy_key(host: str = "") -> bool:
+    """Sender: also send the raw X-P2P-Key header to un-upgraded peers.
+
+    RC_P2P_SEND_LEGACY_KEY:
+      unset          -> True (rollout step 1: old receivers only check
+                        X-P2P-Key, so a sender that drops it goes dark
+                        toward every peer that is not upgraded yet)
+      1/true/yes/on  -> True for every peer
+      0/false/no/off -> never (step 2, once every peer is upgraded)
+      host1,host2    -> only for those peer hostnames/IPs (e.g. the
+                        external peers still on old code), so upgraded
+                        peers get the HMAC headers alone
+    """
+    raw = (os.environ.get("RC_P2P_SEND_LEGACY_KEY") or "").strip().lower()
+    if raw == "":
+        return True
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    target = _canonical_hostname(host)
+    return bool(target) and target in {
+        _canonical_hostname(h) for h in raw.split(",") if h.strip()
+    }
+
+
+def _canonical_hostname(host: str) -> str:
+    """Lowercase hostname/IP without port or IPv6 brackets."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end != -1 else host[1:]
+    if host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".")
+
+
+_host_unbound_warned = False
+
+
+def _p2p_self_hosts() -> Set[str]:
+    """This node's own names: RC_P2P_SELF_URLS hostnames + RC_P2P_ACCEPT_HOSTS."""
+    hosts: Set[str] = set()
+    for url in os.environ.get("RC_P2P_SELF_URLS", "").split(","):
+        url = url.strip()
+        if url:
+            name = urlparse(url if "://" in url else f"//{url}").hostname
+            if name:
+                hosts.add(_canonical_hostname(name))
+    for extra in os.environ.get("RC_P2P_ACCEPT_HOSTS", "").split(","):
+        if extra.strip():
+            hosts.add(_canonical_hostname(extra))
+    return hosts
+
+
+def p2p_canonical_request(method: str, path: str, body: bytes, ts: str,
+                          nonce: str, host: str) -> bytes:
+    return "\n".join([
+        P2P_AUTH_VERSION,
+        method.upper(),
+        path or "/",
+        hashlib.sha256(body or b"").hexdigest(),
+        str(ts),
+        nonce,
+        _canonical_hostname(host),
+    ]).encode("utf-8")
+
+
+def p2p_request_signature(secret: str, method: str, path: str, body: bytes,
+                          ts: str, nonce: str, host: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"),
+        p2p_canonical_request(method, path, body, ts, nonce, host),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def p2p_auth_headers(method: str, url: str, body: bytes = b"",
+                     secret: Optional[str] = None) -> Dict[str, str]:
+    """Headers authenticating one outgoing request to `url` with `body`.
+
+    The raw secret is added (as legacy X-P2P-Key) only while
+    p2p_send_legacy_key() says the target may still run old code.
+    """
+    secret = P2P_SECRET if secret is None else secret
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    headers = {
+        "X-P2P-Ts": ts,
+        "X-P2P-Nonce": nonce,
+        "X-P2P-Sig": p2p_request_signature(
+            secret, method, path, body, ts, nonce, parsed.hostname or ""),
+    }
+    if p2p_send_legacy_key(parsed.hostname or ""):
+        headers["X-P2P-Key"] = secret
+    return headers
+
+
+class NonceStoreUnavailable(Exception):
+    """The shared nonce table cannot be checked; the request must be refused."""
+
+
+class P2PNonceStore:
+    """Single-use nonce registry shared by all workers via SQLite.
+
+    With a db_path the shared table is the only store. If it cannot be used
+    (at startup or later) the request is refused, never checked against a
+    per-process cache: the other gunicorn workers cannot see that cache, so
+    the same signed request would be accepted once per worker. The table is
+    created lazily, so a DB that is briefly unusable at startup is picked up
+    again once it recovers. With db_path=None (single process, tests) the
+    in-memory cache is the store.
+    """
+
+    def __init__(self, db_path: Optional[str], ttl: int = 2 * P2P_AUTH_WINDOW_S):
+        self.db_path = db_path
+        self.ttl = ttl
+        self._mem = TTLCache(ttl=ttl, max_size=100000)
+        self._lock = threading.Lock()
+        self._db_ok = False
+        self._last_prune = 0.0
+        # Only None means "no shared DB". An empty path is a misconfigured DB,
+        # not a request for memory (and sqlite3.connect("") would open a new
+        # private temp DB per call, which never sees a replay).
+        self._use_db = db_path is not None
+        if self._use_db:
+            self._ensure_table()
+
+    def _connect(self):
+        return closing(sqlite3.connect(self.db_path, timeout=5))
+
+    def _ensure_table(self) -> bool:
+        """Create the shared table once; retried on each request until it works."""
+        if self._db_ok:
+            return True
+        if not self.db_path:
+            logger.warning("P2P nonce store: DB path is empty; "
+                           "rejecting signed P2P requests")
+            return False
+        try:
+            with self._connect() as conn, conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS p2p_auth_nonces "
+                    "(nonce TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+            self._db_ok = True
+        except Exception as e:
+            logger.warning(f"P2P nonce store: DB unavailable ({e}); "
+                           "rejecting signed P2P requests until it is reachable")
+        return self._db_ok
+
+    def check_and_add(self, nonce: str) -> bool:
+        """True if the nonce is new (and is now recorded), False on replay.
+
+        Raises NonceStoreUnavailable if the shared DB cannot be checked."""
+        now = int(time.time())
+        if self._use_db:
+            if not self._ensure_table():
+                raise NonceStoreUnavailable("shared nonce table not available")
+            try:
+                with self._connect() as conn, conn:
+                    if now - self._last_prune > 60:
+                        conn.execute("DELETE FROM p2p_auth_nonces WHERE ts < ?",
+                                     (now - self.ttl,))
+                        self._last_prune = now
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO p2p_auth_nonces (nonce, ts) VALUES (?, ?)",
+                        (nonce, now))
+                    return cur.rowcount == 1
+            except Exception as e:
+                logger.warning(f"P2P nonce store DB error ({e}); rejecting request")
+                raise NonceStoreUnavailable(str(e)) from e
+        with self._lock:
+            if self._mem.contains(nonce):
+                return False
+            self._mem.add(nonce)
+            return True
+
+
+def verify_p2p_request_auth(method: str, path: str, body: bytes, host: str,
+                            headers, nonce_store: P2PNonceStore,
+                            secret: Optional[str] = None,
+                            now: Optional[int] = None) -> Tuple[bool, str]:
+    """Verify the X-P2P-Sig/Ts/Nonce headers. Returns (ok, reason)."""
+    secret = P2P_SECRET if secret is None else secret
+    sig = (headers.get("X-P2P-Sig") or "").strip().lower()
+    ts_raw = (headers.get("X-P2P-Ts") or "").strip()
+    nonce = (headers.get("X-P2P-Nonce") or "").strip().lower()
+    if not sig:
+        return False, "missing_signature"
+    # HMAC-SHA256 hex is exactly 64 hex chars. Checking that first also keeps
+    # non-ASCII header bytes away from hmac.compare_digest (TypeError -> 500).
+    if len(sig) != 64 or not set(sig) <= _HEX_CHARS:
+        return False, "bad_signature"
+    if not ts_raw or not nonce:
+        return False, "missing_ts_or_nonce"
+    if not (16 <= len(nonce) <= 64) or not set(nonce) <= _HEX_CHARS:
+        return False, "bad_nonce"
+    try:
+        ts = int(ts_raw)
+    except ValueError:
+        return False, "bad_timestamp"
+    now = int(time.time()) if now is None else now
+    if abs(now - ts) > P2P_AUTH_WINDOW_S:
+        return False, "stale_timestamp"
+
+    hosts = _p2p_self_hosts()
+    if not os.environ.get("RC_P2P_SELF_URLS", "").strip():
+        # No configured identity: trust the (client-chosen) Host header.
+        # See "TARGET_HOSTNAME" above for what that gives up.
+        global _host_unbound_warned
+        if not _host_unbound_warned:
+            _host_unbound_warned = True
+            logger.warning("RC_P2P_SELF_URLS is not set: P2P request signatures are "
+                           "bound to the request's Host header, so a captured request "
+                           "can be replayed to another node. Set RC_P2P_SELF_URLS.")
+        hosts.add(_canonical_hostname(host))
+    if not any(
+        hmac.compare_digest(
+            sig, p2p_request_signature(secret, method, path, body, ts_raw, nonce, h))
+        for h in hosts
+    ):
+        return False, "bad_signature"
+    # Record the nonce only after the signature checks out, so unauthenticated
+    # traffic cannot fill the table or burn a legitimate peer's nonce.
+    try:
+        fresh = nonce_store.check_and_add(nonce)
+    except NonceStoreUnavailable:
+        return False, "nonce_store_unavailable"
+    if not fresh:
+        return False, "replayed_nonce"
+    return True, "ok"
+
+
+def _gossip_body(msg) -> bytes:
+    """Serialize a gossip message exactly once so the signed bytes are sent."""
+    return json.dumps(msg.to_dict(), allow_nan=False).encode("utf-8")
+
+
+def _gossip_post_headers(url: str, body: bytes) -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    headers.update(p2p_auth_headers("POST", url, body))
+    return headers
 
 
 # =============================================================================
@@ -600,7 +1082,25 @@ class GossipLayer:
 
     def __init__(self, node_id: str, peers: Dict[str, str], db_path: str = DB_PATH):
         self.node_id = node_id
+        # Peers this node was configured with at startup. A PEER_ANNOUNCE can
+        # never replace or re-point one of these ids.
+        self._static_peers: Dict[str, str] = dict(peers)
+        # Configured peers are always kept in full, whatever RC_P2P_MAX_PEERS
+        # says: they are the voter set, and a node that dropped some would
+        # pick leaders and count quorum from a different list than its peers.
+        # The cap only limits what PEER_ANNOUNCE may add on top.
+        if len(peers) > P2P_MAX_PEERS:
+            logger.warning(
+                "[P2P] %d peers configured but RC_P2P_MAX_PEERS=%d: all %d "
+                "configured peers are kept, and no announced peer will be "
+                "accepted. Raise RC_P2P_MAX_PEERS (max %d) to leave room for "
+                "announced peers.",
+                len(peers), P2P_MAX_PEERS, len(peers), MAX_P2P_MAX_PEERS,
+            )
         self.peers = peers  # peer_id -> url
+        # sender_id -> monotonic time a refused announce was last logged.
+        self._announce_refusal_logged: "OrderedDict[str, float]" = OrderedDict()
+        self._announce_refusals_unlogged = 0
         self.db_path = db_path
         self.seen_messages: TTLCache = TTLCache(ttl=3600, max_size=10000)
         self.message_queue: List[GossipMessage] = []
@@ -630,17 +1130,90 @@ class GossipLayer:
             _ = self._keypair.pubkey_hex
             self._peer_registry.load()
 
+        if P2P_ACCEPT_ANNOUNCE and self._signing_mode == "hmac":
+            logger.warning(
+                "[P2P] RC_P2P_ACCEPT_ANNOUNCE=1 with RC_P2P_SIGNING_MODE=hmac: "
+                "peer announcements are accepted on the shared secret alone, so "
+                "any secret holder can announce under any node id. Use an "
+                "Ed25519 signing mode, or leave announcements off."
+            )
+
         # Load initial state from DB
         self._load_state_from_db()
 
     @staticmethod
     def _valid_peer_url(peer_url: Any) -> Optional[str]:
+        """Return a normalised announced peer URL, or None when unacceptable.
+
+        Accepts only ``http(s)://host[:port][/path]``. Refuses userinfo
+        (``https://node2@evil``), query strings and fragments, whitespace and
+        control characters, over-long values, unparseable ports, and hosts
+        that can only mean "this machine" (loopback, unspecified, link-local,
+        multicast) so an announce cannot aim outbound gossip, which carries
+        the P2P key header, at a local service.
+
+        The URL must be plain printable ASCII and its authority may not
+        contain ``%``: requests decodes ``%31%32%37...`` to ``127...`` before
+        connecting, and IDNA-maps non-ASCII hosts (fullwidth digits become
+        ASCII ones). Punycode (``xn--``) names are allowed: they are already
+        ASCII, requests sends them unchanged, and they can only ever be a DNS
+        name, never an IP literal. As a second line the host is checked again
+        in the form requests will dial (see _requests_view_of_peer_url), and
+        the two forms must name the same host and port.
+
+        The host check is on the literal only: a DNS name is not resolved
+        here, so it is a filter for obvious cases, not a complete SSRF
+        defence.
+        """
         if not isinstance(peer_url, str):
             return None
         peer_url = peer_url.strip().rstrip("/")
-        parsed = urlparse(peer_url)
+        if not peer_url or len(peer_url) > MAX_PEER_URL_LENGTH:
+            return None
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in peer_url):
+            return None
+        if "\\" in peer_url:
+            return None
+        if any(not 0x21 <= ord(ch) <= 0x7E for ch in peer_url):
+            return None  # non-ASCII: IDNA / Unicode-digit hosts
+        try:
+            parsed = urlparse(peer_url)
+            port = parsed.port  # raises ValueError on a malformed port
+            hostname = parsed.hostname
+        except ValueError:
+            return None
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return None
+        if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.query or parsed.fragment or parsed.params:
+            return None
+        if not hostname:
+            return None
+        if port is not None and port == 0:
+            return None
+        if "%" in parsed.netloc:
+            return None  # percent-encoded host, or an IPv6 zone id
+        host = hostname.lower()
+        if _peer_host_refused(host):
+            return None
+
+        # Validation and the real request must agree on where this goes.
+        dialled = _requests_view_of_peer_url(peer_url)
+        if dialled is None:
+            return None
+        dialled_scheme, dialled_host, dialled_port = dialled
+        if dialled_scheme != parsed.scheme or dialled_port != port:
+            return None
+        if _peer_host_refused(dialled_host):
+            return None
+        if dialled_host != host:
+            try:
+                same = ipaddress.ip_address(dialled_host) == ipaddress.ip_address(host)
+            except ValueError:
+                same = False
+            if not same:
+                return None
         return peer_url
 
     def _load_state_from_db(self):
@@ -883,7 +1456,8 @@ class GossipLayer:
 
     def broadcast(self, msg: GossipMessage, exclude_peer: str = None):
         """Broadcast message to all peers"""
-        for peer_id, peer_url in self.peers.items():
+        # Snapshot: PEER_ANNOUNCE handling may add a peer on another thread.
+        for peer_id, peer_url in list(self.peers.items()):
             if peer_id == exclude_peer:
                 continue
             try:
@@ -894,16 +1468,17 @@ class GossipLayer:
     def _send_to_peer(self, peer_url: str, msg: GossipMessage):
         """Send message to a specific peer"""
         try:
+            url = f"{peer_url}/p2p/gossip"
+            body = _gossip_body(msg)
             resp = requests.post(
-                f"{peer_url}/p2p/gossip",
-                json=msg.to_dict(),
-                # Send the shared P2P secret, matching request_full_sync().
-                # /p2p/gossip does not require it yet, so this is inert today;
-                # it exists so that requiring it later is a config change
-                # rather than a fleet-wide outage. A receiver that starts
-                # enforcing while this path sends nothing 401s every gossip
-                # message, which is how the broadcast fan-out would go dark.
-                headers={"X-P2P-Key": P2P_SECRET},
+                url,
+                data=body,
+                # /p2p/gossip requires transport auth; a sender without it
+                # 401s at every peer and the broadcast fan-out goes dark.
+                # The headers carry an HMAC of this exact body, never the
+                # raw secret (only sent as legacy X-P2P-Key while
+                # p2p_send_legacy_key() allows it for this peer).
+                headers=_gossip_post_headers(url, body),
                 timeout=10,
                 verify=TLS_VERIFY
             )
@@ -973,26 +1548,149 @@ class GossipLayer:
         return {"status": "ok"}
 
     def _handle_peer_announce(self, msg: GossipMessage) -> Dict:
-        """Accept a signed peer announcement for NAT-discovered public URLs."""
-        payload = msg.payload if isinstance(msg.payload, dict) else {}
-        peer_id = payload.get("node_id") or msg.sender_id
-        peer_url = self._valid_peer_url(payload.get("url"))
+        """Accept a signed peer announcement for NAT-discovered public URLs.
 
-        if not isinstance(peer_id, str) or not peer_id.strip():
+        A node announces itself: one message, one peer, the sender's own id.
+        The peer table is a trust anchor (gossip fan-out, sync targets and
+        epoch-vote quorum all read it), so an announce may only ADD a new id:
+
+          * it never replaces or re-points a peer configured at startup;
+          * it never changes the URL of an id that is already known;
+          * it is refused once the table holds P2P_MAX_PEERS entries (or
+            the number of configured peers, if that is larger);
+          * the URL must pass _valid_peer_url().
+
+        Refused announces are not relayed.
+
+        The whole feature is off unless RC_P2P_ACCEPT_ANNOUNCE=1 (see
+        P2P_ACCEPT_ANNOUNCE). When off, an announce gets a normal reply with
+        status ``announce_disabled``: nodes that still send announces see an
+        HTTP 200 and carry on.
+        """
+        if not P2P_ACCEPT_ANNOUNCE:
+            self._log_announce_refusal(
+                msg.sender_id, "peer announcements are disabled (RC_P2P_ACCEPT_ANNOUNCE=0)"
+            )
+            return {"status": "announce_disabled"}
+        # Where per-node keys exist, an announce must be signed with one. An
+        # HMAC-only announce proves possession of the fleet secret, not which
+        # node is speaking. (strict mode already refuses HMAC-only messages
+        # in verify_message; in hmac mode there is no key to ask for.)
+        if self._signing_mode != "hmac" and not self._has_trusted_ed25519_identity(msg):
+            self._log_announce_refusal(
+                msg.sender_id, "no Ed25519 signature from a registered peer key"
+            )
+            return {"status": "peer_announce_rejected", "reason": "ed25519_identity_required"}
+
+        payload = msg.payload if isinstance(msg.payload, dict) else {}
+
+        # Per-message cap: exactly one peer. A batched or decorated payload is
+        # refused outright instead of being partly applied.
+        extra_keys = set(payload) - _PEER_ANNOUNCE_ALLOWED_KEYS
+        if extra_keys:
+            return {
+                "status": "invalid_peer_announce",
+                "reason": "unexpected payload fields",
+                "max_peers_per_message": MAX_PEER_ANNOUNCE_PEERS_PER_MESSAGE,
+            }
+
+        raw_peer_id = payload.get("node_id")
+        if raw_peer_id is None or raw_peer_id == "":
+            raw_peer_id = msg.sender_id
+        if not isinstance(raw_peer_id, str) or not raw_peer_id.strip():
             return {"status": "invalid_peer_announce", "reason": "node_id required"}
+        peer_id = raw_peer_id.strip()
+        if len(peer_id) > MAX_PEER_ID_LENGTH:
+            return {"status": "invalid_peer_announce", "reason": "node_id too long"}
         if peer_id == self.node_id:
             return {"status": "ignored_self_announce"}
+        # A node announces itself. The signature covers sender_id, and relays
+        # keep the original sender_id, so this also holds for forwarded copies.
+        if peer_id != msg.sender_id:
+            logger.warning(
+                "PEER_ANNOUNCE from %s refused: announces a different node id",
+                msg.sender_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "node_id_sender_mismatch"}
+
+        peer_url = self._valid_peer_url(payload.get("url"))
         if peer_url is None:
             return {"status": "invalid_peer_announce", "reason": "valid peer url required"}
 
         with self.lock:
-            self.peers[peer_id.strip()] = peer_url
+            static_url = self._static_peers.get(peer_id)
+            current_url = self.peers.get(peer_id)
+            if static_url is not None or current_url is not None:
+                known_url = current_url if current_url is not None else static_url
+                if isinstance(known_url, str) and known_url.rstrip("/") == peer_url:
+                    outcome = "known"
+                elif static_url is not None:
+                    outcome = "static"
+                else:
+                    outcome = "url_change"
+            elif len(self.peers) >= max(P2P_MAX_PEERS, len(self._static_peers)):
+                outcome = "full"
+            else:
+                self.peers[peer_id] = peer_url
+                outcome = "added"
+
+        if outcome == "static":
+            logger.warning(
+                "PEER_ANNOUNCE for configured peer %s refused: static peers "
+                "cannot be re-pointed by gossip", peer_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "static_peer", "node_id": peer_id}
+        if outcome == "url_change":
+            logger.warning(
+                "PEER_ANNOUNCE for known peer %s refused: URL change needs a "
+                "restart or config change, not gossip", peer_id[:32],
+            )
+            return {"status": "peer_announce_rejected", "reason": "peer_url_change", "node_id": peer_id}
+        if outcome == "full":
+            logger.warning(
+                "PEER_ANNOUNCE for %s refused: peer table full (%d)",
+                peer_id[:32], P2P_MAX_PEERS,
+            )
+            return {
+                "status": "peer_announce_rejected",
+                "reason": "peer_limit",
+                "max_peers": P2P_MAX_PEERS,
+            }
 
         if msg.ttl > 0:
             msg.ttl -= 1
             self.broadcast(msg, exclude_peer=msg.sender_id)
 
-        return {"status": "peer_added", "node_id": peer_id.strip(), "url": peer_url}
+        if outcome == "known":
+            return {"status": "peer_known", "node_id": peer_id, "url": peer_url}
+        logger.info("PEER_ANNOUNCE: added peer %s", peer_id[:32])
+        return {"status": "peer_added", "node_id": peer_id, "url": peer_url}
+
+    def _log_announce_refusal(self, sender_id: Any, why: str) -> None:
+        """Log a refused PEER_ANNOUNCE at most once per sender per interval.
+
+        sender_id is chosen by the sender, so the set of tracked senders is
+        bounded too: once ANNOUNCE_REFUSAL_LOG_SENDERS recent senders are
+        tracked, further new senders are counted, not logged.
+        """
+        sender = str(sender_id)[:32]
+        now = time.monotonic()
+        with self.lock:
+            logged = self._announce_refusal_logged
+            for known, when in list(logged.items()):
+                if now - when >= ANNOUNCE_REFUSAL_LOG_INTERVAL:
+                    del logged[known]
+            if sender in logged or len(logged) >= ANNOUNCE_REFUSAL_LOG_SENDERS:
+                self._announce_refusals_unlogged += 1
+                return
+            logged[sender] = now
+            suppressed = self._announce_refusals_unlogged
+            self._announce_refusals_unlogged = 0
+        logger.warning(
+            "PEER_ANNOUNCE from %r refused: %s (%d more refused since the last "
+            "such line; at most one line per sender per %ds)",
+            sender, why, suppressed, ANNOUNCE_REFUSAL_LOG_INTERVAL,
+        )
 
     def _handle_ping(self, msg: GossipMessage) -> Dict:
         """Respond to ping with pong"""
@@ -1041,6 +1739,15 @@ class GossipLayer:
         SECURITY (#2256 Phase E): schema + timestamp sanity. Reject
         attestations with future ts_ok beyond clock-skew tolerance to
         prevent LWW-pinning of poisoned state. Reject malformed miner_id.
+
+        SECURITY: a gossiped attestation is OBSERVED, never persisted. It is
+        merged into the in-memory attestation CRDT (sync bookkeeping only) and
+        logged, and it does not create or update ``miner_attest_recent`` or
+        any other table. Gossip is authenticated by a fleet-wide shared
+        secret, not by the miner: it carries no fingerprint evidence, no
+        miner signature and no hardware binding. A miner becomes (and stays)
+        reward-eligible only through this node's own /attest/submit path,
+        which checks all three.
         """
         attestation = msg.payload
         if not isinstance(attestation, dict):
@@ -1069,49 +1776,15 @@ class GossipLayer:
             )
             return {"status": "error", "reason": "sender_namespace_mismatch"}
 
-        # Update CRDT
+        # Update the in-memory CRDT only. Deliberately no database write: see
+        # the docstring. Do not add one here; route through /attest/submit.
         if self.attestation_crdt.set(miner_id, attestation, int(ts_ok)):
-            # Also update database
-            self._save_attestation_to_db(attestation, int(ts_ok))
-            logger.info(f"Merged attestation for {miner_id[:16]}...")
+            logger.info(
+                f"Observed gossiped attestation for {miner_id[:16]}... "
+                f"from {msg.sender_id[:16]} (in-memory only, not persisted)"
+            )
 
-        return {"status": "ok"}
-
-    def _save_attestation_to_db(self, attestation: Dict, ts_ok: int):
-        """Save attestation to SQLite database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                # FIX: Prevent P2P-synced attestations from downgrading security-
-                # relevant fields set by the local node's attestation flow.
-                # - fingerprint_passed: MAX() preserves any prior pass (RIP-PoA).
-                # - entropy_score: MAX() preserves the highest observed score; a
-                #   malicious peer sending entropy_score=0 cannot erase a legitimate
-                #   high-entropy measurement (anti-double-mining canonical selection).
-                conn.execute("""
-                    INSERT INTO miner_attest_recent
-                        (miner, ts_ok, device_family, device_arch, entropy_score)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(miner) DO UPDATE SET
-                        ts_ok = excluded.ts_ok,
-                        device_family = excluded.device_family,
-                        device_arch = excluded.device_arch,
-                        entropy_score = MAX(
-                            COALESCE(miner_attest_recent.entropy_score, 0),
-                            excluded.entropy_score),
-                        fingerprint_passed = COALESCE(
-                            MAX(COALESCE(miner_attest_recent.fingerprint_passed, 0),
-                                COALESCE(excluded.fingerprint_passed, miner_attest_recent.fingerprint_passed)),
-                            miner_attest_recent.fingerprint_passed)
-                """, (
-                    attestation.get("miner"),
-                    ts_ok,
-                    attestation.get("device_family", "unknown"),
-                    attestation.get("device_arch", "unknown"),
-                    attestation.get("entropy_score", 0)
-                ))
-                conn.commit()
-        except Exception as e:
-            logger.error(f"Failed to save attestation: {e}")
+        return {"status": "ok", "persisted": False}
 
     def _handle_inv_epoch(self, msg: GossipMessage) -> Dict:
         """Handle epoch settlement inventory"""
@@ -1466,20 +2139,32 @@ class GossipLayer:
                     remote_attest = LWWRegister.from_dict(raw)
                     # Drop any entries with future-dated ts_ok beyond skew tolerance
                     filtered = LWWRegister()
+                    # Rejections are counted and logged ONCE per sync. A full
+                    # state snapshot carries every miner the peer knows, and
+                    # all but the sender's own key are foreign by design
+                    # (#2867 H2), so a per-entry warning wrote one line per
+                    # miner per sync: ~10 GB/day of syslog on node 2 (2026-09-28).
+                    future_keys, foreign_keys = [], []
                     for key, (ts, value) in remote_attest.data.items():
                         if ts > now + MAX_FUTURE_SKEW_S:
-                            logger.warning(
-                                f"State from {sender}: rejecting future-dated "
-                                f"attestation {key[:16]} (ts={ts}, now={now})"
-                            )
+                            future_keys.append(key)
                             continue
                         if key != sender:
-                            logger.warning(
-                                f"State from {sender}: rejecting attestation "
-                                f"for foreign miner namespace {key[:16]}"
-                            )
+                            foreign_keys.append(key)
                             continue
                         filtered.set(key, value, ts)
+                    if future_keys:
+                        logger.warning(
+                            f"State from {sender}: rejected {len(future_keys)} "
+                            f"future-dated attestation(s) (now={now}), e.g. "
+                            f"{', '.join(k[:16] for k in future_keys[:3])}"
+                        )
+                    if foreign_keys:
+                        logger.debug(
+                            f"State from {sender}: skipped {len(foreign_keys)} "
+                            f"attestation(s) outside the sender namespace, e.g. "
+                            f"{', '.join(k[:16] for k in foreign_keys[:3])}"
+                        )
                     self.attestation_crdt.merge(filtered)
                 except Exception as e:
                     logger.warning(f"State from {sender}: attestation merge failed: {e}")
@@ -1541,10 +2226,12 @@ class GossipLayer:
             "requester": self.node_id
         })
         try:
+            url = f"{peer_url}/p2p/gossip"
+            body = _gossip_body(msg)
             resp = requests.post(
-                f"{peer_url}/p2p/gossip",
-                json=msg.to_dict(),
-                headers={"X-P2P-Key": P2P_SECRET},
+                url,
+                data=body,
+                headers=_gossip_post_headers(url, body),
                 timeout=30,
                 verify=TLS_VERIFY
             )
@@ -1686,7 +2373,7 @@ class RustChainP2PNode:
         self.gossip = GossipLayer(node_id, peers, db_path)
         self.consensus = EpochConsensus(
             node_id,
-            list(peers.keys()) + [node_id],
+            list(self.peers.keys()) + [node_id],
             self.gossip
         )
 
@@ -1708,7 +2395,7 @@ class RustChainP2PNode:
     def _sync_loop(self):
         """Periodic sync with peers"""
         while self.running:
-            for peer_id, peer_url in self.peers.items():
+            for peer_id, peer_url in list(self.peers.items()):
                 try:
                     self.gossip.request_full_sync(peer_url)
                 except Exception as e:
@@ -1760,10 +2447,30 @@ class RustChainP2PNode:
         """Broadcast this node's reachable URL when NAT traversal found one."""
         if not self.advertised_url:
             return
+        # One switch for the feature. A node that refuses announcements does
+        # not send its own: upgraded peers would only answer announce_disabled,
+        # and not sending keeps "announcements are off" true in both directions.
+        if not P2P_ACCEPT_ANNOUNCE:
+            logger.info(
+                "Not announcing %s: peer announcements are off "
+                "(set RC_P2P_ACCEPT_ANNOUNCE=1 on this node and its peers to use them)",
+                self.advertised_url,
+            )
+            return
+
+        # Send exactly what receivers accept: one peer (this node), a URL that
+        # passes the same validation the receiving handler applies.
+        advertised_url = GossipLayer._valid_peer_url(self.advertised_url)
+        if advertised_url is None:
+            logger.warning(
+                "Not announcing this node: advertised URL is not an acceptable "
+                "peer URL (need http(s)://host[:port], no credentials, not loopback)"
+            )
+            return
 
         msg = self.gossip.create_message(MessageType.PEER_ANNOUNCE, {
             "node_id": self.node_id,
-            "url": self.advertised_url,
+            "url": advertised_url,
         })
         self.gossip.broadcast(msg)
 
@@ -1815,27 +2522,90 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
                     del _gossip_rate[ip]
             return True
 
+    _nonce_store = P2PNonceStore(getattr(p2p_node, "db_path", None))
+    _legacy_warned: Dict[str, float] = {}
+    _legacy_warned_lock = Lock()
+
+    def _peer_ip() -> str:
+        # For log attribution only. Behind nginx remote_addr is 127.0.0.1, so
+        # name the forwarded client too (spoofable, hence never used for auth).
+        ip = request.remote_addr or "unknown"
+        fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return f"{ip} (fwd {fwd})" if fwd and fwd != ip else ip
+
+    def _warn_legacy_key(peer_ip: str):
+        now = time.monotonic()
+        with _legacy_warned_lock:
+            last = _legacy_warned.get(peer_ip)
+            if last is not None and now - last < P2P_LEGACY_WARN_INTERVAL_S:
+                return
+            if len(_legacy_warned) > 10_000:
+                _legacy_warned.clear()
+            _legacy_warned[peer_ip] = now
+        logger.warning(
+            f"DEPRECATED: peer {peer_ip} authenticated with the raw X-P2P-Key "
+            "header (shared secret sent in the clear). Upgrade that peer to "
+            "X-P2P-Sig request signing; set RC_P2P_ACCEPT_LEGACY_KEY=0 once "
+            "all peers are upgraded."
+        )
+
     def _require_p2p_read_auth():
-        """Require the shared P2P secret for sensitive read-only sync endpoints."""
+        """Require P2P transport auth on the fleet-only /p2p/* endpoints.
+
+        Accepts the signed X-P2P-Sig/Ts/Nonce headers. During the rollout
+        window (RC_P2P_ACCEPT_LEGACY_KEY=1, the default) it also accepts the
+        legacy raw X-P2P-Key header. See "P2P TRANSPORT AUTHENTICATION".
+        """
+        peer_ip = _peer_ip()
+        reason = "missing_signature"
+        if request.headers.get("X-P2P-Sig"):
+            path = request.path
+            if request.query_string:
+                path = f"{path}?{request.query_string.decode('latin-1')}"
+            ok, reason = verify_p2p_request_auth(
+                request.method, path, request.get_data(cache=True),
+                request.host, request.headers, _nonce_store,
+            )
+            if ok:
+                return None
+
         provided = request.headers.get("X-P2P-Key", "")
-        if not provided or not hmac.compare_digest(provided, P2P_SECRET):
-            return jsonify({
-                "error": "unauthorized",
-                "message": "valid X-P2P-Key required",
-                # Onboarding: external operators kept hitting this with a
-                # self-generated secret. The header must carry the SAME
-                # RC_P2P_SECRET as this node, which is fleet-only.
-                "hint": ("/p2p/* is the authenticated fleet mesh: X-P2P-Key must equal "
-                         "this node's RC_P2P_SECRET, which is issued privately to "
-                         "settlement-node operators. Sync nodes do not need it; use the "
-                         "public endpoints (/health, /epoch, /api/miners, /wallet/balance)."),
-            }), 401
-        return None
+        # Compare bytes: str compare_digest raises TypeError on non-ASCII input.
+        if provided and p2p_accept_legacy_key() and hmac.compare_digest(
+                provided.encode("utf-8"), P2P_SECRET.encode("utf-8")):
+            if reason != "missing_signature":
+                logger.warning(f"P2P request signature from {peer_ip} failed "
+                               f"({reason}); accepted via legacy X-P2P-Key")
+            _warn_legacy_key(peer_ip)
+            return None
+
+        if reason != "missing_signature":
+            logger.warning(f"P2P auth rejected from {peer_ip}: {reason}")
+        return jsonify({
+            "error": "unauthorized",
+            "message": "valid P2P request signature (X-P2P-Sig) required",
+            "reason": reason,
+            # Onboarding: external operators kept hitting this with a
+            # self-generated secret. Requests must be signed with the SAME
+            # RC_P2P_SECRET as this node, which is fleet-only.
+            "hint": ("/p2p/* is the authenticated fleet mesh: requests must be signed "
+                     "with this node's RC_P2P_SECRET, which is issued privately to "
+                     "settlement-node operators. Sync nodes do not need it; use the "
+                     "public endpoints (/health, /epoch, /api/miners, /wallet/balance)."),
+        }), 401
 
     @app.route('/p2p/gossip', methods=['POST'])
     def receive_gossip():
         """Receive and process gossip message"""
-        # Auth: every other P2P endpoint requires X-P2P-Key. The gossip
+        # Size cap first: request auth hashes the body, so read it only once
+        # it is known to be within bounds.
+        if (
+            request.content_length is not None
+            and request.content_length > MAX_GOSSIP_REQUEST_BYTES
+        ):
+            return jsonify({"error": "gossip request too large"}), 413
+
+        # Auth: every other P2P endpoint requires transport auth. The gossip
         # POST feeds CRDT merges, so it needs the same gate.
         auth_error = _require_p2p_read_auth()
         if auth_error:
@@ -1846,12 +2616,6 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
         if not _gossip_rate_check(remote_ip):
             return jsonify({"error": "rate_limited", "limit": f"{GOSSIP_RATE_LIMIT}/{GOSSIP_RATE_WINDOW_S}s"}), 429
 
-        if (
-            request.content_length is not None
-            and request.content_length > MAX_GOSSIP_REQUEST_BYTES
-        ):
-            return jsonify({"error": "gossip request too large"}), 413
-
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "JSON object required"}), 400
@@ -1861,6 +2625,16 @@ def register_p2p_endpoints(app, p2p_node: RustChainP2PNode):
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
         result = p2p_node.handle_gossip(data)
+        # A message whose signature does not verify is an auth failure, not a
+        # successful delivery. Senders only treat status 200 as success
+        # (_send_to_peer logs anything else, request_full_sync ignores it), so
+        # 401 is safe for old and new peers alike.
+        if isinstance(result, dict) and (
+            result.get("status") == "invalid_signature"
+            or (result.get("status") == "error"
+                and result.get("error") in ("invalid_signature", "missing_signature"))
+        ):
+            return jsonify(result), 401
         return jsonify(result)
 
     @app.route('/p2p/state', methods=['GET'])

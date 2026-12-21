@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 RustChain v2 - Integrated Server
 Includes RIP-0005 (Epoch Rewards), RIP-0008 (Withdrawals), RIP-0009 (Finality)
@@ -22,6 +23,20 @@ try:
     from db_helpers import fetch_page
 except ImportError:
     from node.db_helpers import fetch_page
+# SYBIL-GUARD (2026-09-24 incident): new-miner probation. Hard import on
+# purpose, like payout_preflight above: if the module is missing the node must
+# fail loudly at startup rather than silently re-open the welcome-bonus /
+# vintage-weight path the Sybil wave used.
+try:
+    import sybil_guard
+except ImportError:
+    from node import sybil_guard
+# Frozen baseline of historical balance-vs-ledger differences, so
+# /pending/integrity reports only NEW drift. Hard import, like sybil_guard.
+try:
+    import integrity_baseline
+except ImportError:
+    from node import integrity_baseline
 
 # Hardware Binding v2.0 - Anti-Spoof with Entropy Validation
 try:
@@ -62,6 +77,26 @@ APP_VERSION = "2.2.1-rip200"
 APP_START_TS = time.time()
 
 # Rewards system
+def _native_total_balances(db):
+    """Sum of all account balances in uRTC (native copy of rewards.total_balances).
+
+    finalize_epoch() uses total_balances() for the RIP-0004 supply-cap headroom.
+    That is the block-ingest settlement path, so it must not depend on the
+    optional rewards import below: before #8249 the import named a function the
+    module does not define, HAVE_REWARDS was False on every worker start, and
+    any code reaching a bare total_balances() would have raised NameError.
+    Same SQL and same fail-open-to-0 semantics as the module's version.
+    """
+    try:
+        row = db.execute("SELECT COALESCE(SUM(amount_i64),0) FROM balances").fetchone()
+        return int(row[0])
+    except Exception:
+        return 0
+
+
+# Every name imported here must exist in node/rewards_implementation_rip200.py;
+# tests/test_rewards_module_import.py enforces that, so a stale name can never
+# again silently flip HAVE_REWARDS to False.
 try:
     from rewards_implementation_rip200 import (
         settle_epoch_rip200 as settle_epoch, total_balances, UNIT, PER_EPOCH_URTC
@@ -70,6 +105,8 @@ try:
 except Exception as e:
     print(f"WARN: Rewards module not loaded: {e}")
     HAVE_REWARDS = False
+    total_balances = _native_total_balances
+    settle_epoch = None  # /rewards/settle answers 503 instead of NameError
 
 # UTXO Layer (Phase 1 — dual-write alongside account model)
 UTXO_DUAL_WRITE = os.environ.get("UTXO_DUAL_WRITE", "0") == "1"
@@ -163,7 +200,7 @@ except ImportError as e:
 try:
     from warthog_verification import (
         verify_warthog_proof, record_warthog_proof,
-        get_warthog_bonus, init_warthog_tables
+        get_warthog_bonus, init_warthog_tables, effective_warthog_bonus
     )
     HAVE_WARTHOG = True
     print("[INIT] [OK] Warthog dual-mining verification loaded")
@@ -517,6 +554,41 @@ def _attest_metric_is_valid(value):
     return math.isfinite(coerced)
 
 
+# Clock-drift floor: real oscillators show cv well above this (miners report
+# ~0.01-0.2); anything at or below it, including exactly 0, is synthetic.
+CLOCK_DRIFT_MIN_CV = 0.0001
+# Minimum reported timing sample count. Shipped clients use 200 (clock
+# drift) and ~500 (Pico ctrl_port_timing).
+CLOCK_DRIFT_MIN_SAMPLES = 10
+
+
+def _timing_evidence_problem(data):
+    """Judge a timing check's cv/samples. Returns 'cv', 'samples' or None.
+
+    cv must be a finite number >= CLOCK_DRIFT_MIN_CV: zero is perfectly
+    uniform timing (the strongest emulator signal), and a missing, null,
+    non-numeric or non-finite cv is no measurement at all. `samples` is
+    optional because older clients omit it, but when sent it must be a whole
+    number >= CLOCK_DRIFT_MIN_SAMPLES.
+    """
+    if not isinstance(data, dict):
+        return "cv"
+    cv = _attest_metric_float(data.get("cv"), default=None)
+    if cv is None or not cv >= CLOCK_DRIFT_MIN_CV:
+        return "cv"
+    if "samples" in data:
+        n = _attest_metric_float(data.get("samples"), default=None)
+        if n is None or n != int(n) or n < CLOCK_DRIFT_MIN_SAMPLES:
+            return "samples"
+    return None
+
+
+def _positive_finite_number(value) -> bool:
+    """True for a finite number > 0 (numeric strings allowed, bools not)."""
+    n = _attest_metric_float(value, default=None)
+    return n is not None and n > 0
+
+
 FINGERPRINT_METRIC_PATHS = (
     ("clock_drift", "cv"),
     ("clock_drift", "samples"),
@@ -809,13 +881,17 @@ def attest_validate_challenge(conn, nonce: str, now_ts: Optional[int] = None,
         return False, "nonce_identity_mismatch", None
 
     deleted = conn.execute(
-        "DELETE FROM nonces WHERE nonce = ? AND expires_at = ?",
-        (nonce, expires_at),
+        "DELETE FROM nonces WHERE nonce = ? AND expires_at >= ? "
+        "AND (bound_miner IS NULL OR TRIM(bound_miner) = '' OR TRIM(bound_miner) = ?)",
+        (nonce, now_ts, (required_miner or "").strip()),
     ).rowcount
     conn.commit()
     if deleted != 1:
         return False, "challenge_invalid", None
     return True, None, expires_at
+
+
+_ATTEST_NONCE_LOCK = Lock()
 
 
 def attest_validate_and_store_nonce(
@@ -824,34 +900,41 @@ def attest_validate_and_store_nonce(
     nonce: str,
     now_ts: Optional[int] = None,
 ):
-    """Require a live server-issued challenge and persist accepted attestation nonces."""
+    """Require a live server-issued challenge and atomically persist accepted attestation nonces."""
     now_ts = int(time.time()) if now_ts is None else int(now_ts)
     nonce = _attest_text(nonce)
     miner = _attest_valid_miner(miner) or _attest_text(miner) or ""
     if nonce is None:
         return False, "missing_nonce", None
 
-    attest_cleanup_expired(conn, now_ts=now_ts)
-    replay_row = conn.execute(
-        "SELECT 1 FROM used_nonces WHERE nonce = ?",
-        (nonce,),
-    ).fetchone()
-    if replay_row:
-        return False, "nonce_replay", None
+    with _ATTEST_NONCE_LOCK:
+        attest_cleanup_expired(conn, now_ts=now_ts)
+        replay_row = conn.execute(
+            "SELECT 1 FROM used_nonces WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if replay_row:
+            return False, "nonce_replay", None
 
-    ok, err, challenge_expires_at = attest_validate_challenge(
-        conn, nonce, now_ts=now_ts, required_miner=(miner or None)
-    )
-    if not ok:
-        return False, err, None
+        ok, err, challenge_expires_at = attest_validate_challenge(
+            conn, nonce, now_ts=now_ts, required_miner=(miner or None)
+        )
+        if not ok:
+            return False, err, None
 
-    expires_at = int(challenge_expires_at)
-    conn.execute(
-        "INSERT INTO used_nonces (nonce, miner_id, first_seen, expires_at) VALUES (?, ?, ?, ?)",
-        (nonce, miner, now_ts, expires_at),
-    )
-    conn.commit()
-    return True, None, expires_at
+        expires_at = int(challenge_expires_at)
+        try:
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO used_nonces (nonce, miner_id, first_seen, expires_at) VALUES (?, ?, ?, ?)",
+                (nonce, miner, now_ts, expires_at),
+            ).rowcount
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return False, "nonce_replay", None
+        if inserted != 1:
+            return False, "nonce_replay", None
+        return True, None, expires_at
 
 # Register Hall of Rust blueprint (tables initialized after DB_PATH is set)
 try:
@@ -987,9 +1070,14 @@ SECURITY_HEADERS = {
 def _after(resp):
     try:
         dur = time.time() - getattr(g, "_ts", time.time())
+        # Routine successes are DEBUG: at INFO, every 2xx/3xx request put a JSON
+        # line in syslog via journald (~140k lines/day on node1, 2026-10-07).
+        # Errors (4xx/5xx) stay at INFO. RC_LOG_ALL_REQUESTS=1 restores the old
+        # behaviour (every request at INFO).
+        noisy = resp.status_code < 400 and os.environ.get("RC_LOG_ALL_REQUESTS") != "1"
         rec = {
             "ts": int(time.time()),
-            "lvl": "INFO",
+            "lvl": "DEBUG" if noisy else "INFO",
             "req_id": getattr(g, "request_id", "-"),
             "method": request.method,
             "path": request.path,
@@ -997,7 +1085,11 @@ def _after(resp):
             "ip": get_client_ip(),
             "dur_ms": int(dur * 1000),
         }
-        app.logger.info(json.dumps(rec, separators=(",", ":")))
+        line = json.dumps(rec, separators=(",", ":"))
+        if noisy:
+            app.logger.debug(line)
+        else:
+            app.logger.info(line)
     except Exception:
         pass
     resp.headers["X-Request-Id"] = getattr(g, "request_id", "-")
@@ -1452,6 +1544,9 @@ TOTAL_SUPPLY_RTC = 8_388_608  # Exactly 2**23 — pure binary, immutable
 TOTAL_SUPPLY_URTC = int(TOTAL_SUPPLY_RTC * 1_000_000)  # 8,388,608,000,000 uRTC
 ACCOUNT_UNIT = 1_000_000  # balances.amount_i64 uses micro-RTC.
 UTXO_UNIT = 100_000_000   # UTXO values use nano-RTC.
+# finalize_epoch derives UTXO reward values as amount_i64 * (UTXO_UNIT // ACCOUNT_UNIT);
+# that is exact only while the ratio is an integer.
+assert UTXO_UNIT % ACCOUNT_UNIT == 0, "UTXO_UNIT must be an integer multiple of ACCOUNT_UNIT"
 # UNIT is the micro-RTC account unit. Several balance/ledger endpoints reference
 # bare `UNIT`; it was historically imported from rewards_implementation_rip200,
 # but that import is best-effort (HAVE_REWARDS) and is skipped when the rewards
@@ -1600,24 +1695,10 @@ if HAVE_BRIDGE:
     except Exception as e:
         print(f"[RIP-0305 Track C] Failed to register bridge endpoints: {e}")
 
-# Canonical /api/v1/* read API — binds the explorer/client read paths that
-# previously fell through to nginx 404 (#7251/#7252/#7297-#7307).
-try:
-    from api_v1 import register_api_v1
-    register_api_v1(
-        app,
-        db_path=DB_PATH,
-        current_slot=current_slot,
-        slot_to_epoch=slot_to_epoch,
-        app_version=APP_VERSION,
-        app_start_ts=APP_START_TS,
-        per_epoch_rtc=PER_EPOCH_RTC,
-        epoch_slots=EPOCH_SLOTS,
-        total_supply_rtc=TOTAL_SUPPLY_RTC,
-    )
-    print("[api/v1] Canonical read API registered")
-except Exception as e:
-    print(f"[api/v1] Failed to register canonical read API: {e}")
+# NOTE: the canonical /api/v1/* read API is registered further down, directly
+# after current_slot()/slot_to_epoch() are defined. Registering it here raised
+# NameError (those helpers are defined ~3800 lines later), the except swallowed
+# it, and every /api/v1/* path 404'd in production.
 
 # RIP-302 Agent Economy endpoints used by the explorer dashboard
 try:
@@ -2233,6 +2314,12 @@ def init_db():
     # legacy payload hashes are versioned consistently across startup paths.
     init_beacon_table(DB_PATH)
 
+    # SYBIL-GUARD: create + verify probation/escrow tables ONCE at startup.
+    # Request and settlement paths never run DDL. An incompatible existing
+    # table raises SchemaError here, so the worker fails to boot loudly
+    # instead of running with a guard that cannot read its own state.
+    sybil_guard.init_schema(DB_PATH)
+
     # Initialize UTXO tables (Phase 1 — tables created even if dual-write is off)
     if HAVE_UTXO:
         try:
@@ -2572,10 +2659,21 @@ def _micro_native_evidence_count(fingerprint) -> int:
     """Count device-native measurement fields on a flat micro payload."""
     if not isinstance(fingerprint, dict):
         return 0
-    return sum(
-        1 for f in FLAT_MICRO_EVIDENCE_FIELDS
-        if fingerprint.get(f) not in (None, "", [], {})
-    )
+    # Only real measurements count. A 0, False, negative or NaN value is not
+    # evidence of anything, and a payload of two zeros used to pass as
+    # micro_native_evidence:2. Booleans (has_cpuid, aux_ram) are capability
+    # flags the client asserts, not measurements, so they never count; the
+    # honest Apple II (cycle_count, ram_kb) and 386 (ram_kb, clock_ticks,
+    # hw_fingerprint) still reach two without them.
+    count = 0
+    for f in FLAT_MICRO_EVIDENCE_FIELDS:
+        value = fingerprint.get(f)
+        if f == "hw_fingerprint":
+            if isinstance(value, str) and value.strip():
+                count += 1
+        elif _positive_finite_number(value):
+            count += 1
+    return count
 
 
 def _fingerprint_check_passed(check_entry) -> bool:
@@ -2772,6 +2870,18 @@ def resolve_enroll_weight_device(conn, miner_pk: str, data: dict) -> tuple:
     the request body only when no stored verified device exists (legacy /
     pre-migration rows), mirroring the resolve_enroll_fingerprint fallback so
     deployed miners are not regressed. Robust to a missing row/column.
+
+    SECURITY (#16271): ``miner_attest_recent`` carries the GENERAL classifier
+    identity (requirement 4 of the vintage anti-spoof bounty), not a reward-
+    vouched tier — the #8022 corroboration clamp in _derive_enroll_weight_device
+    only runs inside the attestation handler's auto-enroll. An x86-vintage tier
+    read back here therefore has no corroborated evidence in THIS call and must
+    fall to the neutral x86 rate. No honest miner loses a tier it already earns:
+    an attestation that passes validation auto-enrolls the current epoch first
+    (INSERT OR IGNORE, first enrollment wins) with the corroborated reward tier,
+    so this endpoint only ever decides epochs where the miner has not attested
+    since its last stored identity. The unsigned request-body fallback is clamped
+    for the same reason: a bare ``x86``/``486`` claim with no evidence at all.
     """
     try:
         row = conn.execute(
@@ -2779,13 +2889,33 @@ def resolve_enroll_weight_device(conn, miner_pk: str, data: dict) -> tuple:
             (miner_pk,),
         ).fetchone()
         if row and row[0]:
-            return str(row[0]), str(row[1] or "default")
+            fam, arc = str(row[0]), str(row[1] or "default")
+            if _enroll_x86_vintage_is_uncorroborated(fam, arc):
+                return "x86", "default"
+            return fam, arc
     except sqlite3.Error:
         pass
     device = data.get("device")
     if not isinstance(device, dict):
         device = {}
-    return str(device.get("family", "x86")), str(device.get("arch", "default"))
+    fam = str(device.get("family", "x86"))
+    arc = str(device.get("arch", "default"))
+    if _enroll_x86_vintage_is_uncorroborated(fam, arc):
+        return "x86", "default"
+    return fam, arc
+
+
+def _enroll_x86_vintage_is_uncorroborated(family: str, arch: str) -> bool:
+    """True when an x86-vintage reward tier reaches /epoch/enroll uncorroborated.
+
+    Single test shared by both resolve_enroll_weight_device branches (stored
+    verified device and unsigned body fallback) so neither can drift apart from
+    the _derive_enroll_weight_device gate that guards the attestation path.
+    """
+    return (
+        str(family or "").strip().lower() in ("x86", "x86_64")
+        and str(arch or "").strip().lower() in _X86_VINTAGE_REWARD_ARCHES
+    )
 
 
 def _claimed_family_and_arch(device: dict) -> tuple:
@@ -2903,12 +3033,26 @@ def _has_powerpc_cache_profile(fingerprint: dict) -> bool:
     if _is_powerpc_arch_label(simd_arch):
         return True
 
-    l2_l1_ratio = float(cache_data.get("l2_l1_ratio", 0.0) or 0.0)
-    l3_l2_ratio = float(cache_data.get("l3_l2_ratio", 0.0) or 0.0)
-    hierarchy_ratio = float(cache_data.get("hierarchy_ratio", 0.0) or 0.0)
-    if hierarchy_ratio >= 1.2:
+    # Parse without trusting the client: a non-numeric value used to raise
+    # out of float(), and Infinity satisfied every >= threshold. Anything that
+    # is not a finite positive number is treated as no ratio at all.
+    def _ratio(key):
+        value = cache_data.get(key)
+        return float(value) if _positive_finite_number(value) else None
+
+    l2_l1_ratio = _ratio("l2_l1_ratio")
+    hierarchy_ratio = _ratio("hierarchy_ratio")
+    raw_l3_l2 = cache_data.get("l3_l2_ratio")
+    l3_l2_ratio = _ratio("l3_l2_ratio")
+    # Absent / null / 0 means "no L3" (the G5 case below). Negative,
+    # non-finite or non-numeric is a malformed report, not a missing level.
+    l3_absent = raw_l3_l2 in (None, "") or (
+        l3_l2_ratio is None
+        and _attest_metric_float(raw_l3_l2, default=None) == 0.0
+    )
+    if hierarchy_ratio is not None and hierarchy_ratio >= 1.2:
         return True
-    if l2_l1_ratio >= 1.05:
+    if l2_l1_ratio is not None and l2_l1_ratio >= 1.05:
         # A PowerPC 970/970FX (Power Mac G5) has L1 and L2 and NO L3 AT ALL, so
         # l3_l2_ratio is absent or zero on genuine silicon. Requiring it
         # rejected every real G5 with "lacks PowerPC cache profile" — the
@@ -2921,7 +3065,7 @@ def _has_powerpc_cache_profile(fingerprint: dict) -> bool:
         # strong proof of PowerPC and the cache profile is corroboration. A
         # forger must already have produced convincing PowerPC SIMD evidence
         # to reach here, and a two-level hierarchy alone was never the barrier.
-        if l3_l2_ratio >= 1.05 or l3_l2_ratio <= 0.0:
+        if l3_absent or (l3_l2_ratio is not None and l3_l2_ratio >= 1.05):
             return True
     return False
 
@@ -3977,7 +4121,66 @@ def _update_account_balance(conn: sqlite3.Connection, miner: str, delta_i64: int
         )
 
 
+def _sync_welcome_bonus_utxo_mirror(conn, miner, bonus_i64, epoch, now):
+    """Move the welcome bonus on the UTXO side too, not just in the account model.
+
+    Ported verbatim in behaviour from Scottcjn/Rustchain PR #8491 (open, not
+    merged as of 2026-09-24). The bonus debits WELCOME_BONUS_SOURCE and credits
+    the miner directly in ``balances``; it is not a pending transfer, so it never
+    reached ``_settle_account_transfer_in_utxo`` the way /pending/confirm does.
+    Under dual-write that left the payer's mirrored boxes untouched while its
+    balance dropped (mirror > balance, the bounty #2819 double-spend condition).
+    Node1 2026-09-20: founder_community excess == exactly 0.5 RTC; the
+    2026-09-24 Sybil wave widened it by ~60 RTC and /pending/confirm has failed
+    its mirror_exceeds_balance check since.
+
+    Reuses the transfer-confirm reconciler (consumes only mirror boxes,
+    tolerates a non-migrated payer, asserts mirror <= balance afterwards). The
+    tx id is derived from (miner, epoch) so a replay reconciles onto the same
+    boxes. Failure RAISES (round-2 review): _write_welcome_bonus runs this
+    inside a SAVEPOINT together with the account debit/credit and the ledger
+    marker, so a mirror failure rolls the whole bonus back and it stays
+    unpaid and retryable. Swallowing it would commit an account-only credit
+    and the paid marker, recreating mirror drift permanently.
+
+    Deploy precondition: while founder_community's mirror already exceeds its
+    balance (~61.5 RTC on node1, 2026-09-24), the reconciler's invariant check
+    raises mirror_exceeds_balance on EVERY bonus, so graduation bonuses fail
+    (cleanly, retryably) until an operator repairs that gap.
+    """
+    if not HAVE_UTXO or bonus_i64 <= 0:
+        return
+    tx_hash = hashlib.sha256(
+        f"welcome_bonus:{miner}:{int(epoch)}".encode()
+    ).hexdigest()[:32]
+    _settle_account_transfer_in_utxo(
+        conn, WELCOME_BONUS_SOURCE, miner, int(bonus_i64), int(epoch), tx_hash, int(now)
+    )
+
+
 def _write_welcome_bonus(
+    conn: sqlite3.Connection,
+    miner: str,
+    bonus_i64: int,
+    ledger_cols: set,
+    balance_cols: set,
+):
+    """Pay the bonus atomically: account debit + credit + ledger marker + UTXO
+    mirror move all happen inside one SAVEPOINT. Any failure (including the
+    mirror invariant) rolls back every write of this bonus and re-raises, so
+    nothing half-applied can be committed by the caller and the bonus stays
+    retryable (no paid marker is left behind)."""
+    conn.execute("SAVEPOINT welcome_bonus")
+    try:
+        _write_welcome_bonus_unguarded(conn, miner, bonus_i64, ledger_cols, balance_cols)
+        conn.execute("RELEASE welcome_bonus")
+    except Exception:
+        conn.execute("ROLLBACK TO welcome_bonus")
+        conn.execute("RELEASE welcome_bonus")
+        raise
+
+
+def _write_welcome_bonus_unguarded(
     conn: sqlite3.Connection,
     miner: str,
     bonus_i64: int,
@@ -4003,6 +4206,7 @@ def _write_welcome_bonus(
             "INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason) VALUES (?, ?, ?, ?, ?)",
             (now, epoch, miner, bonus_i64, reason),
         )
+        _sync_welcome_bonus_utxo_mirror(conn, miner, bonus_i64, epoch, now)
         return
 
     if {"from_miner", "to_miner", "memo"}.issubset(ledger_cols):
@@ -4022,6 +4226,7 @@ def _write_welcome_bonus(
             "INSERT INTO ledger (from_miner, to_miner, amount_i64, memo, ts) VALUES (?, ?, ?, ?, ?)",
             (WELCOME_BONUS_SOURCE, miner, bonus_i64, reason, now),
         )
+        _sync_welcome_bonus_utxo_mirror(conn, miner, bonus_i64, _welcome_bonus_epoch(), now)
         return
 
     raise RuntimeError("unsupported welcome bonus balance/ledger schema")
@@ -4063,43 +4268,72 @@ def _welcome_bonus_source_balance_i64(conn: sqlite3.Connection) -> Optional[int]
     return int(row[0])
 
 
-def _check_welcome_bonus(miner: str):
-    """Award welcome bonus on first-ever attestation. Funded from founder_community.
+def _check_welcome_bonus(miner: str, probation_status: dict = None):
+    """Award the one-time welcome bonus. Funded from founder_community.
 
-    Callers must only invoke this for attestations that PASSED the hardware
-    fingerprint (see the /attest/submit call site). The payer itself refuses to
-    drive WELCOME_BONUS_SOURCE negative and takes the write lock up front so two
-    concurrent first attests cannot both pass the already-paid check.
+    SYBIL-GUARD: the bonus used to be paid on the very first attestation, which
+    made "one fabricated POST = 0.5 RTC" the cheapest reward on the chain (the
+    2026-09-24 wave took 60 RTC across 120 wallets). Now:
+
+      * new miners are paid when they EXIT probation (state == trusted), which
+        already enforces the per-/32 admission and per-/24 + global exit caps;
+      * grandfathered miners keep the legacy first-attestation rule unchanged
+        (in practice all are long past it, so none are paid);
+      * a missing/unknown status or a needs_review flag fails closed.
+
+    The paid-check and the write run under one BEGIN IMMEDIATE so two gunicorn
+    workers cannot both pay the same miner. Returns True iff a bonus was paid.
     """
+    if not isinstance(probation_status, dict):
+        print(f"[WELCOME] {miner}: no probation status -- bonus withheld (fail closed)")
+        return False
+    state = probation_status.get("state")
+    if state not in (sybil_guard.STATE_TRUSTED, sybil_guard.STATE_GRANDFATHERED):
+        return False
+    if sybil_guard.needs_review(probation_status):
+        return False
     try:
-        with closing(sqlite3.connect(DB_PATH)) as conn:
+        with closing(sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # Check if this miner has ever attested before
-            history_count = conn.execute(
-                "SELECT COUNT(*) FROM miner_attest_history WHERE miner = ?", (miner,)
-            ).fetchone()[0]
-
-            if history_count <= 1:  # First attestation (just recorded)
+            try:
+                # Round 3: re-authorise under the write lock from the PERSISTED
+                # probation row + CURRENT cohort membership. A hold or cohort
+                # insert committed after this attestation's observation (another
+                # worker, an operator) is seen here. Undeterminable -> withhold
+                # (retryable), never pay.
+                _eligible, _pstate, _why = sybil_guard.bonus_eligibility_in_txn(conn, miner)
+                if not _eligible:
+                    conn.execute("ROLLBACK")
+                    print(f"[WELCOME] {miner}: bonus withheld at payment time ({_why})")
+                    return False
+                state = _pstate
+                if state == sybil_guard.STATE_GRANDFATHERED:
+                    history_count = conn.execute(
+                        "SELECT COUNT(*) FROM miner_attest_history WHERE miner = ?", (miner,)
+                    ).fetchone()[0]
+                    if history_count > 1:  # legacy rule: first attestation only
+                        conn.execute("ROLLBACK")
+                        return False
                 ledger_cols = _table_columns(conn, "ledger")
                 balance_cols = _table_columns(conn, "balances")
-                # Check if welcome bonus already paid
-                already_paid = _welcome_bonus_already_paid(conn, miner, ledger_cols)
-
-                if not already_paid:
-                    bonus_i64 = int(WELCOME_BONUS_RTC * 1_000_000)
-                    source_balance = _welcome_bonus_source_balance_i64(conn)
-                    if source_balance is None or source_balance < bonus_i64:
-                        print(f"[WELCOME] SKIPPED for {miner}: {WELCOME_BONUS_SOURCE} "
-                              f"balance {source_balance} < {bonus_i64} uRTC")
-                        conn.rollback()
-                        return
-                    _write_welcome_bonus(conn, miner, bonus_i64, ledger_cols, balance_cols)
-                    conn.commit()
-                    print(f"[WELCOME] {miner} received {WELCOME_BONUS_RTC} RTC welcome bonus!")
-                    return
-            conn.rollback()
+                if _welcome_bonus_already_paid(conn, miner, ledger_cols):
+                    conn.execute("ROLLBACK")
+                    return False
+                bonus_i64 = int(WELCOME_BONUS_RTC * 1_000_000)
+                _write_welcome_bonus(conn, miner, bonus_i64, ledger_cols, balance_cols)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        print(f"[WELCOME] {miner} received {WELCOME_BONUS_RTC} RTC welcome bonus (state={state})")
+        return True
     except Exception as e:
-        print(f"[WELCOME] Error for {miner}: {e}")
+        # Nothing was committed (savepoint + transaction rolled back), so the
+        # bonus is still unpaid and will be retried on the next attestation.
+        logging.critical(
+            "[WELCOME] bonus NOT paid for %s (rolled back, will retry): %s", miner, e)
+        print(f"[WELCOME] Error for {miner}: {e} -- NOT paid, retryable")
+        return False
 
 
 def _get_streak_bonus(miner: str) -> float:
@@ -4293,19 +4527,57 @@ def extract_temporal_profile(fingerprint: dict) -> dict:
     int_avg = _attest_metric_float(jitter.get("int_avg_ns", 0.0))
     int_stdev = _attest_metric_float(jitter.get("int_stdev", 0.0))
     jitter_cv = jitter.get("cv", jitter.get("stddev_ns"))
+    jitter_sent = jitter_cv
     if jitter_cv is None:
         jitter_cv = (int_stdev / int_avg) if int_avg > 0 else 0.0
+        # Classify the derived ratio by its inputs. A bad int_avg_ns, or a
+        # negative / non-finite int_stdev, is a bad measurement. A zero stdev
+        # on a valid average is "unmeasured" like any other zero (coarse
+        # timers can quantise it to 0).
+        raw_avg = jitter.get("int_avg_ns")
+        raw_sd = jitter.get("int_stdev")
+        if raw_avg not in (None, "") and not _positive_finite_number(raw_avg):
+            jitter_sent = raw_avg
+        elif raw_sd not in (None, ""):
+            sd = _attest_metric_float(raw_sd, default=None)
+            jitter_sent = raw_sd if (sd is None or sd <= 0) else jitter_cv
 
-    return {
-        "clock_drift_cv": _attest_metric_float(clock.get("cv", 0.0)),
-        "thermal_variance": _attest_metric_float(
-            thermal.get("drift_ratio", thermal.get("variance", 0.0))
-        ),
-        "jitter_cv": _attest_metric_float(jitter_cv),
-        "cache_hierarchy_ratio": _attest_metric_float(
-            cache.get("l2_l1_ratio", cache.get("hierarchy_ratio", 0.0))
-        ),
+    sent = {
+        "clock_drift_cv": clock.get("cv"),
+        "thermal_variance": thermal.get("drift_ratio", thermal.get("variance")),
+        "jitter_cv": jitter_sent,
+        "cache_hierarchy_ratio": cache.get("l2_l1_ratio", cache.get("hierarchy_ratio")),
     }
+    profile = {
+        "clock_drift_cv": _attest_metric_float(sent["clock_drift_cv"]),
+        "thermal_variance": _attest_metric_float(sent["thermal_variance"]),
+        "jitter_cv": _attest_metric_float(jitter_cv),
+        "cache_hierarchy_ratio": _attest_metric_float(sent["cache_hierarchy_ratio"]),
+    }
+    # The stored values above collapse "not sent", "sent as 0" and "sent as
+    # NaN / negative / garbage" into 0.0, so validate_temporal_consistency
+    # could not tell them apart. Record the last two explicitly:
+    #   invalid_metrics  NaN, inf, negative, non-numeric: no real producer
+    #                    emits these, so they count against the miner.
+    #   zero_metrics     an explicit 0. The shipped producers use 0 as their
+    #                    own "could not compute" value and lab G4/G5 clients
+    #                    send it today, so it is surfaced, not penalised.
+    # A metric never sent appears in neither list. Keys are only present when
+    # non-empty, so a fully measured honest profile is unchanged.
+    invalid, zero = [], []
+    for metric, raw in sorted(sent.items()):
+        if raw in (None, ""):
+            continue
+        n = _attest_metric_float(raw, default=None)
+        if n is None or n < 0:
+            invalid.append(metric)
+        elif n == 0:
+            zero.append(metric)
+    if invalid:
+        profile["invalid_metrics"] = invalid
+    if zero:
+        profile["zero_metrics"] = zero
+    return profile
 
 
 def append_fingerprint_snapshot(conn, miner: str, fingerprint: dict, now: int) -> list:
@@ -4583,8 +4855,12 @@ def verify_measurement_binding(nonce: str, binding, expected_rate_ns=None,
 
     try:
         duration_ns = float(binding.get("duration_ns"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"state": "malformed", "ok": False, "reason": "duration_not_numeric"}
+    # SYBIL-GUARD: NaN compares False with everything and inf divides to inf,
+    # so both used to come back "bound".
+    if not math.isfinite(duration_ns):
+        return {"state": "malformed", "ok": False, "reason": "duration_not_finite"}
     if duration_ns <= 0:
         return {"state": "malformed", "ok": False, "reason": "duration_not_positive"}
 
@@ -4599,7 +4875,9 @@ def verify_measurement_binding(nonce: str, binding, expected_rate_ns=None,
     if expected_rate_ns:
         try:
             expected = float(expected_rate_ns)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            expected = 0.0
+        if not math.isfinite(expected):
             expected = 0.0
         if expected > 0:
             ratio = rate_ns / expected
@@ -4622,7 +4900,12 @@ def verify_measurement_binding(nonce: str, binding, expected_rate_ns=None,
 TEMPORAL_UNVERIFIED_BONUS_FRACTION = 0.5
 
 
-def apply_temporal_consistency_to_weight(hw_weight: float, temporal_review: dict) -> float:
+_NO_PROBATION = object()
+
+
+def apply_temporal_consistency_to_weight(
+    hw_weight: float, temporal_review: dict, probation_status=_NO_PROBATION,
+) -> float:
     """Gate the ANTIQUITY BONUS on the miner's consistency with its own history.
 
     Antiquity multipliers above 1.0 are the only thing worth forging on this
@@ -4646,7 +4929,19 @@ def apply_temporal_consistency_to_weight(hw_weight: float, temporal_review: dict
     reward is for staying consistent, which a farm cannot mass-produce, because
     each identity must be self-consistent AND independent of the others at the
     same time. See finding-contributor-tenure-multiplier-rejected.
+
+    SYBIL-GUARD (2026-09-24): the self-history check cannot judge a miner that
+    HAS no history, and "insufficient_history" still paid half the premium (a
+    fabricated G4 enrolled at 1.75x on its first POST). When the caller passes
+    `probation_status`, the temporal-adjusted weight is run through
+    sybil_guard.enrollment_weight: probation -> capped at PROBATION_WEIGHT_CAP
+    (1.0, the floor this function already guarantees), needs_review -> 0 (the
+    caller escrows it), graduated without a bound measurement -> capped,
+    grandfathered -> unchanged. Omitting the argument keeps the old behaviour.
     """
+    if probation_status is not _NO_PROBATION:
+        adjusted = apply_temporal_consistency_to_weight(hw_weight, temporal_review)
+        return sybil_guard.enrollment_weight(adjusted, probation_status)
     try:
         weight = float(hw_weight)
     except (TypeError, ValueError):
@@ -4670,16 +4965,45 @@ def validate_temporal_consistency(sequence: list, current_profile: dict = None) 
     samples = list(sequence or [])
     if current_profile is not None:
         samples.append({"ts": int(time.time()), "profile": current_profile})
+
+    # A metric SENT as NaN, inf, negative or garbage is not "could not
+    # measure"; it is a bad measurement, and the `v > 0` filter below used to
+    # drop it silently, letting a client pick which metrics it is judged on.
+    # Any such sample in the retained history zeroes the antiquity bonus
+    # (apply_temporal_consistency_to_weight never goes below baseline) and
+    # raises review, regardless of history length. Metrics not sent are still
+    # excluded, as before; explicit zeros are excluded too but now flagged.
+    invalid_metrics, zero_metrics = set(), set()
+    for s in samples:
+        p = s.get("profile", {}) if isinstance(s, dict) else {}
+        if not isinstance(p, dict):
+            continue
+        for key, bucket in (("invalid_metrics", invalid_metrics), ("zero_metrics", zero_metrics)):
+            listed = p.get(key)
+            if isinstance(listed, (list, tuple)):
+                bucket.update(m for m in listed if m in TEMPORAL_DRIFT_BANDS)
+    # Explicit zeros are surfaced as informational flags. They do not change
+    # the score or raise review (see extract_temporal_profile for why).
+    zero_flags = [f"zero_metric:{m}" for m in sorted(zero_metrics)]
+    if invalid_metrics:
+        return {
+            "score": 0.0,
+            "review_flag": True,
+            "reason": "temporal_review_required",
+            "flags": [f"invalid_metric:{m}" for m in sorted(invalid_metrics)] + zero_flags,
+            "check_scores": {m: 0.0 for m in sorted(invalid_metrics)},
+        }
+
     if len(samples) < 3:
         return {
             "score": 1.0,
             "review_flag": False,
             "reason": "insufficient_history",
-            "flags": [],
+            "flags": list(zero_flags),
             "check_scores": {},
         }
 
-    flags = []
+    flags = list(zero_flags)
     check_scores = {}
     for metric, (low, high) in TEMPORAL_DRIFT_BANDS.items():
         values = []
@@ -5022,8 +5346,21 @@ def validate_fingerprint_data(
             print(f"[FINGERPRINT] REJECT: clock_drift claims pass but no samples/cv")
             return False, "clock_drift_no_evidence"
 
-        if cv < 0.0001 and cv != 0:
-            return False, "timing_too_uniform"
+        # cv == 0 is perfectly uniform timing, the strongest VM/emulator
+        # signal, so it must not be exempt from the floor. A missing, null or
+        # empty cv is treated the same way: no measured variance is not
+        # evidence of real hardware. Only the pre-RDTSC 386/486 path, which
+        # declares clock_drift as not passed, is allowed to omit it.
+        tscless_unmeasured = (
+            claimed_arch_lower in {"386", "486"}
+            and clock_check.get("passed") is not True
+        )
+        if not tscless_unmeasured:
+            problem = _timing_evidence_problem(clock_data)
+            if problem == "cv":
+                return False, "timing_too_uniform"
+            if problem == "samples":
+                return False, "clock_drift_insufficient_samples"
 
         if (
             clock_check.get("passed") == False
@@ -5041,6 +5378,22 @@ def validate_fingerprint_data(
     elif isinstance(clock_check, bool):
         if not clock_check and claimed_arch_lower not in {"386", "486"}:
             return False, "clock_drift_failed_bool"
+
+    # Console/Pico controller-port timing is the console path's clock_drift.
+    # It used to be required only to exist, so cv 0, NaN or -1 with zero
+    # samples was accepted. Hold it to the same floor. A bare bool carries no
+    # measurement; the Pico bridge client always sends a data object.
+    if "ctrl_port_timing" in checks:
+        ctrl_check = checks.get("ctrl_port_timing")
+        if not isinstance(ctrl_check, dict) or not isinstance(ctrl_check.get("data"), dict):
+            return False, "ctrl_port_timing_unmeasured"
+        problem = _timing_evidence_problem(ctrl_check["data"])
+        if problem == "cv":
+            return False, "ctrl_port_timing_too_uniform"
+        if problem == "samples":
+            return False, "ctrl_port_timing_insufficient_samples"
+        if ctrl_check.get("passed") is False:
+            return False, "ctrl_port_timing_failed"
 
     # ── PHASE 2: Cross-validate device claims against fingerprint ──
     # FIX #1147: Defensive type checking for claimed_arch
@@ -5419,6 +5772,44 @@ def current_slot():
     """Get current slot number"""
     return (int(time.time()) - GENESIS_TIMESTAMP) // BLOCK_TIME
 
+# Canonical /api/v1/* read API — binds the explorer/client read paths that
+# previously fell through to nginx 404 (#7251/#7252/#7297-#7307).
+#
+# This MUST sit below current_slot()/slot_to_epoch(): the register call passes
+# them by value. It used to live near the other blueprint registrations
+# (~line 1600), where both names were still undefined at import time, so the
+# call raised NameError, the bare except printed one line to stdout, and the
+# node came up with no /api/v1 at all — under gunicorn (wsgi.py imports this
+# module; nothing below `if __name__ == "__main__"` ever runs there) as much as
+# under direct execution. Failure here is now logged with a traceback so it
+# cannot hide again.
+try:
+    from api_v1 import register_api_v1
+    register_api_v1(
+        app,
+        db_path=DB_PATH,
+        current_slot=current_slot,
+        slot_to_epoch=slot_to_epoch,
+        app_version=APP_VERSION,
+        app_start_ts=APP_START_TS,
+        per_epoch_rtc=PER_EPOCH_RTC,
+        epoch_slots=EPOCH_SLOTS,
+        total_supply_rtc=TOTAL_SUPPLY_RTC,
+    )
+    print("[api/v1] Canonical read API registered")
+except Exception as e:
+    import logging as _api_v1_logging
+    import traceback as _api_v1_traceback
+    _api_v1_logging.getLogger("rustchain.api_v1").exception(
+        "[api/v1] FAILED to register canonical read API; every /api/v1/* "
+        "path will 404 until this is fixed: %s", e)
+    print(f"[api/v1] FAILED to register canonical read API: {e!r}", file=sys.stderr)
+    _api_v1_traceback.print_exc()
+    # Fail closed: a swallowed registration error is how /api/v1 404'd
+    # silently in prod. The failure is deterministic, so it surfaces on the
+    # first restart after a deploy instead of hiding indefinitely.
+    raise
+
 def _record_unsettled_epoch(cursor, conn, epoch, reason):
     """Leave a trace when an epoch is processed but pays nobody.
 
@@ -5597,6 +5988,23 @@ def finalize_epoch(epoch, per_block_rtc, prev_block_hash: bytes = b""):
                 print(f"[SECURITY] Epoch {epoch} already settled (claim lost) — skipping to prevent double-reward")
                 return
 
+            # SYBIL-GUARD settlement guard, read INSIDE this BEGIN IMMEDIATE
+            # (round-2 review: reading before it let a hold committed in
+            # between be missed). needs_review / cohort miners settle at 0;
+            # their would-be weight is escrowed in this same transaction.
+            # hold_for_settlement never raises, so it cannot halt settlement.
+            _held = sybil_guard.hold_for_settlement(
+                conn, epoch, [pk for pk, _ in miners], weights=dict(miners))
+            if _held:
+                miners = [(pk, w) for pk, w in miners if pk not in _held]
+                total_weight = sum(w for _, w in miners)
+                print(f"[SYBIL-GUARD] finalize_epoch {epoch}: {len(_held)} needs_review miner(s) held at 0")
+                if total_weight == 0:
+                    c.execute("ROLLBACK")
+                    print(f"[SYBIL-GUARD] finalize_epoch {epoch}: every miner held -- epoch left unsettled")
+                    _record_unsettled_epoch(c, conn, epoch, "all_miners_held")
+                    return
+
             utxo_reward_outputs = []
             skipped_utxo_dust_nrtc = 0
 
@@ -5621,7 +6029,12 @@ def finalize_epoch(epoch, per_block_rtc, prev_block_hash: bytes = b""):
                 # Use Decimal arithmetic to avoid float precision loss
                 amount_decimal = Decimal(0) if Decimal(total_weight) == 0 else total_reward * Decimal(weight) / Decimal(total_weight)
                 amount_i64 = int(amount_decimal * Decimal(ACCOUNT_UNIT))
-                amount_nrtc = int(amount_decimal * Decimal(UTXO_UNIT))
+                # Derive the UTXO value FROM the truncated account credit, never by
+                # truncating amount_decimal a second time at 8 decimals: that made
+                # the minted box up to 99 nRTC larger than the account credit per
+                # miner per epoch, so the two models disagreed after every
+                # settlement with fractional shares (#2819, favoritegrandson-tech).
+                amount_nrtc = amount_i64 * (UTXO_UNIT // ACCOUNT_UNIT)
 
                 # OVERFLOW PROTECTION: Ensure stored reward units fit in signed 64-bit int
                 if amount_i64 >= 2**63 or amount_nrtc >= 2**63:
@@ -5682,7 +6095,10 @@ def finalize_epoch(epoch, per_block_rtc, prev_block_hash: bytes = b""):
                             "(reward still credited)", pk, epoch, _led_err,
                         )
 
-                if UTXO_DUAL_WRITE:
+                # Mirror only what the account model actually credited: a miner with
+                # no balance row gets no account credit (no-phantom invariant above),
+                # so minting them a UTXO box would create value in one model only.
+                if UTXO_DUAL_WRITE and updated == 1:
                     if amount_nrtc >= UTXO_DUST_THRESHOLD:
                         utxo_reward_outputs.append({
                             "address": pk,
@@ -5718,13 +6134,41 @@ def finalize_epoch(epoch, per_block_rtc, prev_block_hash: bytes = b""):
                         "outputs": outputs,
                         "_allow_minting": True
                     }
+                    batch_height = epoch * EPOCH_SLOTS + batch_index
                     utxo_ok = UtxoDB(DB_PATH).apply_transaction(
-                        utxo_tx, epoch * EPOCH_SLOTS + batch_index, conn=conn
+                        utxo_tx, batch_height, conn=conn
                     )
                     if not utxo_ok:
                         raise RuntimeError(
                             "UTXO reward settlement failed for "
                             f"batch {batch_index + 1}/{len(reward_batches)}"
+                        )
+                    # SECURITY(danaher-j / #2819 same class as the /utxo/transfer
+                    # receiver residual): this batch credited each miner's ACCOUNT
+                    # balance (above) AND just minted a UTXO reward box for them.
+                    # Register those boxes as account-mirror provenance, or the same
+                    # reward is spendable via BOTH models (UTXO box + account balance)
+                    # = double spend. Select ONLY this batch's mint outputs: join on
+                    # the mining_reward tx at batch_height. apply_transaction allows
+                    # one mining_reward per height, but ordinary /utxo/transfer boxes
+                    # use current_slot() heights in the same number space, so a
+                    # height-only match could tag a user's own box as a mirror and
+                    # lock it (409). Materialized first (bounded by UTXO_MAX_OUTPUTS)
+                    # because the INSERTs below reuse cursor `c`. Pure INSERTs (table
+                    # is canonical schema now, so no DDL in this settlement txn).
+                    _reward_boxes = list(c.execute(
+                        "SELECT b.box_id, b.owner_address, b.value_nrtc "
+                        "FROM utxo_boxes AS b "
+                        "JOIN utxo_transactions AS t ON t.tx_id = b.transaction_id "
+                        "WHERE b.creation_height = ? AND t.tx_type = 'mining_reward'",
+                        (batch_height,),
+                    ))
+                    for _bid, _owner, _val in _reward_boxes:
+                        c.execute(
+                            "INSERT OR IGNORE INTO account_mirror_boxes "
+                            "(box_id, account_wallet, value_nrtc, created_epoch) "
+                            "VALUES (?,?,?,?)",
+                            (_bid, _owner, _val, epoch),
                         )
                 if skipped_utxo_dust_nrtc:
                     print(
@@ -6080,6 +6524,90 @@ def _check_hardware_binding(miner_id: str, device: dict, signals: dict = None, s
         return False, 'hardware_binding_unavailable', ''
 
 
+def _sybil_guard_observe(miner, fingerprint, client_ip, fingerprint_passed,
+                         nonce=None, measurement_binding=None):
+    """SYBIL-GUARD: advance probation for this attestation. NEVER raises.
+
+    Everything that can throw (profile extraction, binding verification, the
+    probation write) is inside the boundary. Fallback chain on error:
+      1. read-only get_probation_status (a grandfathered miner keeps its tier
+         through a transient lock);
+      2. sybil_guard.fallback_status: STATE_UNAVAILABLE plus whether the miner
+         has pre-cutoff history. Established -> today's weight; new -> probation
+         cap; unknown -> enrollment is DEFERRED (never a reduced weight written
+         for an established miner because of an error).
+    """
+    try:
+        binding_state = verify_measurement_binding(nonce, measurement_binding).get("state")
+    except Exception as exc:
+        print(f"[SYBIL-GUARD] binding verify failed for {str(miner)[:20]}: {exc}")
+        binding_state = "error"
+    try:
+        profile = extract_temporal_profile(fingerprint if isinstance(fingerprint, dict) else {})
+        with closing(sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)) as pconn:
+            status = sybil_guard.observe_attestation(
+                pconn, miner, profile, client_ip,
+                fingerprint_passed=bool(fingerprint_passed),
+                binding_state=binding_state,
+                # RIP-309d (implemented, previously never called): new
+                # identities from one /24 must look like independent machines.
+                cluster_check=cluster_independence,
+            )
+    except Exception as exc:
+        print(f"[SYBIL-GUARD] observe failed for {str(miner)[:20]}: {exc}")
+        status = None
+        try:
+            with closing(sqlite3.connect(DB_PATH, timeout=10)) as rconn:
+                status = sybil_guard.get_probation_status(rconn, miner)
+        except Exception as exc2:
+            print(f"[SYBIL-GUARD] status read failed for {str(miner)[:20]}: {exc2}")
+        if status is None:
+            try:
+                with closing(sqlite3.connect(DB_PATH, timeout=10)) as fconn:
+                    status = sybil_guard.fallback_status(fconn, miner)
+            except Exception as exc3:
+                print(f"[SYBIL-GUARD] fallback classification failed for {str(miner)[:20]}: {exc3}")
+                status = sybil_guard.fallback_status(None, miner)
+    try:
+        if status.get("anomalies") or status.get("incident_signature") or status.get("needs_review"):
+            print(f"[SYBIL-GUARD] {str(miner)[:20]}... anomalies={status.get('anomalies')} "
+                  f"incident_signature={status.get('incident_signature')} "
+                  f"needs_review={status.get('review_reason')} "
+                  f"state={status.get('state')} prefix={sybil_guard.source_prefix(client_ip)}")
+        if status.get("just_exited"):
+            print(f"[SYBIL-GUARD] {str(miner)[:20]}... exited probation")
+        elif sybil_guard.is_in_probation(status):
+            print(f"[SYBIL-GUARD] {str(miner)[:20]}... state={status.get('state')} "
+                  f"blockers={list(status.get('blockers') or [])[:3]}")
+    except Exception:
+        pass
+    return status
+
+
+class _EnrollmentDeferred(Exception):
+    """SYBIL-GUARD: classification unavailable and establishment unknown."""
+
+
+def _sybil_guard_hold_enrollment(conn, epoch, miner, would_be_units, status):
+    """SYBIL-GUARD needs_review: zero this epoch's enrollment, keep a record.
+
+    Enrollment is INSERT OR IGNORE (first write wins), so a miner flagged after
+    its first enrollment this epoch is downgraded explicitly. Only the CURRENT
+    epoch row is touched. The would-be weight (baseline-capped, i.e. what
+    probation would have paid) goes to sybil_review_escrow so an operator can
+    restore it. The flag comes only from this miner's own attestation, so a
+    third party cannot use this to zero someone else.
+    """
+    sybil_guard.record_review_escrow(
+        conn, epoch, miner, would_be_units, status.get("review_reason") or "needs_review")
+    conn.execute(
+        "UPDATE epoch_enroll SET weight = 0 WHERE epoch = ? AND miner_pk = ?",
+        (epoch, miner),
+    )
+    print(f"[SYBIL-GUARD] {str(miner)[:20]}... needs_review -> epoch {epoch} weight 0 "
+          f"(escrowed {would_be_units} units)")
+
+
 @app.route('/attest/submit', methods=['POST'])
 def submit_attestation():
     """Submit hardware attestation with fingerprint validation"""
@@ -6170,10 +6698,20 @@ def _submit_attestation_impl():
     # must never fall through to the "unsigned" path (would strip auth silently).
     # ALWAYS-ON (input validation, not phase enforcement): identical in log_only.
     if bool(sig_hex) != bool(pubkey_hex):
+        # One line per reject so a looping half-signed client can be identified
+        # without a body capture. `miner` already passed the id charset check and
+        # client_ip comes from the trusted-proxy helper (never raw X-Forwarded-For).
+        print(f"[ATTEST/SIG] INCOMPLETE SIGNATURE: miner={str(miner)[:64]} "
+              f"ip={client_ip} sent={'signature' if sig_hex else 'public_key'}_only")
         return jsonify({
             "ok": False,
             "error": "incomplete_signature",
-            "message": "Both signature and public_key are required together",
+            "message": (
+                "Both signature and public_key are required together. "
+                "Send both fields for a signed attestation, or neither for an "
+                "unsigned one. If your miner sends only one of them, update it to "
+                "the latest release (and install PyNaCl + miner_crypto.py to sign)."
+            ),
             "code": "INCOMPLETE_SIGNATURE",
         }), 400
 
@@ -6408,7 +6946,7 @@ def _submit_attestation_impl():
             "code": "MISSING_NONCE"
         }), 400
 
-    with closing(sqlite3.connect(DB_PATH)) as nonce_conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=10.0)) as nonce_conn:
         nonce_ok, nonce_err, _ = attest_validate_and_store_nonce(
             nonce_conn,
             miner=miner,
@@ -6503,9 +7041,26 @@ def _submit_attestation_impl():
         if not oui_ok:
             return jsonify(oui_info), 412
 
+    # Validate fingerprint data (RIP-PoA).
+    # SYBIL-GUARD fix: this used to run AFTER the replay block below, which set
+    # fingerprint_passed = False first. That made detect_fingerprint_anomalies
+    # (guarded by `if fingerprint_passed`) dead code and stored
+    # attestation_valid=False for every submission. validate_fingerprint_data
+    # has no DB side effects, so running it first changes no outcome -- a replay
+    # is still rejected with 409 below.
+    # FIX #305: Default to False - must pass validation to earn rewards
+    fingerprint_passed = False
+    fingerprint_reason = "not_checked"
+
+    # FIX #305: Always validate - pass None/empty to validator which rejects them
+    if fingerprint is not None:
+        fingerprint_passed, fingerprint_reason = validate_fingerprint_data(
+            fingerprint, claimed_device=device,
+        )
+    else:
+        fingerprint_reason = "no_fingerprint_submitted"
+
     # Issue #2276: Hardware Fingerprint Replay Attack Defense
-    # Check for replay attacks BEFORE validating fingerprint data
-    fingerprint_passed = False  # Initialize before replay defense block
     replay_blocked = False
     replay_reason = "not_checked"
     replay_details = None
@@ -6596,18 +7151,8 @@ def _submit_attestation_impl():
             "code": "REPLAY_ATTACK_BLOCKED"
         }), 409
 
-    # NEW: Validate fingerprint data (RIP-PoA)
-    # FIX #305: Default to False - must pass validation to earn rewards
-    fingerprint_passed = False
-    fingerprint_reason = "not_checked"
-
-    # FIX #305: Always validate - pass None/empty to validator which rejects them
-    if fingerprint is not None:
-        fingerprint_passed, fingerprint_reason = validate_fingerprint_data(
-            fingerprint, claimed_device=device,
-        )
-    else:
-        fingerprint_reason = "no_fingerprint_submitted"
+    # (fingerprint_passed / fingerprint_reason are computed above, before the
+    # replay block -- SYBIL-GUARD dead-code fix.)
 
     # DEBUG: dump fingerprint payload for diagnosis
     if miner and 'selena' in miner.lower():
@@ -6640,7 +7185,7 @@ def _submit_attestation_impl():
         else:
             try:
                 verified, bonus_tier, wart_reason = verify_warthog_proof(warthog_proof, miner)
-                warthog_bonus = bonus_tier if verified else 1.0
+                warthog_bonus = effective_warthog_bonus(bonus_tier if verified else 1.0)
                 _wart_epoch = slot_to_epoch(current_slot())
                 with sqlite3.connect(DB_PATH) as wart_conn:
                     record_warthog_proof(wart_conn, miner, _wart_epoch, warthog_proof, verified, warthog_bonus, wart_reason)
@@ -6669,6 +7214,15 @@ def _submit_attestation_impl():
     except Exception as _te:
         print(f"[TEMPORAL] Warning: {_te}")
 
+    # SYBIL-GUARD: advance new-miner probation. Runs after
+    # record_attestation_success (history includes this attestation) and before
+    # the welcome bonus and auto-enroll, which both consult the result.
+    probation_status = _sybil_guard_observe(
+        miner, fingerprint if isinstance(fingerprint, dict) else {},
+        client_ip, fingerprint_passed,
+        nonce=nonce, measurement_binding=data.get("measurement_binding"),
+    )
+
     # Update warthog_bonus in attestation record.
     # Written unconditionally: warthog_bonus describes THIS attestation, and
     # record_attestation_success() does not carry the column in its upsert. A
@@ -6694,7 +7248,11 @@ def _submit_attestation_impl():
     # hardware fingerprint earns it: a VM/emulator/missing-fingerprint attest is
     # still recorded (zero reward weight) but must not drain founder_community.
     if fingerprint_passed:
-        _check_welcome_bonus(miner)
+        _check_welcome_bonus(miner, probation_status)  # SYBIL-GUARD: paid at probation exit
+
+    # Header-key identities refused during auto-enroll (surfaced in the response
+    # so a miner can see why its wallet has no header key; attestation still succeeds).
+    header_key_skipped = []
 
     # AUTO-ENROLL: Automatically enroll miner in current epoch on successful attestation
     # This eliminates the need for miners to make a separate POST /epoch/enroll call
@@ -6721,7 +7279,7 @@ def _submit_attestation_impl():
         # line, so a miner contradicting its own measurement history still
         # collected the full antiquity premium. Gate the bonus on it.
         hw_weight_raw = hw_weight
-        hw_weight = apply_temporal_consistency_to_weight(hw_weight, temporal_review)
+        hw_weight = apply_temporal_consistency_to_weight(hw_weight, temporal_review, probation_status)
 
         # RIP-309c phase 0: observe only. Record whether this submission bound
         # its measurement to the challenge, so fleet adoption can be measured
@@ -6740,6 +7298,9 @@ def _submit_attestation_impl():
                 f"reason={measurement_binding_verdict.get('reason')}"
             )
         miner_id = _attest_valid_miner(data.get("miner_id")) or miner
+
+        if sybil_guard.should_defer_enrollment(probation_status):
+            raise _EnrollmentDeferred(miner)
 
         with closing(sqlite3.connect(DB_PATH)) as enroll_conn:
             _fp_for_rotation = fingerprint if isinstance(fingerprint, dict) else {}
@@ -6769,14 +7330,29 @@ def _submit_attestation_impl():
                 "INSERT OR IGNORE INTO epoch_enroll (epoch, miner_pk, weight) VALUES (?, ?, ?)",
                 (epoch, miner, enroll_weight_units)
             )
+            if sybil_guard.needs_review(probation_status):
+                if not fingerprint_passed:
+                    _would_be_units = FAILED_FINGERPRINT_WEIGHT_UNITS
+                else:
+                    _would_be_units = epoch_weight_to_units(
+                        apply_temporal_consistency_to_weight(
+                            hw_weight_raw, temporal_review,
+                            sybil_guard.unguarded_status(probation_status),
+                        ) * rotation_eval["active_ratio"]
+                    )
+                _sybil_guard_hold_enrollment(
+                    enroll_conn, epoch, miner, _would_be_units, probation_status,
+                )
             header_pubkey = _valid_ed25519_pubkey_hex(pubkey_hex) or _valid_ed25519_pubkey_hex(miner)
             if header_pubkey:
                 # Lottery participation and header authorization use the
                 # attested wallet (`miner`). Keep the client-local miner_id as
                 # a compatibility alias, but always register the canonical
-                # chain identity too.
-                for header_miner_id in dict.fromkeys((miner, miner_id)):
-                    _register_header_key(enroll_conn, header_miner_id, header_pubkey)
+                # chain identity too. RTC-address identities only accept a key
+                # that derives to them (see _register_header_key_identities).
+                _register_header_key_identities(
+                    enroll_conn, header_pubkey, (miner, miner_id), skipped=header_key_skipped
+                )
             enroll_conn.commit()
 
         # Issue #19 temporal consistency only sets a review flag (no hard-fail).
@@ -6796,6 +7372,10 @@ def _submit_attestation_impl():
             f"[AUTO-ENROLL] {miner[:20]}... enrolled epoch {epoch} weight={enroll_weight} family={family} "
             f"arch={arch_for_weight} hw_weight={hw_weight} active_ratio={rotation_eval['active_ratio']:.3f}"
         )
+    except _EnrollmentDeferred:
+        app.logger.warning(
+            f"[SYBIL-GUARD] {miner[:20]}... enrollment deferred: probation status unavailable "
+            f"and establishment unknown (next attestation retries)")
     except Exception as e:
         app.logger.error(f"[AUTO-ENROLL] Error enrolling {miner[:20]}...: {e}")
 
@@ -6830,13 +7410,17 @@ def _submit_attestation_impl():
         "device": device,
         "fingerprint_passed": fingerprint_passed,
         "temporal_review_flag": bool(temporal_review.get("review_flag")),
+        # SYBIL-GUARD: tells a new miner why it is not yet earning the vintage
+        # multiplier / welcome bonus and what it still needs.
+        "probation": sybil_guard.public_status(probation_status),
         # RIP-309c: tells a client whether its measurement was bound to the
         # challenge, and what workload the NEXT round expects. A client can
         # adopt binding without a coordinated release by reading this.
         "measurement_binding_state": measurement_binding_verdict.get("state"),
         "measurement_workload_next": derive_measurement_workload(nonce),
         "macs_recorded": len(macs) if macs else 0,
-        "warthog_bonus": warthog_bonus
+        "warthog_bonus": warthog_bonus,
+        **({"header_key_skipped": header_key_skipped} if header_key_skipped else {}),
     })
 
 # ============= EPOCH ENDPOINTS =============
@@ -7092,7 +7676,20 @@ def enroll_epoch():
         _temporal_enroll = validate_temporal_consistency(
             fetch_miner_fingerprint_sequence(c, miner_pk)
         )
-        hw_weight = apply_temporal_consistency_to_weight(hw_weight, _temporal_enroll)
+        # SYBIL-GUARD: read-only probation lookup; enrollment never advances
+        # probation (only attestations do). Unknown -> probation (fail closed).
+        try:
+            _probation_enroll = sybil_guard.get_probation_status(c, miner_pk)
+        except Exception as _pe:
+            print(f"[SYBIL-GUARD] enroll status read failed for {miner_pk[:20]}: {_pe}")
+            _probation_enroll = sybil_guard.fallback_status(c, miner_pk)
+        if sybil_guard.should_defer_enrollment(_probation_enroll):
+            return jsonify({
+                "ok": False, "error": "enrollment_deferred",
+                "hint": "probation status temporarily unavailable; retry",
+            }), 503
+        _hw_weight_raw_enroll = hw_weight
+        hw_weight = apply_temporal_consistency_to_weight(hw_weight, _temporal_enroll, _probation_enroll)
 
         _enroll_fp = resolve_enroll_fingerprint(c, miner_pk, data)
         rotation_eval = evaluate_rotating_fingerprint_checks(
@@ -7136,12 +7733,27 @@ def enroll_epoch():
             "INSERT OR IGNORE INTO epoch_enroll (epoch, miner_pk, weight) VALUES (?, ?, ?)",
             (epoch, miner_pk, weight_units)
         )
+        if sybil_guard.needs_review(_probation_enroll):
+            if fingerprint_failed:
+                _would_be_units = FAILED_FINGERPRINT_WEIGHT_UNITS
+            else:
+                _would_be_units = epoch_weight_to_units(
+                    apply_temporal_consistency_to_weight(
+                        _hw_weight_raw_enroll, _temporal_enroll,
+                        sybil_guard.unguarded_status(_probation_enroll),
+                    ) * rotation_eval['active_ratio']
+                )
+            _sybil_guard_hold_enrollment(c, epoch, miner_pk, _would_be_units, _probation_enroll)
 
         # Register a real Ed25519 pubkey for block-header verification when available.
         header_pubkey = _valid_ed25519_pubkey_hex(pubkey_hex) or _valid_ed25519_pubkey_hex(miner_pk)
+        header_key_skipped = []
         if header_pubkey:
-            for header_miner_id in dict.fromkeys((miner_pk, miner_id)):
-                _register_header_key(c, header_miner_id, header_pubkey)
+            # miner_id is caller-supplied; RTC-address identities only accept a
+            # key that derives to them (see _register_header_key_identities).
+            _register_header_key_identities(
+                c, header_pubkey, (miner_pk, miner_id), skipped=header_key_skipped
+            )
 
     app.logger.info(
         f"[RIP-309] epoch={epoch} miner={miner_pk[:20]}... nonce={rotation_eval['measurement_nonce'][:16]} "
@@ -7165,7 +7777,8 @@ def enroll_epoch():
         "active_fingerprint_total": rotation_eval['active_total'],
         "fingerprint_failed": fingerprint_failed if 'fingerprint_failed' in dir() else False,
         "miner_pk": miner_pk,
-        "miner_id": miner_id
+        "miner_id": miner_id,
+        **({"header_key_skipped": header_key_skipped} if header_key_skipped else {}),
     })
 
 # ============= RIP-0173: LOTTERY/ELIGIBILITY ORACLE =============
@@ -7283,6 +7896,57 @@ def _in_bootstrap_allowlist(conn, identity, pubkey):
         return False
 
 
+# Any-case RTC address shape. Node-derived addresses are lowercase (see
+# _is_rtc_hex_address), but for header-key binding we treat EVERY string shaped
+# like an RTC address as a wallet identity, so a mixed/upper-case look-alike of a
+# real wallet can never be TOFU-bound to an arbitrary key either.
+_RTC_ADDRESS_SHAPE_RE = re.compile(r"^RTC[0-9a-f]{40}$", re.IGNORECASE)
+
+
+def _is_rtc_address_shaped(identity):
+    """True for any string shaped like an RTC wallet address (RTC + 40 hex, any case)."""
+    return bool(isinstance(identity, str) and _RTC_ADDRESS_SHAPE_RE.fullmatch(identity))
+
+
+def _rtc_identity_header_key_permitted(conn, identity, pubkey):
+    """Header-key binding rule for RTC-address identities (wallet identities).
+
+    Returns True when ``identity`` is NOT an RTC-address-shaped string (named
+    aliases are governed by ``_header_key_authorized``'s bootstrap rules), or when
+    the RTC identity may legitimately carry ``pubkey``:
+      * ``address_from_pubkey(pubkey)`` equals ``identity`` case-insensitively
+        (cryptographic ownership), or
+      * the exact (identity, pubkey) pair is already registered (idempotent
+        re-register of pre-existing rows, e.g. legacy compatibility aliases), or
+      * the exact pair is admin-preapproved in ``miner_header_bootstrap``.
+    There is deliberately NO trust-on-first-use for RTC identities: they are
+    self-certifying, so a key that does not derive to the address proves nothing
+    about who controls that wallet.
+    """
+    if not _is_rtc_address_shaped(identity):
+        return True
+    if not pubkey:
+        return False
+    try:
+        # Case-insensitive: a case variant of the key's OWN address is still that
+        # holder's wallet; a foreign address can never match.
+        if address_from_pubkey(pubkey).lower() == identity.lower():
+            return True
+    except Exception:
+        pass  # malformed pubkey hex -> cannot derive; fall through to explicit pairs
+    try:
+        if conn.execute(
+            "SELECT 1 FROM miner_header_keys WHERE miner_id=? AND pubkey_hex=?",
+            (identity, pubkey),
+        ).fetchone() is not None:
+            return True
+    except Exception as exc:
+        # Do not treat a lookup failure as "pair absent"; still honour an
+        # admin pre-approval. Fail closed only if neither source can confirm.
+        logging.warning(f"[header-key] existing-pair lookup failed for {str(identity)[:24]!r}: {exc!r}")
+    return _in_bootstrap_allowlist(conn, identity, pubkey)
+
+
 def _header_key_authorized(conn, identity, pubkey):
     """Authorize registering ``pubkey`` as a block-header key for ``identity``.
 
@@ -7302,6 +7966,14 @@ def _header_key_authorized(conn, identity, pubkey):
         (``address_from_pubkey(pubkey) == identity``) or the identity *is* the raw
         pubkey: always allowed (only the rightful holder can present a matching key,
         and key rotation/multi-device for that holder still works).
+      * RTC-address identity (``RTC`` + 40 hex, any case) whose address does NOT
+        derive from ``pubkey``: NEVER trust-on-first-use, regardless of
+        RC_HEADER_KEY_STRICT_BOOTSTRAP. Allowed only for an already-registered
+        (identity, pubkey) pair (idempotent; keeps pre-existing compatibility-alias
+        rows working) or an admin-preapproved pair in ``miner_header_bootstrap``.
+        The enroll/attest ``miner_id`` alias is caller-supplied, so without this
+        rule any caller could bind their own key to a never-keyed wallet and sign
+        headers as that wallet.
       * Named/legacy identity (not derivable from any key, e.g. ``power8-s824-sophia``):
         first-key BOOTSTRAP is gated by ``_header_key_strict_bootstrap()`` — under
         strict mode the key must be pre-approved in ``miner_header_bootstrap``
@@ -7309,6 +7981,12 @@ def _header_key_authorized(conn, identity, pubkey):
         staged-rollout default it keeps legacy first-write-wins. Re-registering an
         already-registered (identity, pubkey) pair is always idempotent; an attacker
         can never ADD a new key to an already-established identity.
+
+    Residual (T1.1, documented): while RC_HEADER_KEY_STRICT_BOOTSTRAP is off, the
+    FIRST key for a never-keyed NAMED alias (e.g. a new ``modern-foo``) is still
+    first-write-wins, because named aliases are not self-certifying and the
+    legacy/pool compatibility flow depends on it. Closing that requires seeding
+    real producers via /miner/headerkey and enabling strict bootstrap.
     """
     if not pubkey:
         return False
@@ -7318,6 +7996,9 @@ def _header_key_authorized(conn, identity, pubkey):
     except Exception:
         # Malformed pubkey hex -> not self-authenticating; fall through.
         pass
+    if _is_rtc_address_shaped(identity):
+        # Wallet identity whose address does not derive from this key: no TOFU.
+        return _rtc_identity_header_key_permitted(conn, identity, pubkey)
     existing = conn.execute(
         "SELECT pubkey_hex FROM miner_header_keys WHERE miner_id=?", (identity,)
     ).fetchall()  # fetchall-ok: bounded-by-schema (capped by _prune_header_keys)
@@ -7388,6 +8069,36 @@ def _register_header_key(conn, identity, pubkey):
     )
     _prune_header_keys(conn, identity)
     return True
+
+
+def _register_header_key_identities(conn, pubkey, identities, skipped=None):
+    """Register ``pubkey`` as a header key for each distinct identity in
+    ``identities`` (the canonical chain identity plus the client-local
+    ``miner_id`` compatibility alias). Shared by /attest/submit and /epoch/enroll.
+
+    Defense in depth: an RTC-address identity is skipped outright unless the key
+    derives to it (or the exact pair is already registered / admin-preapproved),
+    independently of ``_header_key_authorized``. The alias is caller-supplied, so
+    this keeps a future change to the authorization rules from silently letting a
+    caller bind their key to someone else's wallet. Returns the identities that
+    were registered; each refused RTC identity is appended to ``skipped`` (if a
+    list is given) as ``{"identity": ..., "reason": "rtc_identity_requires_derived_key"}``
+    so the endpoint can report it without failing the request."""
+    registered = []
+    if not pubkey:
+        return registered
+    for identity in dict.fromkeys(i for i in identities if isinstance(i, str) and i):
+        if not _rtc_identity_header_key_permitted(conn, identity, pubkey):
+            logging.info(
+                "[header-key] refused non-derived key for RTC identity=%r pubkey=%s..."
+                % (str(identity)[:32], str(pubkey)[:12])
+            )
+            if skipped is not None:
+                skipped.append({"identity": identity, "reason": "rtc_identity_requires_derived_key"})
+            continue
+        if _register_header_key(conn, identity, pubkey):
+            registered.append(identity)
+    return registered
 
 
 @app.route('/miner/headerkey', methods=['POST'])
@@ -8531,6 +9242,20 @@ def request_withdrawal():
     if not all([miner_pk, destination, signature, nonce]):
         return jsonify({"error": "Missing required fields"}), 400
 
+    # SECURITY (nonce replay): the signed message below stringifies the nonce
+    # (f"...:{nonce}"), while the replay-dedup key is stored in withdrawal_nonces
+    # as TEXT. Those two representations must never diverge, or ONE signature can
+    # satisfy TWO distinct dedup keys and be replayed. Concretely JSON `true`
+    # (Python bool) and the string "True" both render to "True" in the signed
+    # message, but sqlite stores the bool as INTEGER 1 -> TEXT "1" and the string
+    # as "True" -> two rows, one replay. Reject booleans outright and canonicalize
+    # the nonce to exactly its signed string form so the dedup key IS the signed
+    # form. int/str nonces are accepted (backward compatible); str(nonce) is a
+    # no-op on the signed bytes because the f-string already stringifies.
+    if isinstance(nonce, bool) or not isinstance(nonce, (str, int)):
+        return jsonify({"error": "nonce must be a string or integer"}), 400
+    nonce = str(nonce)
+
     # SECURITY: a wallet under review / blocked (wallet_review_holds or the
     # legacy blocked_wallets table) must not be able to move funds out. The
     # same gate already guards /attest/submit, but the fund-EXIT paths never
@@ -8575,6 +9300,31 @@ def request_withdrawal():
             def rollback_json(payload, status):
                 c.rollback()
                 return jsonify(payload), status
+
+            # SECURITY (#3 review-hold TOCTOU): re-check the hold INSIDE the write
+            # transaction, on the reserved write connection, closing the race window
+            # between the pre-BEGIN gate (line ~8513) and the debit below. A flag
+            # applied during that window would otherwise let one last withdrawal
+            # through. The wallet_review_holds / blocked_wallets tables were already
+            # ensured by that pre-check, so this is a plain indexed read (NO DDL — a
+            # CREATE inside BEGIN IMMEDIATE would break the transaction) and uses `c`
+            # itself, so there is no separate-connection lock contention.
+            held = c.execute(
+                "SELECT 1 FROM wallet_review_holds WHERE wallet = ? "
+                "AND status IN ('needs_review','held','escalated','blocked') LIMIT 1",
+                (miner_pk,),
+            ).fetchone()
+            if not held:
+                held = c.execute(
+                    "SELECT 1 FROM blocked_wallets WHERE wallet = ? LIMIT 1",
+                    (miner_pk,),
+                ).fetchone()
+            if held:
+                withdrawal_failed.inc()
+                return rollback_json({
+                    "error": "wallet_under_review",
+                    "message": "This wallet is under review; withdrawal blocked.",
+                }, 409)
 
             # CRITICAL: Check nonce reuse FIRST (replay protection)
             nonce_row = c.execute(
@@ -8718,12 +9468,18 @@ def request_withdrawal():
         balance_gauge.labels(miner_pk=miner_pk).set(remaining_balance)
         withdrawal_queue_size.inc()
 
+    # Fee model (#5): the fee is charged ON TOP of the amount — the wallet is
+    # debited amount + fee (see total_needed_i64 above) and the destination
+    # receives `amount`. The old response reported net_amount = amount - fee,
+    # which contradicted the debit (fee-inclusive vs fee-on-top). Report what is
+    # actually true: total_debited = amount + fee, received = amount.
     return jsonify({
         "withdrawal_id": withdrawal_id,
         "status": "pending",
         "amount": amount,
         "fee": WITHDRAWAL_FEE,
-        "net_amount": amount - WITHDRAWAL_FEE
+        "total_debited": amount + WITHDRAWAL_FEE,
+        "net_amount": amount
     })
 
 
@@ -11249,6 +12005,68 @@ def api_ready():
     except Exception:
         return jsonify({"ready": False, "version": APP_VERSION}), 503
 
+def _open_db_readonly(path, timeout=3):
+    """Open the node DB read-only for health probes.
+
+    A plain ``sqlite3.connect`` on a wrong or deleted ``DB_PATH`` silently
+    creates a fresh empty database, so a health check built on it reports an
+    "empty node" instead of a broken one.  ``mode=ro`` makes a missing file
+    raise ``sqlite3.OperationalError`` and never writes anything to disk.
+    """
+    from urllib.parse import quote
+    uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
+
+
+@app.route('/health/sync', methods=['GET'])
+@app.route('/api/sync-status', methods=['GET'])
+def api_sync_status():
+    """Sync status health check for monitoring systems (Prometheus, Datadog) (fixes #8507).
+
+    200 + ``ok: true`` means the node's chain DB was read successfully;
+    ``is_synced`` then says whether the local tip is within 2 slots of the
+    network slot.  Any failure to read the DB (missing/locked/corrupt file,
+    missing ``headers`` table) returns 503 + ``ok: false`` with a typed
+    ``error`` field, mirroring ``/ready`` (#8617).  A health check must never
+    report healthy while the storage behind it is broken.
+    """
+    def _unavailable(error):
+        return jsonify({
+            "ok": False,
+            "is_synced": False,
+            "error": error,
+        }), 503
+
+    try:
+        net_block = max(0, int(current_slot()))
+        db = _open_db_readonly(DB_PATH)
+        try:
+            tbl = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='headers'"
+            ).fetchone()
+            if not tbl:
+                # init_db() always creates `headers`; its absence means the DB
+                # is not the node's (wrong path) or the schema never ran.
+                return _unavailable("headers_table_missing")
+            row = db.execute("SELECT MAX(slot) FROM headers").fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return _unavailable("db_unavailable")
+    except Exception:
+        return _unavailable("sync_status_unavailable")
+
+    curr_block = int(row[0]) if row and row[0] is not None else 0
+    lag = max(0, net_block - curr_block)
+    is_synced = curr_block > 0 and lag <= 2
+    return jsonify({
+        "ok": True,
+        "is_synced": bool(is_synced),
+        "current_block": curr_block,
+        "network_block": net_block,
+        "lag_slots": lag,
+    }), 200
+
 @app.route('/metrics', methods=['GET'])
 @app.route('/api/metrics', methods=['GET'])
 def metrics():
@@ -11304,6 +12122,12 @@ def api_rewards_settle():
     admin_key = request.headers.get("X-Admin-Key", "") or request.headers.get("X-API-Key", "")
     if not hmac.compare_digest(admin_key, admin_key_env):
         return jsonify({"ok": False, "reason": "admin_required"}), 401
+
+    if not HAVE_REWARDS or settle_epoch is None:
+        # Checked after auth so an unauthenticated caller learns nothing about
+        # module state. Fail closed and say why, rather than a NameError 500.
+        return jsonify({"ok": False, "reason": "rewards_module_unavailable",
+                        "code": "REWARDS_MODULE_UNAVAILABLE"}), 503
 
     body = request.get_json(force=True, silent=True)
     if body is None:
@@ -12599,6 +13423,7 @@ def confirm_pending():
     confirmed_count = 0
     confirmed_ids = []
     errors = []
+    failed_ids = []
 
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -12691,6 +13516,7 @@ def confirm_pending():
                     pass
                 print(f"[ERROR] confirm_pending {pid}: {e!r}")
                 errors.append({"id": pid, "error": "internal_error"})
+                failed_ids.append(pid)
 
         after_stats = _pending_overdue_stats(c, now)
         conn.commit()
@@ -12700,13 +13526,26 @@ def confirm_pending():
                 "confirmed_ids": str(confirmed_ids[:10]),  # First 10
                 "errors": len(errors)
             })
+        if failed_ids:
+            send_sophiacheck_alert("critical", f"{len(failed_ids)} pending transfer(s) FAILED to confirm", {
+                "failed_ids": str(failed_ids[:10]),  # First 10
+                "confirmed_count": confirmed_count,
+            })
 
+        # `ok` means "every selected transfer was resolved" (confirmed, or voided
+        # for insufficient balance). A row that raised is left 'pending' and was
+        # NOT delivered, so the pass is not ok. This used to be a hard-coded
+        # True: from 2026-09-22 every confirm raised (mirror_exceeds_balance)
+        # and the cron read `"ok": true, confirmed_count: 0` as a healthy empty
+        # pass while ~1,400 RTC of payouts sat undelivered for two days.
         return jsonify({
-            "ok": True,
+            "ok": not failed_ids,
             "limit": limit,
             "selected_count": len(ready),
             "confirmed_count": confirmed_count,
             "confirmed_ids": confirmed_ids,
+            "failed_count": len(failed_ids),
+            "failed_ids": failed_ids,
             "errors": errors if errors else None,
             "stale_pending_count_before": before_stats["stale_pending_count"],
             "max_confirm_overdue_seconds_before": before_stats["max_confirm_overdue_seconds"],
@@ -12751,18 +13590,41 @@ def check_integrity():
         """).fetchall())
     
     mismatches = []
-    for miner_id, balance in balances.items():
-        ledger_sum = ledger_sums.get(miner_id, 0)
-        
+    known_legacy = []
+    # Walk the UNION of both sides. Iterating balances alone made a wallet that
+    # exists only in the ledger invisible: RTC credited in the ledger whose
+    # balance row is missing (never created, or deleted) reported ok=true.
+    for miner_id in sorted(set(balances) | set(ledger_sums), key=str):
+        balance_row_missing = miner_id not in balances
+        balance = int(balances.get(miner_id) or 0)
+        ledger_sum = int(ledger_sums.get(miner_id) or 0)
+
         # Balance should equal ledger sum (pending doesn't affect balance yet)
         if balance != ledger_sum:
-            mismatches.append({
+            known = integrity_baseline.classify(miner_id, balance - ledger_sum)
+            if known is not None:
+                # Exactly the frozen historical difference: listed, not alarmed.
+                known_legacy.append({
+                    "miner_id": miner_id,
+                    "diff_rtc": (balance - ledger_sum) / 1000000,
+                    "reason": known[0],
+                })
+                continue
+            mismatch = {
                 "miner_id": miner_id,
                 "balance_rtc": balance / 1000000,
                 "ledger_sum_rtc": ledger_sum / 1000000,
                 "diff_rtc": (balance - ledger_sum) / 1000000
-            })
-    
+            }
+            if balance_row_missing:
+                mismatch["balance_row_missing"] = True
+            baseline = integrity_baseline.KNOWN_LEGACY_DRIFT.get(miner_id)
+            if baseline is not None:
+                # A known wallet that MOVED: new drift on top of old.
+                mismatch["baseline_diff_rtc"] = baseline[0] / 1000000
+                mismatch["drift_since_baseline_rtc"] = (balance - ledger_sum - baseline[0]) / 1000000
+            mismatches.append(mismatch)
+
     integrity_ok = len(mismatches) == 0
     
     if not integrity_ok:
@@ -12773,8 +13635,10 @@ def check_integrity():
     
     return jsonify({
         "ok": integrity_ok,
-        "total_miners_checked": len(balances),
+        "total_miners_checked": len(set(balances) | set(ledger_sums)),
         "mismatches": mismatches if mismatches else None,
+        "known_legacy_count": len(known_legacy),
+        "known_legacy": known_legacy if known_legacy else None,
         "pending_transfers": len(pending)
     })
 
@@ -12938,22 +13802,19 @@ try:
             print(f"[ERROR] p2p request failed: {e!r}")
             return jsonify({"ok": False, "error": "internal_error"}), 400
 
-    # Start background sync unless an integration test explicitly disables it,
-    # or no shared RC_P2P_KEY is configured. Sync/external nodes have no fleet
-    # key: without it every gunicorn worker mints its own random HMAC key and
-    # each outbound sync request 401s every 30s (security audit 2026-09-02, A14).
-    if os.environ.get("RUSTCHAIN_DISABLE_P2P_AUTO_START") == "1":
-        pass
-    elif not os.environ.get("RC_P2P_KEY"):
-        print("[P2P] RC_P2P_KEY not set: legacy block sync not started (fleet-only); public API unaffected")
-    else:
+    # Legacy block sync is opt-in (RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC=1): block
+    # application is still a stub, and without a shared key it fails closed.
+    # RUSTCHAIN_DISABLE_P2P_AUTO_START=1 always wins.
+    from rustchain_p2p_sync_secure import block_sync_autostart_decision
+    _start_sync, _sync_reason = block_sync_autostart_decision(peer_manager.auth_manager)
+    if _start_sync:
         block_sync.start()
 
     print("[P2P] [OK] Endpoints registered successfully")
     if block_sync.running:
         print("[P2P] [OK] Block sync started")
     else:
-        print("[P2P] [OK] Block sync auto-start disabled")
+        print(f"[P2P] [OK] Block sync not started: {_sync_reason}")
 
 except ImportError as e:
     print(f"[P2P] Module not available: {e}")
@@ -13572,6 +14433,35 @@ def wallet_transfer_signed():
             "got_chain_id": chain_id,
         }), 400
 
+    # SECURITY (cross-network replay): when chain_id is provided it is bound into
+    # the signed message (see _wallet_transfer_signed_messages) and matched above.
+    # But it was OPTIONAL: a client that OMITS chain_id signs a chain-less message
+    # with NO network binding, so the SAME signature is valid on every RustChain
+    # network (testnet <-> mainnet, forks). With cross-network key reuse (the norm),
+    # a low-value transfer signed on one network replays on another to move real
+    # funds. Require chain binding by default; the destination is in the signed
+    # message so this is the last gap. RC_ALLOW_CHAINLESS_SIGNED_TRANSFER=1 is an
+    # explicit, logged transition escape hatch for operators mid client-migration
+    # (clients that do not yet include chain_id) — flip it back off once clients
+    # sign with chain_id.
+    _allow_chainless = os.environ.get("RC_ALLOW_CHAINLESS_SIGNED_TRANSFER", "0") == "1"
+    if not chain_id:
+        if not _allow_chainless:
+            return jsonify({
+                "error": "chain_id required",
+                "code": "CHAIN_ID_REQUIRED",
+                "message": "Signed transfers must bind the active chain_id to prevent "
+                           "cross-network replay. Include chain_id in the signed "
+                           "transaction and request.",
+                "expected_chain_id": CHAIN_ID,
+            }), 400
+        logging.warning(
+            "signed transfer accepted WITHOUT chain_id binding (from=%s nonce=%s) — "
+            "RC_ALLOW_CHAINLESS_SIGNED_TRANSFER is set; this is cross-network "
+            "replayable. Migrate clients to include chain_id and disable the flag.",
+            from_address, nonce_int,
+        )
+
     # Verify public key matches from_address
     # Support bcn_ beacon addresses: resolve pubkey from Beacon Atlas
     if is_bcn_address(from_address):
@@ -13958,6 +14848,7 @@ if HAVE_UTXO:
             current_slot_fn=current_slot,
             dual_write=UTXO_DUAL_WRITE,
             review_gate_fn=wallet_review_gate_response,
+            is_admin_fn=is_admin,
         )
     except ImportError as e:
         # Optional module genuinely absent: run without the UTXO layer.

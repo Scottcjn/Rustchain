@@ -3,6 +3,8 @@ RustChain Async HTTP Client
 Provides async access to the RustChain network RPC API.
 """
 
+import re
+
 import httpx
 from typing import Dict, List, Any, Optional
 
@@ -13,6 +15,8 @@ from .exceptions import (
 )
 
 
+# Same accepted shape as the node (payout_preflight.validate_wallet_transfer_signed).
+_CHAIN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 DEFAULT_NODE_URL = "https://rustchain.org"
 
 
@@ -48,6 +52,7 @@ class RustChainClient:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._client: Optional[httpx.AsyncClient] = None
+        self._chain_id: Optional[str] = None
         # Use pinned cert if available, else system CA bundle
         import os
         if verify is not None:
@@ -70,6 +75,27 @@ class RustChainClient:
                 verify=self._tls_verify,
             )
         return self._client
+
+    @staticmethod
+    def _parse_json_response(response: httpx.Response) -> Any:
+        """
+        Parse a 2xx response body as JSON.
+
+        A 2xx body that is not JSON (gateway splash page, captive portal,
+        wrong service behind the URL) is an API error, never a success:
+        callers must not mistake it for a completed operation, above all
+        not for a submitted transfer. The body excerpt in the error is
+        truncated so an unbounded response is never echoed back.
+        """
+        try:
+            return response.json()
+        except Exception:
+            excerpt = (response.text or "")[:200]
+            raise APIError(
+                f"Node returned a non-JSON response "
+                f"(HTTP {response.status_code}): {excerpt!r}",
+                status_code=response.status_code,
+            )
 
     async def _post(
         self,
@@ -100,22 +126,23 @@ class RustChainClient:
                 json=json_data,
             )
             response.raise_for_status()
-            try:
-                return response.json()
-            except Exception:
-                return {"raw_response": response.text}
+            return self._parse_json_response(response)
         except httpx.ConnectError as e:
             raise RCConnectionError(f"Failed to connect to {self._base_url}: {e}")
         except httpx.HTTPStatusError as e:
+            error_body = None
             try:
                 error_body = e.response.json()
-                message = error_body.get("message", str(e))
+                message = error_body.get("message") or error_body.get("error") or str(e)
             except Exception:
                 message = str(e)
             raise APIError(
                 f"API error {e.response.status_code}: {message}",
                 status_code=e.response.status_code,
+                response_body=error_body if isinstance(error_body, dict) else None,
             )
+        except RustChainError:
+            raise
         except Exception as e:
             raise RustChainError(f"Unexpected error: {e}")
 
@@ -148,22 +175,23 @@ class RustChainClient:
                     status_code=response.status_code,
                 )
             response.raise_for_status()
-            try:
-                return response.json()
-            except Exception:
-                return {"raw_response": response.text}
+            return self._parse_json_response(response)
         except httpx.ConnectError as e:
             raise RCConnectionError(f"Failed to connect to {self._base_url}: {e}")
         except httpx.HTTPStatusError as e:
+            error_body = None
             try:
                 error_body = e.response.json()
-                message = error_body.get("message", str(e))
+                message = error_body.get("message") or error_body.get("error") or str(e)
             except Exception:
                 message = str(e)
             raise APIError(
                 f"API error {e.response.status_code}: {message}",
                 status_code=e.response.status_code,
+                response_body=error_body if isinstance(error_body, dict) else None,
             )
+        except RustChainError:
+            raise
         except Exception as e:
             raise RustChainError(f"Unexpected error: {e}")
 
@@ -212,6 +240,22 @@ class RustChainClient:
             Health status dict with node info.
         """
         return await self._get_object("/health")
+
+    async def network_info(self) -> Dict[str, Any]:
+        """Get network info (``chain_id``, network, version) from ``/network/info``."""
+        return await self._get_object("/network/info")
+
+    async def get_chain_id(self) -> str:
+        """
+        The node's chain id, which signed transfers must bind (cross-network
+        replay protection). Fetched from ``/network/info`` once and cached.
+        """
+        if self._chain_id is None:
+            chain_id = (await self.network_info()).get("chain_id")
+            if not isinstance(chain_id, str) or not _CHAIN_ID_RE.fullmatch(chain_id):
+                raise APIError(f"Node returned invalid chain_id: {chain_id!r}")
+            self._chain_id = chain_id
+        return self._chain_id
 
     async def get_epoch(self) -> Dict[str, Any]:
         """
@@ -377,6 +421,8 @@ class RustChainClient:
         to_address: str,
         amount: float,
         fee: float = 0,
+        memo: str = "",
+        chain_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Build and submit a signed transfer using a RustChainWallet.
@@ -386,11 +432,34 @@ class RustChainClient:
             to_address: Recipient wallet address.
             amount: Amount to transfer in RTC.
             fee: Transaction fee in RTC.
+            memo: Optional transfer memo (signed).
+            chain_id: Chain id to bind into the signature. Defaults to the
+                node's own chain id (``/network/info``); never sent chain-less.
 
         Returns:
             Transaction result dict.
         """
-        transfer = wallet.sign_transfer(to_address, amount, fee)
+        explicit_chain_id = chain_id is not None
+        if not explicit_chain_id:
+            chain_id = await self.get_chain_id()
+        try:
+            return await self._submit_signed_with_wallet(wallet, to_address, amount, fee, memo, chain_id)
+        except APIError as e:
+            # A cached chain_id the node no longer recognizes (node switched
+            # networks): refetch once and re-sign with a fresh nonce.
+            mismatch = e.status_code == 400 and "chain_id does not match" in str(
+                e.response_body.get("error", "")
+            )
+            if explicit_chain_id or not mismatch:
+                raise
+            self._chain_id = None
+            chain_id = await self.get_chain_id()
+            return await self._submit_signed_with_wallet(wallet, to_address, amount, fee, memo, chain_id)
+
+    async def _submit_signed_with_wallet(self, wallet, to_address, amount, fee, memo, chain_id):
+        transfer = wallet.sign_transfer(
+            to_address, amount, fee, memo=memo, chain_id=chain_id
+        )
         return await self.transfer_signed(
             from_address=transfer["from_address"],
             to_address=transfer["to_address"],

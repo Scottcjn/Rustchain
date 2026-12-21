@@ -24,6 +24,12 @@ Fix:
     entropy_score = MAX(
         COALESCE(miner_attest_recent.entropy_score, 0),
         excluded.entropy_score)
+
+Note:
+  _save_attestation_to_db has since been removed: gossiped attestations no
+  longer write miner_attest_recent at all (see
+  tests/test_p2p_gossip_no_attest_write_peer_announce_caps.py). These tests
+  keep pinning the MAX() upsert semantics as SQL in this file.
 """
 
 import os

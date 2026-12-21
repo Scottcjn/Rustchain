@@ -4,8 +4,7 @@ Thanks for your interest in contributing to RustChain! We pay bounties in RTC to
 
 ## First-Time Contributor Quick Guide (10 RTC Bonus)
 
-> **Pro-tip:** Star the repo first! Starring repos is free and helps the community grow.
-> After your first PR is merged, you'll earn 10 RTC (≈ $1.00)!
+> **First-time contributor bonus:** After your first PR is reviewed and merged, you may qualify for 10 RTC under the project's contributor program. GitHub stars, follows, and reactions are not paid activities.
 
 New to RustChain? Get 10 RTC for your **first merged PR** — even for small improvements:
 
@@ -49,7 +48,7 @@ New to RustChain? Get 10 RTC for your **first merged PR** — even for small imp
 
 | Tier | RTC Range | Example |
 |------|-----------|---------|
-| Micro | 1-10 RTC | Star + share, small docs fixes |
+| Micro | 1-10 RTC | Small documentation fixes, verified bug reports |
 | Standard | 20-50 RTC | Docker setup, monitoring tools, calculators |
 | Major | 75-100 RTC | SDK, CLI tools, CI pipeline, Windows installer |
 | Critical | 100-150 RTC | Security audits, protocol work, bridges |
@@ -126,7 +125,6 @@ For package-specific work, use the closest local manifest or test folder:
 | Active Miners | `https://rustchain.org/api/miners` |
 | Current Epoch | `https://rustchain.org/epoch` |
 | Block Explorer | `https://rustchain.org/explorer/` |
-| wRTC Bridge | `https://bottube.ai/bridge` |
 
 ## RTC Payout Process
 
@@ -135,8 +133,9 @@ You do **not** need an RTC wallet address before opening your PR. If the PR is m
 1. PR gets reviewed and merged
 2. We comment asking for your wallet address
 3. RTC is transferred from the community fund
-4. Bridge RTC to wRTC (Solana) via [bottube.ai/bridge](https://bottube.ai/bridge)
-5. Trade on [Raydium](https://raydium.io/swap/?inputMint=sol&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X)
+4. Spend RTC on services in the ecosystem — see [Earn & Spend RTC](https://github.com/Scottcjn/rustchain-bounties/blob/main/docs/EARN_AND_SPEND.md)
+
+RTC is one way in, no way out: the wRTC bridge is disabled and there is no off-ramp. The reference rate is an internal accounting unit, not a market price.
 
 
 ## Documentation Quality Checklist
