@@ -41,7 +41,8 @@ def load_spec_datas():
     start = src.index("def _tcl_tk_datas")
     end = src.index("a = Analysis")
     namespace = {"os": os, "__name__": "spec_helper"}
-    exec(compile(src[start:end], "rustchain_windows_miner.spec", "exec"), namespace)
+    # Executes only the repo-controlled spec helper text, never external input.
+    exec(compile(src[start:end], "rustchain_windows_miner.spec", "exec"), namespace)  # nosec B102
     return namespace["_tcl_tk_datas"]
 
 
