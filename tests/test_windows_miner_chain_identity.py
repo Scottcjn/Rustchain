@@ -28,6 +28,17 @@ def load_miner_module():
     return module
 
 
+def isolate_tls_trust(module, monkeypatch, tmp_path):
+    """Keep the test independent of the developer's home directory.
+
+    The miner pins ``~/.rustchain/node_cert.pem`` (or ``RUSTCHAIN_CA_BUNDLE``)
+    when present, which adds a ``verify=`` kwarg to every request. Point both
+    at nothing so the expected request kwargs are the same on every machine.
+    """
+    monkeypatch.delenv("RUSTCHAIN_CA_BUNDLE", raising=False)
+    monkeypatch.setattr(module, "_CERT_PATH", str(tmp_path / "absent_node_cert.pem"))
+
+
 def make_miner(module):
     miner = module.RustChainMiner.__new__(module.RustChainMiner)
     miner.wallet_address = "RTCwallet"
@@ -41,8 +52,9 @@ def make_miner(module):
     return miner
 
 
-def test_eligibility_uses_configured_node_and_attested_wallet(monkeypatch):
+def test_eligibility_uses_configured_node_and_attested_wallet(monkeypatch, tmp_path):
     module = load_miner_module()
+    isolate_tls_trust(module, monkeypatch, tmp_path)
     miner = make_miner(module)
     captured = {}
 
@@ -98,8 +110,9 @@ def test_header_uses_wallet_identity_and_real_signature_shape(monkeypatch):
     }
 
 
-def test_submit_uses_configured_node_and_deduplicates_accepted_slot(monkeypatch):
+def test_submit_uses_configured_node_and_deduplicates_accepted_slot(monkeypatch, tmp_path):
     module = load_miner_module()
+    isolate_tls_trust(module, monkeypatch, tmp_path)
     miner = make_miner(module)
     captured = {}
     payload = {

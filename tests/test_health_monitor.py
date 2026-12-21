@@ -15,6 +15,8 @@ from unittest.mock import MagicMock, patch
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
 
+import node_health_monitor
+
 from node_health_monitor import (
     NodeHealthMonitor,
     NodeStatus,
@@ -70,7 +72,7 @@ class TestCheckNode(unittest.TestCase):
         self.monitor = NodeHealthMonitor(nodes=DEFAULT_NODES, timeout=3)
         self.url     = "http://50.28.86.131:8088"
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_healthy_node(self, mock_open):
         """A fast, valid JSON response → status=online."""
         mock_open.return_value = _make_response({"epoch": 42, "miners": 8})
@@ -81,7 +83,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertGreaterEqual(result.response_time_ms, 0)
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_slow_node(self, mock_open):
         """A node whose response time exceeds the threshold → status=slow."""
         def slow_open(*a, **kw):
@@ -95,7 +97,7 @@ class TestCheckNode(unittest.TestCase):
         result.status = "slow" if result.response_time_ms > SLOW_THRESHOLD_MS else "online"
         self.assertEqual(result.status, "slow")
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_timeout_marks_offline(self, mock_open):
         """A timeout exception → status=offline with error message."""
         mock_open.side_effect = TimeoutError("timed out")
@@ -104,7 +106,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertIsNone(result.response_time_ms)
         self.assertIsNotNone(result.error)
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_connection_refused_marks_offline(self, mock_open):
         """Connection refused → status=offline."""
         import socket
@@ -113,7 +115,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertEqual(result.status, "offline")
         self.assertIsNone(result.epoch)
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_http_error_marks_slow(self, mock_open):
         """HTTP 503 → status=slow (node is up but degraded)."""
         mock_open.side_effect = urllib.error.HTTPError(
@@ -124,7 +126,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertEqual(result.status, "slow")
         self.assertIn("503", result.error)
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_alternate_epoch_key(self, mock_open):
         """Nodes may use 'current_epoch' instead of 'epoch'."""
         mock_open.return_value = _make_response({"current_epoch": 99, "active_miners": 3})
@@ -132,7 +134,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertEqual(result.epoch,  99)
         self.assertEqual(result.miners,  3)
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_json_without_node_state_is_not_online(self, mock_open):
         """Empty JSON is a reply, not a node.
 
@@ -155,7 +157,7 @@ class TestCheckNode(unittest.TestCase):
         self.assertIsNotNone(result.response_time_ms,
                              "reachability information must not be lost")
 
-    @patch("urllib.request.urlopen")
+    @patch.object(node_health_monitor, "_urlopen_nofollow")
     def test_non_object_json_is_reachable_but_not_online(self, mock_open):
         """Wrong-shaped JSON still reports reachability, but is not a node.
 

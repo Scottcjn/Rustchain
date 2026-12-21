@@ -473,11 +473,14 @@ def test_extract_temporal_profile_defaults_malformed_optional_metrics():
         }
     })
 
+    # Malformed values still default to 0.0 without raising, and are now
+    # recorded as invalid so the temporal check does not silently drop them.
     assert profile == {
         "clock_drift_cv": 0.125,
         "thermal_variance": 0.0,
         "jitter_cv": 0.0,
         "cache_hierarchy_ratio": 0.0,
+        "invalid_metrics": ["cache_hierarchy_ratio", "jitter_cv", "thermal_variance"],
     }
 
 

@@ -732,6 +732,12 @@ def utxo_transfer():
             'message': 'to_address must be a canonical RustChain address: RTC followed by 40 lower-case hex characters',
         }), 400
 
+    if _dual_write and from_address == to_address:
+        return jsonify({
+            'error': 'Cannot transfer to self',
+            'code': 'SELF_TRANSFER_NOT_ALLOWED',
+        }), 400
+
     if amount_rtc <= 0:
         return jsonify({'error': 'Amount must be positive'}), 400
 
@@ -1036,31 +1042,55 @@ def utxo_transfer():
                  f"utxo_transfer_in:{from_address[:20]}:{memo[:30]}")
             )
 
-            # SECURITY(danaher-j / #2819 receiver residual): the UTXO output boxes
-            # this transfer just created (receiver at index 0, change at index 1)
-            # hold value that is ALSO reflected in the account model by the writes
-            # above (receiver credited, sender debited-with-change-retained). Under
-            # the dual-write model `balances` is the primary ledger and mirror boxes
-            # are its UTXO shadow, so every such output MUST be registered as
-            # account-mirror provenance. Otherwise the box is spendable via the UTXO
-            # path AND the account value is spendable via the account path = the same
-            # value spent twice. Registering them makes the unconditional mirror-input
-            # exclusion (above) block the UTXO path, forcing the value through the
-            # account path (which consumes the mirror on settle). apply_transaction
-            # exposes tx['tx_id']; the outputs of this tx are exactly the new boxes.
+            # SECURITY (#8388 / #2819): every output created by this dual-write
+            # transfer is a shadow of value already represented in `balances`.
+            # Mirror both the recipient output and sender change output. Leaving
+            # change unmirrored lets the same value be spent once through each
+            # ledger after dual-write is disabled. The account transfer path is
+            # the sole spend path for every mirrored output.
             tx_id = tx.get('tx_id')
-            if tx_id:
-                for b in conn.execute(
-                    "SELECT box_id, owner_address, value_nrtc FROM utxo_boxes "
-                    "WHERE transaction_id = ?",
-                    (tx_id,),
-                ).fetchall():  # fetchall-ok: bounded-by-schema (outputs of one transfer tx)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO account_mirror_boxes "
+            if not tx_id:
+                conn.rollback()
+                return jsonify({
+                    'error': 'UTXO transfer did not expose its transaction id',
+                    'code': 'DUAL_WRITE_TX_ID_MISSING',
+                }), 500
+
+            output_boxes = conn.execute(
+                "SELECT box_id, owner_address, value_nrtc FROM utxo_boxes "
+                "WHERE transaction_id = ? ORDER BY output_index",
+                (tx_id,),
+            ).fetchall()  # fetchall-ok: bounded-by-schema (one transfer's outputs)
+            if not output_boxes:
+                conn.rollback()
+                return jsonify({
+                    'error': 'UTXO transfer created no output boxes to mirror',
+                    'code': 'DUAL_WRITE_OUTPUTS_MISSING',
+                }), 500
+
+            # A uniqueness conflict is a state-integrity failure, not an uncaught
+            # 500. Roll back the UTXO spend and account/ledger writes atomically.
+            try:
+                for output_box in output_boxes:
+                    cursor = conn.execute(
+                        "INSERT INTO account_mirror_boxes "
                         "(box_id, account_wallet, value_nrtc, created_epoch) "
                         "VALUES (?,?,?,?)",
-                        (b['box_id'], b['owner_address'], b['value_nrtc'], slot),
+                        (output_box['box_id'], output_box['owner_address'],
+                         output_box['value_nrtc'], slot),
                     )
+                    if cursor.rowcount != 1:
+                        conn.rollback()
+                        return jsonify({
+                            'error': 'UTXO output mirror insertion failed',
+                            'code': 'DUAL_WRITE_MIRROR_INSERT_FAILED',
+                        }), 409
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return jsonify({
+                    'error': 'UTXO output already has conflicting mirror provenance',
+                    'code': 'DUAL_WRITE_MIRROR_CONFLICT',
+                }), 409
 
             # Consensus invariant (#2819): a wallet's unspent mirror value must never
             # exceed its account balance — mirror > balance IS the double-spend
