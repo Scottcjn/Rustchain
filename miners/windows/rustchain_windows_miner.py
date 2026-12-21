@@ -55,11 +55,14 @@ except Exception as e:
 
 # ── Ed25519 signing (GPT-5.4 audit finding #2) ──
 # Optional: if miner_crypto.py + PyNaCl are available, sign attestations
-# with Ed25519 over the canonical JSON of the full payload. Server-side
-# verification accepts both this scheme and the legacy sha512 fallback
-# (see PR #6426). Without signing, attestations are vulnerable to
-# wallet-hijack via MITM — fingerprint validation still passes but the
+# with Ed25519 over the canonical JSON of the full payload. When either is
+# missing the attestation is sent UNSIGNED (no signature / public_key /
+# signature_type fields at all): the node rejects a signature without its
+# public_key with 400 INCOMPLETE_SIGNATURE, so there is no "legacy"
+# pseudo-signature fallback. Without signing, attestations are vulnerable
+# to wallet-hijack via MITM — fingerprint validation still passes but the
 # server has no crypto binding between wallet field and sender.
+_CRYPTO_IMPORT_ERROR = ""
 try:
     from miner_crypto import (  # noqa: F401
         address_from_pubkey,
@@ -70,8 +73,11 @@ try:
     from miner_crypto import NACL_AVAILABLE
     # miner_crypto imports fine without PyNaCl; only claim crypto when it loaded.
     CRYPTO_AVAILABLE = bool(NACL_AVAILABLE)
-except ImportError:
+    if not CRYPTO_AVAILABLE:
+        _CRYPTO_IMPORT_ERROR = "PyNaCl is not installed"
+except ImportError as e:
     CRYPTO_AVAILABLE = False
+    _CRYPTO_IMPORT_ERROR = f"miner_crypto.py could not be imported ({e})"
     address_from_pubkey = canonical_json = get_or_create_keypair = sign_payload = None
 
 # Configuration
@@ -87,6 +93,15 @@ WALLET_FILE = WALLET_DIR / "wallet.json"
 HEADER_RETRY_BASE_SECONDS = 10
 HEADER_RETRY_CAP_SECONDS = 300
 HEADER_RETRYABLE_STATUS_CODES = frozenset((408, 425, 429))
+
+# A 4xx reply to an attestation means the node refused this client's request
+# (bad payload shape, signature policy, rate limit...). Re-sending every loop
+# tick cannot fix that and only hammers the node, so 4xx attest rejections
+# back off exponentially (10 s, 20 s, 40 s ... capped at 10 min) until one
+# succeeds. A 429 Retry-After header is honoured when it asks for longer.
+ATTEST_RETRY_BASE_SECONDS = 10
+ATTEST_RETRY_CAP_SECONDS = 600
+ATTEST_RETRY_AFTER_MAX_SECONDS = 3600
 
 # ---------------------------------------------------------------------------
 # Zephyr dual-mining configuration
@@ -175,6 +190,14 @@ class RustChainMiner:
         self.hw_info = self._get_hw_info()
         self.last_entropy = {}
         self.last_attestation_error = ""
+        # 4xx attest-rejection backoff state (see ATTEST_RETRY_* above).
+        self._attest_reject_attempts = 0
+        self._next_attest_at = 0.0
+        self.attest_retry_in_seconds = 0
+        # Non-empty when attestations go out unsigned because Ed25519 signing
+        # is unavailable. Logged once per run, not every cycle.
+        self.last_signing_warning = ""
+        self._unsigned_warning_emitted = False
         self.last_header_error = ""
         self.last_header_retryable = False
         self.header_retry_in_seconds = 0
@@ -377,11 +400,20 @@ class RustChainMiner:
         now = time.time()
 
         if now >= self.attestation_valid_until - 60:
+            if self._attest_backoff_remaining() > 0:
+                # Still backing off from a 4xx rejection: do not contact the
+                # node (the rejection was already reported once).
+                return False
             if not self.attest():
                 if callback:
                     message = "Attestation failed"
                     if self.last_attestation_error:
                         message = f"{message}: {self.last_attestation_error}"
+                    if self.attest_retry_in_seconds:
+                        message = (
+                            f"{message} (next attempt in "
+                            f"{int(round(self.attest_retry_in_seconds))}s)"
+                        )
                     callback({"type": "error", "message": message})
                 return False
             if callback:
@@ -502,6 +534,7 @@ class RustChainMiner:
         This allows the /attest/submit endpoint's validate_pow_proof() to
         apply the PoW bonus multiplier to this miner's RTC rewards.
         """
+        self.attest_retry_in_seconds = 0
         try:
             challenge_resp = requests.post(
                 f"{self.node_url}/attest/challenge", json={}, timeout=10
@@ -510,6 +543,7 @@ class RustChainMiner:
                 self.last_attestation_error = (
                     f"challenge rejected: {self._response_diagnostic(challenge_resp)}"
                 )
+                self._note_attest_rejection(challenge_resp)
                 return False
             challenge = challenge_resp.json()
             nonce = challenge.get("nonce") if isinstance(challenge, dict) else None
@@ -599,7 +633,10 @@ class RustChainMiner:
         # Sign the exact canonical JSON payload before adding signature fields.
         # The full-payload binding is required before hardware measurements can
         # affect vintage reward weight.
-        if CRYPTO_AVAILABLE and self.keypair:
+        # The node requires signature and public_key TOGETHER or not at all; a
+        # lone signature is rejected with 400 INCOMPLETE_SIGNATURE. So the
+        # three signature fields are only ever attached as a complete set.
+        if CRYPTO_AVAILABLE and self.keypair and self.public_key:
             try:
                 signature = sign_payload(
                     canonical_json(attestation), self.keypair["private_key"]
@@ -612,11 +649,8 @@ class RustChainMiner:
                     "attestation signing failed; falling through unsigned: %s", exc
                 )
         else:
-            # Legacy fallback — sha512 pseudo-signature. Server accepts but
-            # logs a warning. Real wallet-hijack protection requires PyNaCl.
-            msg = f"{nonce}:{self.miner_id}:{self.wallet_address}:{int(time.time())}"
-            attestation["signature"] = hashlib.sha512(msg.encode()).hexdigest()
-            attestation["signature_type"] = "sha512_legacy"
+            # Signing unavailable: submit UNSIGNED (no signature fields).
+            self._warn_unsigned_once()
 
         try:
             resp = requests.post(
@@ -625,11 +659,91 @@ class RustChainMiner:
             if resp.status_code == 200 and resp.json().get("ok"):
                 self.attestation_valid_until = time.time() + 580
                 self.last_attestation_error = ""
+                self._reset_attest_backoff()
                 return True
             self.last_attestation_error = f"submit rejected: {self._response_diagnostic(resp)}"
+            self._note_attest_rejection(resp)
         except Exception as e:
             self.last_attestation_error = f"submit request failed: {e}"
         return False
+
+    def _warn_unsigned_once(self):
+        """Tell the operator, once per run, that attestations are unsigned."""
+        message = (
+            "Ed25519 signing unavailable ("
+            + (_CRYPTO_IMPORT_ERROR or "no signing keypair")
+            + "); attestations are sent UNSIGNED. To sign them, install PyNaCl "
+            "(python -m pip install pynacl) and keep miner_crypto.py in the "
+            "SAME folder as this miner, then restart it."
+        )
+        self.last_signing_warning = message
+        if self._unsigned_warning_emitted:
+            return
+        self._unsigned_warning_emitted = True
+        try:
+            print(f"[SIGNING][WARN] {message}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _retry_after_seconds(resp):
+        """Parse a Retry-After header (delta-seconds or HTTP-date); 0 if none."""
+        headers = getattr(resp, "headers", None) or {}
+        try:
+            raw = headers.get("Retry-After")
+        except Exception:
+            raw = None
+        if raw is None:
+            return 0.0
+        raw = str(raw).strip()
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+                seconds = parsedate_to_datetime(raw).timestamp() - time.time()
+            except Exception:
+                return 0.0
+        if seconds != seconds or seconds <= 0:  # NaN or already elapsed
+            return 0.0
+        return min(seconds, ATTEST_RETRY_AFTER_MAX_SECONDS)
+
+    def _note_attest_rejection(self, resp, now=None):
+        """Schedule the next attest attempt after a 4xx rejection.
+
+        5xx replies and network errors keep the normal loop cadence (the node
+        may simply be restarting); only client-side rejections back off.
+        Returns the delay in seconds (0 when no backoff applies).
+        """
+        status = getattr(resp, "status_code", None)
+        if not isinstance(status, int) or not 400 <= status <= 499:
+            self.attest_retry_in_seconds = 0
+            return 0
+        self._attest_reject_attempts += 1
+        exponent = min(self._attest_reject_attempts - 1, 10)
+        base_delay = min(
+            ATTEST_RETRY_BASE_SECONDS * (2 ** exponent), ATTEST_RETRY_CAP_SECONDS
+        )
+        delay = min(base_delay * random.uniform(0.75, 1.25), ATTEST_RETRY_CAP_SECONDS)
+        if status == 429:
+            delay = max(delay, self._retry_after_seconds(resp))
+        if now is None:
+            now = time.monotonic()
+        self._next_attest_at = now + delay
+        self.attest_retry_in_seconds = delay
+        return delay
+
+    def _attest_backoff_remaining(self, now=None):
+        """Seconds left before another attest attempt is allowed (0 = go)."""
+        if now is None:
+            now = time.monotonic()
+        return max(0.0, self._next_attest_at - now)
+
+    def _reset_attest_backoff(self):
+        """Clear the 4xx backoff after an accepted attestation."""
+        self._attest_reject_attempts = 0
+        self._next_attest_at = 0.0
+        self.attest_retry_in_seconds = 0
 
     def _response_diagnostic(self, resp):
         """Return a compact HTTP failure description for operator logs."""

@@ -6698,10 +6698,20 @@ def _submit_attestation_impl():
     # must never fall through to the "unsigned" path (would strip auth silently).
     # ALWAYS-ON (input validation, not phase enforcement): identical in log_only.
     if bool(sig_hex) != bool(pubkey_hex):
+        # One line per reject so a looping half-signed client can be identified
+        # without a body capture. `miner` already passed the id charset check and
+        # client_ip comes from the trusted-proxy helper (never raw X-Forwarded-For).
+        print(f"[ATTEST/SIG] INCOMPLETE SIGNATURE: miner={str(miner)[:64]} "
+              f"ip={client_ip} sent={'signature' if sig_hex else 'public_key'}_only")
         return jsonify({
             "ok": False,
             "error": "incomplete_signature",
-            "message": "Both signature and public_key are required together",
+            "message": (
+                "Both signature and public_key are required together. "
+                "Send both fields for a signed attestation, or neither for an "
+                "unsigned one. If your miner sends only one of them, update it to "
+                "the latest release (and install PyNaCl + miner_crypto.py to sign)."
+            ),
             "code": "INCOMPLETE_SIGNATURE",
         }), 400
 
@@ -13792,22 +13802,19 @@ try:
             print(f"[ERROR] p2p request failed: {e!r}")
             return jsonify({"ok": False, "error": "internal_error"}), 400
 
-    # Start background sync unless an integration test explicitly disables it,
-    # or no shared RC_P2P_KEY is configured. Sync/external nodes have no fleet
-    # key: without it every gunicorn worker mints its own random HMAC key and
-    # each outbound sync request 401s every 30s (security audit 2026-09-02, A14).
-    if os.environ.get("RUSTCHAIN_DISABLE_P2P_AUTO_START") == "1":
-        pass
-    elif not os.environ.get("RC_P2P_KEY"):
-        print("[P2P] RC_P2P_KEY not set: legacy block sync not started (fleet-only); public API unaffected")
-    else:
+    # Legacy block sync is opt-in (RUSTCHAIN_ENABLE_P2P_BLOCK_SYNC=1): block
+    # application is still a stub, and without a shared key it fails closed.
+    # RUSTCHAIN_DISABLE_P2P_AUTO_START=1 always wins.
+    from rustchain_p2p_sync_secure import block_sync_autostart_decision
+    _start_sync, _sync_reason = block_sync_autostart_decision(peer_manager.auth_manager)
+    if _start_sync:
         block_sync.start()
 
     print("[P2P] [OK] Endpoints registered successfully")
     if block_sync.running:
         print("[P2P] [OK] Block sync started")
     else:
-        print("[P2P] [OK] Block sync auto-start disabled")
+        print(f"[P2P] [OK] Block sync not started: {_sync_reason}")
 
 except ImportError as e:
     print(f"[P2P] Module not available: {e}")
