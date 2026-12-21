@@ -839,6 +839,27 @@ class RustChainMiner:
         except Exception as e:
             return {"eligible": False, "reason": str(e)}
 
+    def check_health(self):
+        """Query the node's /health endpoint and return the parsed JSON body.
+
+        Returns the parsed dict on a 200 response, or a dict with
+        ``ok: False`` and an ``error`` key on any failure. Used by the
+        setup smoke test and by operators to confirm the node is reachable
+        before mining.
+        """
+        try:
+            response = requests.get(f"{self.node_url}/health", timeout=10)
+            if response.status_code == 200:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    return payload
+            return {
+                "ok": False,
+                "error": f"HTTP {getattr(response, 'status_code', 'unknown')}",
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def generate_header(self, slot):
         """Build the signed-header envelope accepted by the production node."""
         if not CRYPTO_AVAILABLE or not self.keypair or not self.public_key:
