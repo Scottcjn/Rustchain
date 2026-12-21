@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def _load_ledger_module():
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[1] / "rips" / "rustchain-core"
     package = "rustchain_core_utxo_test"
 
     for name, path in (
