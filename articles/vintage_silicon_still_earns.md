@@ -7,7 +7,7 @@ tags: blockchain, mining, depin, opensource
 
 Somewhere in a basement right now, a Power Mac G4 that shipped with Mac OS 9 is earning a cryptocurrency. It is not running a 4K render or a Rust benchmark. It is doing something the industry said old hardware was bad at: consensus.
 
-That is the core idea behind [RustChain](https://github.com/Scottcjn/Rustchain), an open-source Layer-1 blockchain that replaces Proof-of-Work and Proof-of-Stake with **Proof-of-Antiquity (PoA)**. Where Bitcoin rewards speed and Ethereum rewards stake, RustChain rewards *age*. The older the silicon, the higher the mining multiplier -- a PowerPC G4 earns around 2.5x, a SPARC workstation up to 2.9x, an ARM2 up to 4.0x, while a modern x86 box scrapes by at 1.0x.
+That is the core idea behind [RustChain](https://github.com/Scottcjn/Rustchain), an open-source Layer-1 blockchain that replaces Proof-of-Work and Proof-of-Stake with **Proof-of-Antiquity (PoA)**. Where Bitcoin rewards speed and Ethereum rewards stake, RustChain rewards *age*. The older the silicon, the higher the mining multiplier -- a PowerPC G4 earns around 2.5x, a SPARC workstation up to 2.9x, an ARM2 up to 4.0x, while a modern x86 box scrapes by at 0.8x.
 
 ## Why age over speed?
 
