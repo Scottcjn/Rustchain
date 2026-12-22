@@ -134,6 +134,8 @@ def install_transport(monkeypatch, routes):
                 body = None
         log.requests.append((request.method, request.url.path, body))
         route = routes.get((request.method, request.url.path))
+        if isinstance(route, Exception):
+            raise route
         if route is None:
             return httpx.Response(
                 404, json={"error": f"no fixture route for {request.url.path}"}
@@ -390,3 +392,64 @@ class TestHappyPathsUnchanged:
         assert "Attestation submitted" in result.output
         assert ("POST", "/attestation/submit") in log.paths()
         assert FakeWallet.sign_calls == [b"fixture-challenge-123"]
+
+
+# ---------------------------------------------------------------------------
+# Lost reply after submission: unknown outcome, never "safe to retry"
+# ---------------------------------------------------------------------------
+class TestLostReplyAfterSubmit:
+    def test_send_read_timeout_exits_1_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ReadTimeout(
+                "read timed out")
+        })
+        log = install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=1, needle="result unknown")
+        err = stderr_of(result)
+        assert "Check the sender balance before trying again" in err
+        assert "could pay twice" in err
+        assert "Transfer submitted" not in result.output
+        assert log.paths().count(("POST", "/wallet/transfer/signed")) == 1
+
+    def test_send_read_timeout_json_mode_reports_unknown(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ReadTimeout(
+                "read timed out")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args() + ["--json"])
+        assert_clean_error(result, exit_code=1, needle="unknown")
+        payload = json.loads(stderr_of(result).strip())
+        assert payload["status"] == "unknown"
+        assert payload["action"] == "check_balance_before_retry"
+        assert "could pay twice" in payload["error"]
+        assert "Transfer submitted" not in result.output
+
+    def test_send_400_rejection_no_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                400, json={"error": "invalid signature"})
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=1, needle="invalid signature")
+        err = stderr_of(result)
+        assert "result unknown" not in err
+        assert "could pay twice" not in err
+        assert "Transfer submitted" not in result.output
+
+    def test_send_connect_error_no_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ConnectError("refused")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=1, needle="Failed to connect")
+        err = stderr_of(result)
+        assert "result unknown" not in err
+        assert "could pay twice" not in err

@@ -24,7 +24,9 @@ import pytest
 from rustchain_sdk.client import RustChainClient
 from rustchain_sdk.exceptions import (
     APIError,
+    ConnectionError as SDKConnectionError,
     NonJSONResponseError,
+    ResponseLostError,
     TransferResultUnknownError,
 )
 
@@ -43,6 +45,8 @@ def make_client(routes, calls=None):
         if calls is not None:
             calls.append((request.method, request.url.path))
         route = routes.get((request.method, request.url.path))
+        if isinstance(route, Exception):
+            raise route
         if route is None:
             return httpx.Response(
                 404, json={"error": f"no fixture route for {request.url.path}"}
@@ -262,3 +266,127 @@ def test_http_error_non_json_body_unchanged():
         run(client.health())
     assert excinfo.value.status_code == 503
     assert "API error 503" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Lost reply after submission: same unknown outcome as a non-JSON 200
+# ---------------------------------------------------------------------------
+LOST_REPLY_EXCEPTIONS = [
+    httpx.ReadTimeout("read timed out"),
+    httpx.ReadError("connection dropped"),
+    httpx.RemoteProtocolError("peer closed connection"),
+]
+
+
+@pytest.mark.parametrize(
+    "lost", LOST_REPLY_EXCEPTIONS,
+    ids=["read_timeout", "read_error", "remote_protocol_error"],
+)
+def test_transfer_signed_lost_reply_result_unknown(lost):
+    calls = []
+    client = make_client(
+        {("POST", "/wallet/transfer/signed"): lost}, calls=calls
+    )
+    with pytest.raises(TransferResultUnknownError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert isinstance(excinfo.value, APIError)
+    assert excinfo.value.status_code is None
+    message = str(excinfo.value)
+    assert "Transfer result unknown" in message
+    assert "Check the sender balance before trying again" in message
+    assert "could pay twice" in message
+    assert calls.count(("POST", "/wallet/transfer/signed")) == 1
+
+
+def test_wallet_transfer_read_timeout_result_unknown_no_retry():
+    calls = []
+    client = make_client(
+        {
+            ("GET", "/network/info"): httpx.Response(
+                200, json={"chain_id": "rustchain-fixture-1"}
+            ),
+            ("POST", "/wallet/transfer/signed"): httpx.ReadTimeout(
+                "read timed out"
+            ),
+        },
+        calls=calls,
+    )
+    with pytest.raises(TransferResultUnknownError) as excinfo:
+        run(client.wallet_transfer_with_wallet(_FakeWallet(), TO_ADDR, "1", "0"))
+    assert "could pay twice" in str(excinfo.value)
+    # No chain_id refetch / re-sign retry after an unknown outcome.
+    assert calls.count(("POST", "/wallet/transfer/signed")) == 1
+    assert calls.count(("GET", "/network/info")) == 1
+
+
+def test_transfer_signed_connect_error_is_plain():
+    # Never reached the node: nothing was submitted, safe to retry,
+    # so no unknown-result warning.
+    client = make_client(
+        {("POST", "/wallet/transfer/signed"): httpx.ConnectError("refused")}
+    )
+    with pytest.raises(SDKConnectionError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert not isinstance(excinfo.value, TransferResultUnknownError)
+    assert "result unknown" not in str(excinfo.value)
+    assert "could pay twice" not in str(excinfo.value)
+
+
+def test_transfer_signed_400_rejection_is_plain():
+    # The node answered and rejected it: a plain APIError, no
+    # unknown-result wording.
+    client = make_client(
+        {
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                400, json={"error": "invalid signature"}
+            )
+        }
+    )
+    with pytest.raises(APIError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert not isinstance(excinfo.value, TransferResultUnknownError)
+    assert excinfo.value.status_code == 400
+    assert "result unknown" not in str(excinfo.value)
+    assert "could pay twice" not in str(excinfo.value)
+
+
+def test_lost_reply_on_non_transfer_post_is_not_unknown_transfer():
+    # The unknown-transfer warning is scoped to the submission point;
+    # other POSTs get the plain lost-reply error.
+    client = make_client(
+        {("POST", "/beacon/submit"): httpx.ReadTimeout("read timed out")}
+    )
+    with pytest.raises(ResponseLostError) as excinfo:
+        run(client.beacon_submit({"x": 1}))
+    assert not isinstance(excinfo.value, TransferResultUnknownError)
+    assert "could pay twice" not in str(excinfo.value)
