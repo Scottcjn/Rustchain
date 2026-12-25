@@ -22,7 +22,7 @@ import click
 from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
 from . import __version__
-from .exceptions import RustChainError
+from .exceptions import RustChainError, TransferResultUnknownError
 
 
 @click.group()
@@ -171,7 +171,12 @@ def wallet_send(
     node: str,
     as_json: bool,
 ):
-    """Send RTC from one wallet to another."""
+    """Send RTC from one wallet to another.
+
+    Exit codes: 0 = submitted, 1 = failed/rejected (safe to fix and
+    retry), 3 = result unknown -- the transfer may have been accepted,
+    so check the sender balance before retrying; never auto-retry on 3.
+    """
     words = seed_phrase.split()
     asyncio.run(_wallet_send(from_address, to_address, amount, fee, words, node, as_json))
 
@@ -215,6 +220,23 @@ async def _wallet_send(
                 click.echo(f"   Fee:      {fee} RTC")
                 click.echo(f"   Status:   {status}")
                 click.echo(f"   TX Hash:  {tx_hash}")
+    except TransferResultUnknownError as e:
+        # Not a plain failure: the transfer may have been accepted.
+        # Never let this read as "safe to retry".
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "status": "unknown",
+                        "error": str(e),
+                        "action": "check_balance_before_retry",
+                    }
+                ),
+                err=True,
+            )
+        else:
+            click.echo(f"⚠️  {e}", err=True)
+        sys.exit(3)  # unknown: not a plain failure, see --help
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)
