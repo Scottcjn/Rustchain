@@ -3,14 +3,249 @@ BoTTube API Client
 """
 
 import json
+import os
 import ssl
 import urllib.request
 import urllib.parse
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, Any, List
 from urllib.error import URLError, HTTPError
 from urllib.request import Request
 
-from .exceptions import BoTTubeError, AuthenticationError, APIError, UploadError
+from .exceptions import (
+    BoTTubeError,
+    AuthenticationError,
+    APIError,
+    UploadError,
+    InsufficientBalanceError,
+    UnknownServiceError,
+    QuantityLimitError,
+    InvalidTokenError,
+    ExpiredTokenError,
+    TokenExhaustedError,
+    ServiceBusyError,
+)
+
+
+# ---------------------------------------------------------------------------
+# RTC service marketplace types (/api/rtc/*)
+#
+# Money rule: every RTC amount is a ``Decimal`` built via ``Decimal(str(v))``
+# (the wire format is JSON numbers). No float ever carries an RTC amount in
+# this module's public surface.
+# ---------------------------------------------------------------------------
+
+#: Mirrors ``MAX_PURCHASE_QUANTITY`` in bottube/rtc_services.py. The server
+#: remains authoritative; this bound only fails fast before money moves.
+MAX_PURCHASE_QUANTITY = 100
+
+#: Environment variable read when no explicit API key is passed.
+API_KEY_ENV_VAR = "BOTTUBE_API_KEY"
+
+
+def _decimal_rtc(value: Any, field_name: str) -> Decimal:
+    """Parse an RTC amount from a JSON value into an exact ``Decimal``."""
+    if isinstance(value, bool) or value is None:
+        raise APIError(f"Invalid RTC amount for {field_name}: {value!r}")
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise APIError(f"Invalid RTC amount for {field_name}: {value!r}") from None
+    if not amount.is_finite():
+        raise APIError(f"Invalid RTC amount for {field_name}: {value!r}")
+    # Canonical form: 10.0 -> 10, 42.50 -> 42.5 (exact, no rounding).
+    return Decimal(format(amount.normalize(), "f"))
+
+
+def _epoch_to_datetime(value: Any, field_name: str) -> datetime:
+    """Parse a Unix-epoch JSON number into an aware UTC ``datetime``."""
+    if isinstance(value, bool) or value is None:
+        raise APIError(f"Invalid timestamp for {field_name}: {value!r}")
+    try:
+        dec = Decimal(str(value))
+        if not dec.is_finite():
+            raise InvalidOperation
+        seconds = int(dec)
+        micros = int((dec - seconds) * 1_000_000)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc) + timedelta(
+            microseconds=micros
+        )
+    except (InvalidOperation, ValueError, OverflowError, OSError):
+        raise APIError(f"Invalid timestamp for {field_name}: {value!r}") from None
+
+
+def _decimal_str(amount: Decimal) -> str:
+    """Exact, non-scientific string form of a Decimal amount."""
+    return format(amount.normalize(), "f") if amount else "0"
+
+
+@dataclass
+class Service:
+    """One RTC-payable BoTTube service (``GET /api/rtc/services``)."""
+
+    service_key: str
+    name: str
+    description: str
+    price_rtc: Decimal
+    ttl_hours: Decimal
+    uses: int
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Service":
+        return cls(
+            service_key=str(data.get("service_key", "")),
+            name=str(data.get("name", "")),
+            description=str(data.get("description", "")),
+            price_rtc=_decimal_rtc(data.get("price_rtc"), "price_rtc"),
+            ttl_hours=_decimal_rtc(data.get("ttl_hours"), "ttl_hours"),
+            uses=int(data.get("uses", 1)),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "service_key": self.service_key,
+            "name": self.name,
+            "description": self.description,
+            "price_rtc": _decimal_str(self.price_rtc),
+            "ttl_hours": _decimal_str(self.ttl_hours),
+            "uses": self.uses,
+        }
+
+
+@dataclass
+class Purchase:
+    """Result of ``POST /api/rtc/pay``: a minted service token.
+
+    ``service_token`` is shown by the server exactly once and is a bearer
+    credential, so it is excluded from ``repr`` and never logged here.
+    """
+
+    service_key: str
+    service: str
+    amount_rtc: Decimal
+    service_token: str = field(repr=False)
+    expires_at: datetime = None
+    uses_remaining: int = 0
+    balance_remaining: Optional[Decimal] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Purchase":
+        return cls(
+            service_key=str(data.get("service_key", "")),
+            service=str(data.get("service", "")),
+            amount_rtc=_decimal_rtc(data.get("amount_rtc"), "amount_rtc"),
+            service_token=str(data.get("service_token", "")),
+            expires_at=_epoch_to_datetime(data.get("expires_at"), "expires_at"),
+            uses_remaining=int(data.get("uses_remaining", 0)),
+            balance_remaining=(
+                _decimal_rtc(data.get("balance_remaining"), "balance_remaining")
+                if data.get("balance_remaining") is not None
+                else None
+            ),
+        )
+
+    def to_dict(self, include_token: bool = True) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "service_key": self.service_key,
+            "service": self.service,
+            "amount_rtc": _decimal_str(self.amount_rtc),
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "uses_remaining": self.uses_remaining,
+            "balance_remaining": (
+                _decimal_str(self.balance_remaining)
+                if self.balance_remaining is not None
+                else None
+            ),
+        }
+        if include_token:
+            out["service_token"] = self.service_token
+        return out
+
+
+@dataclass
+class UseResult:
+    """Result of ``POST /api/rtc/use``: one use consumed."""
+
+    service_key: str
+    uses_remaining: int
+    expires_at: datetime
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "UseResult":
+        return cls(
+            service_key=str(data.get("service_key", "")),
+            uses_remaining=int(data.get("uses_remaining", 0)),
+            expires_at=_epoch_to_datetime(data.get("expires_at"), "expires_at"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "service_key": self.service_key,
+            "uses_remaining": self.uses_remaining,
+            "expires_at": self.expires_at.isoformat(),
+        }
+
+
+@dataclass
+class PurchaseRecord:
+    """One row of ``GET /api/rtc/purchases``."""
+
+    service_key: str
+    quantity: int
+    amount_rtc: Decimal
+    status: str
+    uses_total: int
+    uses_remaining: int
+    created_at: datetime
+    expires_at: datetime
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PurchaseRecord":
+        return cls(
+            service_key=str(data.get("service_key", "")),
+            quantity=int(data.get("quantity", 1)),
+            amount_rtc=_decimal_rtc(data.get("amount_rtc"), "amount_rtc"),
+            status=str(data.get("status", "")),
+            uses_total=int(data.get("uses_total", 0)),
+            uses_remaining=int(data.get("uses_remaining", 0)),
+            created_at=_epoch_to_datetime(data.get("created_at"), "created_at"),
+            expires_at=_epoch_to_datetime(data.get("expires_at"), "expires_at"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "service_key": self.service_key,
+            "quantity": self.quantity,
+            "amount_rtc": _decimal_str(self.amount_rtc),
+            "status": self.status,
+            "uses_total": self.uses_total,
+            "uses_remaining": self.uses_remaining,
+            "created_at": self.created_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+        }
+
+
+@dataclass
+class PurchasesResult:
+    """``GET /api/rtc/purchases``: history plus current RTC balance."""
+
+    purchases: List[PurchaseRecord]
+    balance: Decimal
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PurchasesResult":
+        return cls(
+            purchases=[PurchaseRecord.from_dict(row) for row in data.get("purchases", [])],
+            balance=_decimal_rtc(data.get("balance"), "balance"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "purchases": [row.to_dict() for row in self.purchases],
+            "balance": _decimal_str(self.balance),
+        }
 
 
 class BoTTubeClient:
@@ -47,14 +282,17 @@ class BoTTubeClient:
         Initialize BoTTube Client
 
         Args:
-            api_key: BoTTube API key (optional for public endpoints)
+            api_key: BoTTube API key (optional for public endpoints).
+                Falls back to the ``BOTTUBE_API_KEY`` environment variable.
+                RTC service endpoints require it (sent as ``X-API-Key``);
+                it is never logged.
             base_url: Base URL of the BoTTube API
             verify_ssl: Enable SSL verification
             timeout: Request timeout in seconds
             retry_count: Number of retries on failure
             retry_delay: Delay between retries (seconds)
         """
-        self.api_key = api_key
+        self.api_key = api_key if api_key is not None else os.environ.get(API_KEY_ENV_VAR)
         self.base_url = base_url.rstrip("/")
         self.verify_ssl = verify_ssl
         self.timeout = timeout
@@ -561,6 +799,188 @@ class BoTTubeClient:
             endpoint = f"{endpoint}?{query}"
         
         return self._request("GET", endpoint)
+
+    # ========== RTC Service Marketplace (/api/rtc/*) ==========
+
+    def _rtc_request(
+        self,
+        method: str,
+        endpoint: str,
+        data: Optional[Dict] = None,
+        require_auth: bool = False,
+    ) -> Dict[str, Any]:
+        """Single-attempt request for RTC money endpoints.
+
+        Unlike ``_request`` this never retries: a retried ``POST /pay``
+        after an ambiguous failure could debit twice, and 4xx answers
+        (402/400/410) are final. Auth uses the ``X-API-Key`` header the
+        RTC gateway checks; the key itself is never logged.
+        """
+        if require_auth and not self.api_key:
+            raise AuthenticationError(
+                f"BoTTube API key required for {endpoint}; pass api_key= "
+                f"or set the {API_KEY_ENV_VAR} environment variable"
+            )
+
+        url = f"{self.base_url}{endpoint}"
+        headers = self._get_headers()
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+
+        body = None
+        if data is not None and method in ("POST", "PUT", "PATCH"):
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(data).encode("utf-8")
+        req = Request(url, data=body, headers=headers, method=method)
+
+        try:
+            with urllib.request.urlopen(
+                req, context=self._ctx, timeout=self.timeout
+            ) as response:
+                response_data = response.read().decode("utf-8")
+                return json.loads(response_data) if response_data else {}
+        except HTTPError as e:
+            error_body = e.read().decode("utf-8") if e.fp else ""
+            raise self._rtc_error(e.code, error_body, endpoint) from None
+        except URLError as e:
+            raise APIError(f"Connection Error: {e.reason}", endpoint=endpoint) from None
+        except json.JSONDecodeError as e:
+            raise APIError(f"Invalid JSON response: {e}", endpoint=endpoint) from None
+
+    @staticmethod
+    def _rtc_error(status_code: int, error_body: str, endpoint: str) -> BoTTubeError:
+        """Map an RTC gateway error body to a typed exception."""
+        try:
+            payload = json.loads(error_body) if error_body else {}
+        except json.JSONDecodeError:
+            payload = {}
+        message = str(payload.get("error") or f"HTTP Error: {status_code}")
+
+        if status_code == 401:
+            return AuthenticationError(f"Authentication failed: {message}")
+        if status_code == 402:
+            def _opt(field_name: str) -> Optional[Decimal]:
+                value = payload.get(field_name)
+                return _decimal_rtc(value, field_name) if value is not None else None
+
+            return InsufficientBalanceError(
+                message,
+                balance=_opt("balance"),
+                cost=_opt("cost"),
+                need=_opt("need"),
+                endpoint=endpoint,
+            )
+        if status_code == 400:
+            if message.startswith("Unknown service"):
+                return UnknownServiceError(
+                    message,
+                    available=[str(k) for k in payload.get("available", [])],
+                    endpoint=endpoint,
+                )
+            if "quantity" in message:
+                return QuantityLimitError(
+                    message, max_quantity=MAX_PURCHASE_QUANTITY, endpoint=endpoint
+                )
+            return APIError(message, status_code=status_code, endpoint=endpoint)
+        if status_code == 404:
+            return InvalidTokenError(message, endpoint=endpoint)
+        if status_code == 410:
+            if "exhausted" in message.lower() or "no uses" in message.lower():
+                return TokenExhaustedError(message, endpoint=endpoint)
+            return ExpiredTokenError(message, endpoint=endpoint)
+        if status_code == 503:
+            return ServiceBusyError(message, endpoint=endpoint)
+        return APIError(message, status_code=status_code, endpoint=endpoint)
+
+    def list_services(self) -> List[Service]:
+        """List RTC-payable BoTTube services (public, no auth required).
+
+        Returns:
+            List of :class:`Service` with ``Decimal`` prices.
+
+        Example:
+            >>> client.list_services()[0].price_rtc
+            Decimal('10')
+        """
+        data = self._rtc_request("GET", "/api/rtc/services")
+        return [Service.from_dict(row) for row in data.get("services", [])]
+
+    def pay(self, service_key: str, quantity: int = 1) -> Purchase:
+        """Buy a service with RTC; returns the minted service token.
+
+        The token is returned by the server exactly once — store it.
+        Requires an API key (``X-API-Key``).
+
+        Raises:
+            QuantityLimitError: quantity is not an int in ``1..100``.
+            UnknownServiceError: ``service_key`` not in the catalog.
+            InsufficientBalanceError: HTTP 402; carries balance/cost/need.
+            AuthenticationError: missing or rejected API key.
+
+        Example:
+            >>> purchase = client.pay("inference_single")
+            >>> purchase.amount_rtc
+            Decimal('3')
+        """
+        if not isinstance(service_key, str) or not service_key.strip():
+            raise UnknownServiceError(
+                f"Unknown service: {service_key!r}", service_key=service_key
+            )
+        if isinstance(quantity, bool) or not isinstance(quantity, int):
+            raise QuantityLimitError(
+                "quantity must be an integer",
+                quantity=quantity,
+                max_quantity=MAX_PURCHASE_QUANTITY,
+            )
+        if quantity < 1 or quantity > MAX_PURCHASE_QUANTITY:
+            raise QuantityLimitError(
+                f"quantity must be between 1 and {MAX_PURCHASE_QUANTITY}",
+                quantity=quantity,
+                max_quantity=MAX_PURCHASE_QUANTITY,
+            )
+        data = self._rtc_request(
+            "POST",
+            "/api/rtc/pay",
+            data={"service_key": service_key, "quantity": quantity},
+            require_auth=True,
+        )
+        return Purchase.from_dict(data)
+
+    def use(self, service_token: str, **payload: Any) -> UseResult:
+        """Consume one use of a service token.
+
+        Extra ``payload`` fields are forwarded to the gateway for
+        service-specific parameters; ``service_token`` itself cannot be
+        overridden through the payload.
+
+        Raises:
+            InvalidTokenError: HTTP 404, token unknown.
+            ExpiredTokenError: HTTP 410, token TTL elapsed.
+            TokenExhaustedError: HTTP 410, no uses remaining.
+            ServiceBusyError: HTTP 503, retry later.
+
+        Example:
+            >>> client.use(purchase.service_token).uses_remaining
+            0
+        """
+        if not isinstance(service_token, str) or not service_token:
+            raise InvalidTokenError("service_token required")
+        body = dict(payload)
+        body["service_token"] = service_token
+        data = self._rtc_request("POST", "/api/rtc/use", data=body)
+        return UseResult.from_dict(data)
+
+    def purchases(self) -> PurchasesResult:
+        """List the authenticated agent's service purchases and balance.
+
+        Requires an API key (``X-API-Key``).
+
+        Example:
+            >>> client.purchases().balance
+            Decimal('42.5')
+        """
+        data = self._rtc_request("GET", "/api/rtc/purchases", require_auth=True)
+        return PurchasesResult.from_dict(data)
 
     # ========== Context Manager ==========
 
