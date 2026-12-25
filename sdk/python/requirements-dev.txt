@@ -1,0 +1,12 @@
+# Dev/test dependencies for the RustChain Python SDK (bounty #17181).
+#
+# HTTP mocking choice for tests/test_cli.py: httpx.MockTransport behind the
+# real RustChainClient, injected with pytest's monkeypatch. No live network
+# is used by the test suite.
+pytest>=7.0
+click>=8.0
+httpx>=0.25
+cryptography>=41.0
+# Used by the pre-existing rustchain_sdk/tests/test_client.py suite:
+pytest-asyncio>=0.21
+respx>=0.20

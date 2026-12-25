@@ -1,0 +1,41 @@
+name: SDK Python CLI tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sdk/python/**"
+      - ".github/workflows/sdk-python.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "sdk/python/**"
+      - ".github/workflows/sdk-python.yml"
+
+jobs:
+  test-cli:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install SDK test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r sdk/python/requirements-dev.txt
+
+      - name: Run Python SDK CLI test suite (bounty #17181)
+        env:
+          PYTHONPATH: sdk/python
+        run: |
+          python -m pytest sdk/python/tests/test_cli.py \
+            sdk/python/rustchain_sdk/tests/test_cli_grammar.py -v
