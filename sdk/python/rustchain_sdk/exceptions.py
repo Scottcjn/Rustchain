@@ -72,8 +72,9 @@ class TransferResultUnknownError(APIError):
     """Raised when a signed transfer was submitted but its result is unknown.
 
     The node (or something in front of it) answered the submission with
-    a non-JSON body, or no usable reply arrived at all (read timeout,
-    dropped connection, protocol error), so there is no confirmation
+    a non-JSON body or an HTTP 5xx, or no usable reply arrived at all
+    (read timeout, dropped connection, protocol error), so there is no
+    confirmation
     either way: the transfer may or may not have been accepted.
     Callers must check the sender balance before retrying -- a retry signs a brand-new
     transfer and could pay twice.

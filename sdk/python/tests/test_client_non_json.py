@@ -390,3 +390,53 @@ def test_lost_reply_on_non_transfer_post_is_not_unknown_transfer():
         run(client.beacon_submit({"x": 1}))
     assert not isinstance(excinfo.value, TransferResultUnknownError)
     assert "could pay twice" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_transfer_signed_5xx_result_unknown(status):
+    client = make_client(
+        {
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                status, json={"error": "upstream unavailable"}
+            ),
+        }
+    )
+    with pytest.raises(TransferResultUnknownError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert excinfo.value.status_code == status
+    assert "result unknown" in str(excinfo.value)
+    assert "could pay twice" in str(excinfo.value)
+
+
+def test_transfer_signed_4xx_stays_plain_rejection():
+    client = make_client(
+        {
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                400, json={"error": "invalid signature"}
+            ),
+        }
+    )
+    with pytest.raises(APIError) as excinfo:
+        run(
+            client.transfer_signed(
+                from_address=FROM_ADDR,
+                to_address=TO_ADDR,
+                amount="1",
+                fee="0",
+                signature="02" * 64,
+                timestamp=1_700_000_000_000,
+                public_key=PUBKEY_HEX,
+            )
+        )
+    assert not isinstance(excinfo.value, TransferResultUnknownError)
+    assert excinfo.value.status_code == 400

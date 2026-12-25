@@ -171,7 +171,12 @@ def wallet_send(
     node: str,
     as_json: bool,
 ):
-    """Send RTC from one wallet to another."""
+    """Send RTC from one wallet to another.
+
+    Exit codes: 0 = submitted, 1 = failed/rejected (safe to fix and
+    retry), 3 = result unknown -- the transfer may have been accepted,
+    so check the sender balance before retrying; never auto-retry on 3.
+    """
     words = seed_phrase.split()
     asyncio.run(_wallet_send(from_address, to_address, amount, fee, words, node, as_json))
 
@@ -231,7 +236,7 @@ async def _wallet_send(
             )
         else:
             click.echo(f"⚠️  {e}", err=True)
-        sys.exit(1)
+        sys.exit(3)  # unknown: not a plain failure, see --help
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)

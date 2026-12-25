@@ -557,6 +557,20 @@ class RustChainClient:
                 "a retry signs a new transfer and could pay twice.",
                 status_code=getattr(e, "status_code", None),
             ) from e
+        except APIError as e:
+            # A 5xx (e.g. nginx 502/504 while the node is still working)
+            # does not prove rejection: the transfer may have gone
+            # through. A 4xx is a plain rejection and stays as-is.
+            if e.status_code is None or not 500 <= e.status_code < 600:
+                raise
+            raise TransferResultUnknownError(
+                "Transfer result unknown: the signed transfer was "
+                f"submitted, but the node replied HTTP {e.status_code}. "
+                "Check the sender balance before trying again -- "
+                "a retry signs a new transfer and could pay twice.",
+                status_code=e.status_code,
+                response_body=e.response_body,
+            ) from e
 
     # ─────────────────────────────────────────────────────────────────
     # Beacon
