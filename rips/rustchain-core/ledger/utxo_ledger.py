@@ -281,6 +281,12 @@ class UtxoSet:
             if total_out > total_in:
                 return False  # Spending more than available
 
+        # FIX(#8766/#8767): output box IDs must be unique within the
+        # transaction and must not collide with an existing or already-spent
+        # UTXO. A collision used to raise inside add_box mid-loop and the
+        # rollback restored only the spent inputs, so outputs created before
+        # the failure stayed behind (silent mint). Reject up front, before
+        # anything is spent. Same helper guards mempool admission below.
         if not self._output_ids_available(tx.outputs):
             return False
 
@@ -404,6 +410,14 @@ class TransactionPool:
             return False
 
         if not self._utxo_set._output_ids_available(tx.outputs):
+            return False
+
+        # FIX(#8767): Coinbase (input-less MINING_REWARD) is minted by the
+        # block producer only, and validated against the epoch reward schedule
+        # when it is applied. The mempool has no schedule, so admitting an
+        # input-less reward would become a free-mint path the moment pool
+        # transactions feed a block. Reject it outright here.
+        if tx.tx_type == TransactionType.MINING_REWARD and not tx.inputs:
             return False
 
         # Check for double-spend within pool
