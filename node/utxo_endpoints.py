@@ -24,7 +24,7 @@ import sqlite3
 import time
 from decimal import Decimal, InvalidOperation
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify
 
 from utxo_db import (
     DUST_THRESHOLD,
@@ -915,12 +915,15 @@ def utxo_transfer():
     effective_fee_nrtc = fee_nrtc + absorbed_fee_nrtc
 
     if _dual_write:
-        try:
-            effective_fee_i64_for_dual_write = _nrtc_to_account_i64(
-                effective_fee_nrtc, 'effective_fee_nrtc'
-            )
-        except ValueError as e:
-            return jsonify({'error': f'Invalid amount: {e}'}), 400
+        # Dual-write account model mirrors balances at microRTC precision (6 dp).
+        # The user's explicit fee_rtc was already verified upfront to have <= 6 dp.
+        # Any absorbed dust fee (< DUST_THRESHOLD) from UTXO coin selection may
+        # contain sub-microRTC (nanoRTC) remainder. Truncate the shadow fee to
+        # whole microRTC units so valid transfers are not rejected (#2819).
+        effective_fee_i64_for_dual_write = effective_fee_nrtc // (UNIT // ACCOUNT_UNIT)
+    # Sub-microRTC part of the fee that the account model cannot represent;
+    # logged after commit so truncation stays auditable.
+    remainder_nrtc = effective_fee_nrtc % (UNIT // ACCOUNT_UNIT) if _dual_write else 0
 
     # Build and apply UTXO transaction
     block_height = _current_slot_fn()
@@ -1128,6 +1131,12 @@ def utxo_transfer():
         raise
     finally:
         conn.close()
+
+    if remainder_nrtc:
+        current_app.logger.warning(
+            "Dual-write fee truncation: wallet=%s tx=%s remainder_nrtc=%d",
+            from_address, tx.get('tx_id'), remainder_nrtc,
+        )
 
     # --- response -----------------------------------------------------------
 
