@@ -21,7 +21,7 @@ import ed25519_pure  # noqa: E402
 
 try:
     from nacl.signing import SigningKey as NaclSigningKey, VerifyKey
-except Exception:  # pragma: no cover
+except ImportError:  # pragma: no cover
     NaclSigningKey = VerifyKey = None
 
 MODULE_PATH = HERE / "rustchain_mac_miner_v2.5.py"

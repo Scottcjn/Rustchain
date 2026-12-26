@@ -24,7 +24,7 @@ MINER_ARTIFACTS = {
     },
     "Darwin": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/macos/rustchain_mac_miner_v2.5.py",
-        "sha256": "cc080436fe786e8033dbd2f5e3c1218aa3c7bff36f95bd4f41c7688ef207c6fe",
+        "sha256": "afb81b1bdd66357294d7e122354925f984d24e047f6dad51f0e1a3624c920416",
     },
     "Windows": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/windows/rustchain_windows_miner.py",

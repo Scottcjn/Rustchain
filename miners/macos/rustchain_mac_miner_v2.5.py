@@ -52,7 +52,7 @@ except Exception:
     try:
         from ed25519_pure import SigningKey
         SIGNING_BACKEND = "pure-python"
-    except Exception:
+    except ImportError:
         SigningKey = None
         SIGNING_BACKEND = None
 SIGNING_AVAILABLE = SigningKey is not None
