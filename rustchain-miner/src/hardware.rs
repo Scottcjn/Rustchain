@@ -53,10 +53,13 @@ impl HardwareInfo {
             .map(|h| h.to_string_lossy().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
-        // Get CPU info
-        let cpu_info = sys.global_cpu_info();
-        // `name()` is the per-core label ("0", "cpu0"), not the model; use `brand()`.
-        let cpu = cpu_info.brand().trim().to_string();
+        // Get CPU info. In sysinfo 0.30 only the per-core entries carry the model name;
+        // `global_cpu_info()` has an empty brand on Linux, macOS and Windows alike.
+        let cpu = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .unwrap_or_default();
         #[cfg(target_os = "macos")]
         let cpu = if cpu.is_empty() {
             macos_cpu_brand().unwrap_or(cpu)
@@ -68,8 +71,11 @@ impl HardwareInfo {
         // Get memory info
         let memory_gb = sys.total_memory() / (1024 * 1024 * 1024);
 
-        // Detect CPU family and architecture
-        let (family, arch) = detect_cpu_family_arch(&cpu, &machine);
+        // Family and arch label. Deliberately without the CPU brand: `arch` is part of the
+        // miner ID, the default wallet and the node's serial binding, and no brand was ever
+        // available here before. Passing it now would turn "apple_silicon-..." into "m2-..."
+        // and move existing miners to a new wallet. The node classifies the CPU from `cpu`.
+        let (family, arch) = detect_cpu_family_arch("", &machine);
 
         // Get serial number (platform-specific)
         let serial = get_hardware_serial();
@@ -451,6 +457,24 @@ fn get_mac_addresses() -> Vec<String> {
 // Need hostname crate
 fn _hostname_fallback() -> String {
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::{detect_cpu_family_arch, HardwareInfo};
+
+    #[test]
+    fn collected_arch_ignores_the_cpu_brand() {
+        let hw = HardwareInfo::collect().unwrap();
+        assert_eq!((hw.family, hw.arch), detect_cpu_family_arch("", &hw.machine));
+    }
+
+    #[test]
+    fn labels_existing_miner_ids_are_built_on() {
+        let label = |machine: &str| detect_cpu_family_arch("", machine).1;
+        assert_eq!(label("aarch64"), "apple_silicon");
+        assert_eq!(label("x86_64"), "modern");
+    }
 }
 
 #[cfg(test)]
