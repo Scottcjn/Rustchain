@@ -26,6 +26,17 @@ from enum import Enum
 from ..config.chain_params import ONE_RTC, GENESIS_HASH
 
 
+def _is_amount(value: Any) -> bool:
+    """Return whether a value is a plain integer nanoRTC amount.
+
+    ``bool`` is excluded because it subclasses ``int``. Floats, including
+    ``NaN`` and infinities, must not reach the conservation comparisons:
+    comparisons with ``NaN`` are false in both directions and can otherwise
+    bypass the fee/output bounds.
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 # =============================================================================
 # UTXO Box (Ergo-Compatible)
 # =============================================================================
@@ -53,6 +64,8 @@ class Box:
     registers: Dict[str, bytes] = field(default_factory=dict)  # R4-R9
 
     def __post_init__(self):
+        if not _is_amount(self.value) or self.value <= 0:
+            raise ValueError(f"Box value must be strictly positive (nanoRTC > 0), got {self.value}")
         if not self.box_id:
             self.box_id = self._compute_id()
 
@@ -266,6 +279,19 @@ class UtxoSet:
         Returns:
             True if successful, False if validation fails
         """
+        # Validate: fee must be a non-negative integer
+        if not _is_amount(tx.fee) or tx.fee < 0:
+            return False
+
+        # Validate: all output values must be strictly positive integers
+        if any(not _is_amount(out.value) or out.value <= 0 for out in tx.outputs):
+            return False
+
+        # Validate: input box IDs must be distinct within the transaction
+        input_ids = [inp.box_id for inp in tx.inputs]
+        if len(input_ids) != len(set(input_ids)):
+            return False
+
         # Validate: all inputs must exist and not be spent
         input_boxes = []
         for inp in tx.inputs:
@@ -280,6 +306,10 @@ class UtxoSet:
             total_out = tx.total_output_value() + tx.fee
             if total_out > total_in:
                 return False  # Spending more than available
+        else:
+            # Coinbase / Mining reward transaction validation
+            if tx.tx_type != TransactionType.MINING_REWARD or tx.fee != 0:
+                return False
 
         # FIX(#8766/#8767): output box IDs must be unique within the
         # transaction and must not collide with an existing or already-spent
@@ -409,6 +439,17 @@ class TransactionPool:
         if tx.tx_id in self._pending:
             return False
 
+        # Check for a non-negative integer fee and positive integer outputs
+        if not _is_amount(tx.fee) or tx.fee < 0:
+            return False
+        if any(not _is_amount(out.value) or out.value <= 0 for out in tx.outputs):
+            return False
+
+        # Check for duplicate inputs within transaction
+        input_ids = [inp.box_id for inp in tx.inputs]
+        if len(input_ids) != len(set(input_ids)):
+            return False
+
         if not self._utxo_set._output_ids_available(tx.outputs):
             return False
 
@@ -420,11 +461,23 @@ class TransactionPool:
         if tx.tx_type == TransactionType.MINING_REWARD and not tx.inputs:
             return False
 
-        # Check for double-spend within pool
+        # Check for double-spend within pool and existence in UTXO set
+        total_in = 0
         for inp in tx.inputs:
             if inp.box_id in self._by_input:
                 return False
-            if not self._utxo_set.get_box(inp.box_id):
+            box = self._utxo_set.get_box(inp.box_id)
+            if not box:
+                return False
+            total_in += box.value
+
+        # Conservation check for non-coinbase transactions; empty inputs must be MINING_REWARD with fee == 0
+        if not tx.inputs:
+            if tx.tx_type != TransactionType.MINING_REWARD or tx.fee != 0:
+                return False
+        else:
+            total_out = tx.total_output_value() + tx.fee
+            if total_out > total_in:
                 return False
 
         # Add to pool
