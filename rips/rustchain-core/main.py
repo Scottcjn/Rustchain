@@ -182,14 +182,7 @@ class RustChainNode:
         if block:
             # Apply mining rewards
             for miner in block.miners:
-                tx = Transaction.mining_reward(
-                    miner_wallet=miner.wallet,
-                    reward_amount=miner.reward,
-                    block_height=block.height,
-                    antiquity_score=miner.antiquity_score,
-                    hardware_model=miner.hardware_model,
-                )
-                self.utxo_set.apply_transaction(tx, block.height)
+                self._apply_miner_reward(miner, block.height)
 
             # Broadcast block
             self.network.broadcast_block(block.__dict__)
@@ -197,6 +190,25 @@ class RustChainNode:
             print(f"Block #{block.height} produced! "
                   f"{len(block.miners)} miners, "
                   f"{block.total_reward / 100_000_000:.2f} RTC distributed")
+
+    def _apply_miner_reward(self, miner, block_height: int) -> bool:
+        """Apply one miner's coinbase reward to the UTXO set.
+
+        FIX(#8767): a share whose antiquity score rounds the reward down to 0
+        would construct a Box(value=0); the guard keeps such miners from
+        reaching the ledger so a zero-reward share can never abort block
+        processing partway through.
+        """
+        if miner.reward <= 0:
+            return False
+        tx = Transaction.mining_reward(
+            miner_wallet=miner.wallet,
+            reward_amount=miner.reward,
+            block_height=block_height,
+            antiquity_score=miner.antiquity_score,
+            hardware_model=miner.hardware_model,
+        )
+        return self.utxo_set.apply_transaction(tx, block_height)
 
     # =========================================================================
     # API Methods

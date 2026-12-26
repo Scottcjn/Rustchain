@@ -134,6 +134,8 @@ def install_transport(monkeypatch, routes):
                 body = None
         log.requests.append((request.method, request.url.path, body))
         route = routes.get((request.method, request.url.path))
+        if isinstance(route, Exception):
+            raise route
         if route is None:
             return httpx.Response(
                 404, json={"error": f"no fixture route for {request.url.path}"}
@@ -223,7 +225,7 @@ class TestNonJson200:
             cli.main, ["wallet", "balance", FROM_ADDR, "--node", NODE])
         assert_clean_error(result, exit_code=1, needle="non-JSON")
 
-    def test_send_non_json_200_exits_1_no_success_message(
+    def test_send_non_json_200_exits_3_no_success_message(
             self, runner, monkeypatch, fake_wallet):
         routes = ok_routes({
             ("POST", "/wallet/transfer/signed"): httpx.Response(
@@ -231,7 +233,30 @@ class TestNonJson200:
         })
         install_transport(monkeypatch, routes)
         result = runner.invoke(cli.main, send_args())
-        assert_clean_error(result, exit_code=1, needle="non-JSON")
+        assert_clean_error(result, exit_code=3, needle="non-JSON")
+        assert "Transfer submitted" not in result.output
+        # Maintainer follow-up on #8796: a non-JSON reply to a submitted
+        # transfer means the result is unknown, not merely failed. The
+        # message must tell the user to check the balance before any
+        # retry, because a retry signs a new transfer (double-pay risk).
+        err = stderr_of(result)
+        assert "Transfer result unknown" in err
+        assert "Check the sender balance before trying again" in err
+        assert "could pay twice" in err
+
+    def test_send_non_json_200_json_mode_reports_unknown(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                200, text="gateway splash page")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args() + ["--json"])
+        assert_clean_error(result, exit_code=3, needle="unknown")
+        payload = json.loads(stderr_of(result).strip())
+        assert payload["status"] == "unknown"
+        assert payload["action"] == "check_balance_before_retry"
+        assert "could pay twice" in payload["error"]
         assert "Transfer submitted" not in result.output
 
     def test_send_non_json_network_info_exits_1(
@@ -239,9 +264,14 @@ class TestNonJson200:
         routes = ok_routes({
             ("GET", "/network/info"): httpx.Response(200, text="not json")
         })
-        install_transport(monkeypatch, routes)
+        log = install_transport(monkeypatch, routes)
         result = runner.invoke(cli.main, send_args())
         assert_clean_error(result, exit_code=1, needle="non-JSON")
+        # The failure happened before signing/submitting, so the result
+        # is NOT unknown: no double-pay warning, and no transfer POST.
+        assert "result unknown" not in stderr_of(result)
+        assert "could pay twice" not in stderr_of(result)
+        assert ("POST", "/wallet/transfer/signed") not in log.paths()
 
     def test_node_non_json_200_exits_1(self, runner, monkeypatch):
         routes = ok_routes({
@@ -362,3 +392,90 @@ class TestHappyPathsUnchanged:
         assert "Attestation submitted" in result.output
         assert ("POST", "/attestation/submit") in log.paths()
         assert FakeWallet.sign_calls == [b"fixture-challenge-123"]
+
+
+# ---------------------------------------------------------------------------
+# Lost reply after submission: unknown outcome, never "safe to retry"
+# ---------------------------------------------------------------------------
+class TestLostReplyAfterSubmit:
+    def test_send_read_timeout_exits_3_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ReadTimeout(
+                "read timed out")
+        })
+        log = install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=3, needle="result unknown")
+        err = stderr_of(result)
+        assert "Check the sender balance before trying again" in err
+        assert "could pay twice" in err
+        assert "Transfer submitted" not in result.output
+        assert log.paths().count(("POST", "/wallet/transfer/signed")) == 1
+
+    def test_send_read_timeout_json_mode_reports_unknown(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ReadTimeout(
+                "read timed out")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args() + ["--json"])
+        assert_clean_error(result, exit_code=3, needle="unknown")
+        payload = json.loads(stderr_of(result).strip())
+        assert payload["status"] == "unknown"
+        assert payload["action"] == "check_balance_before_retry"
+        assert "could pay twice" in payload["error"]
+        assert "Transfer submitted" not in result.output
+
+    def test_send_400_rejection_no_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                400, json={"error": "invalid signature"})
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=1, needle="invalid signature")
+        err = stderr_of(result)
+        assert "result unknown" not in err
+        assert "could pay twice" not in err
+        assert "Transfer submitted" not in result.output
+
+    def test_send_connect_error_no_unknown_wording(
+            self, runner, monkeypatch, fake_wallet):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.ConnectError("refused")
+        })
+        install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=1, needle="Failed to connect")
+        err = stderr_of(result)
+        assert "result unknown" not in err
+        assert "could pay twice" not in err
+
+
+class TestServerErrorAfterSubmit:
+    @pytest.mark.parametrize("status", [500, 502, 504])
+    def test_send_5xx_exits_3_unknown_wording(
+            self, runner, monkeypatch, fake_wallet, status):
+        routes = ok_routes({
+            ("POST", "/wallet/transfer/signed"): httpx.Response(
+                status, json={"error": "upstream unavailable"})
+        })
+        log = install_transport(monkeypatch, routes)
+        result = runner.invoke(cli.main, send_args())
+        assert_clean_error(result, exit_code=3, needle="result unknown")
+        err = stderr_of(result)
+        assert f"HTTP {status}" in err
+        assert "Check the sender balance before trying again" in err
+        assert "could pay twice" in err
+        assert "Transfer submitted" not in result.output
+        assert log.paths().count(("POST", "/wallet/transfer/signed")) == 1
+
+    def test_send_help_documents_exit_3(self, runner):
+        result = runner.invoke(cli.main, ["wallet", "send", "--help"])
+        assert result.exit_code == 0
+        help_text = " ".join(result.output.split())
+        assert "3 = result unknown" in help_text
+        assert "never auto-retry on 3" in help_text

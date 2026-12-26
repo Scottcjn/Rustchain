@@ -256,6 +256,15 @@ class UtxoSet:
         """Get total balance for an address"""
         return sum(box.value for box in self.get_boxes_for_address(address))
 
+    def _output_ids_available(self, outputs: List[Box]) -> bool:
+        output_ids = [output.box_id for output in outputs]
+        if len(output_ids) != len(set(output_ids)):
+            return False
+        return not any(
+            box_id in self._boxes or box_id in self._spent
+            for box_id in output_ids
+        )
+
     def apply_transaction(self, tx: Transaction, block_height: int) -> bool:
         """
         Atomically apply a transaction.
@@ -302,8 +311,18 @@ class UtxoSet:
             if tx.tx_type != TransactionType.MINING_REWARD or tx.fee != 0:
                 return False
 
+        # FIX(#8766/#8767): output box IDs must be unique within the
+        # transaction and must not collide with an existing or already-spent
+        # UTXO. A collision used to raise inside add_box mid-loop and the
+        # rollback restored only the spent inputs, so outputs created before
+        # the failure stayed behind (silent mint). Reject up front, before
+        # anything is spent. Same helper guards mempool admission below.
+        if not self._output_ids_available(tx.outputs):
+            return False
+
         # Atomic application: spend inputs, create outputs
         spent_boxes = []
+        created_boxes = []
         try:
             # Spend all inputs
             for inp in tx.inputs:
@@ -321,10 +340,15 @@ class UtxoSet:
                 # Derive owner address from proposition
                 owner = self._proposition_to_address(output.proposition_bytes)
                 self.add_box(output, owner)
+                created_boxes.append((output.box_id, owner))
 
             return True
 
         except Exception as e:
+            for box_id, owner in created_boxes:
+                self._boxes.pop(box_id, None)
+                self._by_address.get(owner, set()).discard(box_id)
+
             # Rollback on failure: restore spent boxes to UTXO set
             # FIX(#4182): Previously, spent boxes were not restored on failure,
             # causing permanent fund destruction when output creation failed.
@@ -424,6 +448,17 @@ class TransactionPool:
         # Check for duplicate inputs within transaction
         input_ids = [inp.box_id for inp in tx.inputs]
         if len(input_ids) != len(set(input_ids)):
+            return False
+
+        if not self._utxo_set._output_ids_available(tx.outputs):
+            return False
+
+        # FIX(#8767): Coinbase (input-less MINING_REWARD) is minted by the
+        # block producer only, and validated against the epoch reward schedule
+        # when it is applied. The mempool has no schedule, so admitting an
+        # input-less reward would become a free-mint path the moment pool
+        # transactions feed a block. Reject it outright here.
+        if tx.tx_type == TransactionType.MINING_REWARD and not tx.inputs:
             return False
 
         # Check for double-spend within pool and existence in UTXO set

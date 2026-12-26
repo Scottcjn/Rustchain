@@ -230,7 +230,7 @@ class TestUtxoConservation(unittest.TestCase):
         )
 
     def test_valid_mining_reward_applies_and_enters_mempool(self):
-        """A valid MINING_REWARD transaction succeeds at apply and enters mempool."""
+        """A valid MINING_REWARD applies directly but is kept out of the mempool (#8767)."""
         pool = TransactionPool(self.utxo)
         valid_reward = Transaction.mining_reward(
             miner_wallet=self.miner_wallet,
@@ -240,9 +240,11 @@ class TestUtxoConservation(unittest.TestCase):
             hardware_model="iMac_G5",
         )
 
-        self.assertTrue(
+        # #8767: the mempool never admits an input-less coinbase; only the
+        # block producer applies it directly.
+        self.assertFalse(
             pool.add_transaction(valid_reward),
-            "Valid MINING_REWARD must be accepted by mempool",
+            "Input-less MINING_REWARD must not be admitted by the mempool",
         )
         self.assertTrue(
             self.utxo.apply_transaction(valid_reward, block_height=2),
