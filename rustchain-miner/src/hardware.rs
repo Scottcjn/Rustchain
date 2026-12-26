@@ -53,16 +53,29 @@ impl HardwareInfo {
             .map(|h| h.to_string_lossy().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
-        // Get CPU info
-        let cpu_info = sys.global_cpu_info();
-        let cpu = cpu_info.name().to_string();
+        // Get CPU info. In sysinfo 0.30 only the per-core entries carry the model name;
+        // `global_cpu_info()` has an empty brand on Linux, macOS and Windows alike.
+        let cpu = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let cpu = if cpu.is_empty() {
+            macos_cpu_brand().unwrap_or(cpu)
+        } else {
+            cpu
+        };
         let cores = sys.cpus().len();
 
         // Get memory info
         let memory_gb = sys.total_memory() / (1024 * 1024 * 1024);
 
-        // Detect CPU family and architecture
-        let (family, arch) = detect_cpu_family_arch(&cpu, &machine);
+        // Family and arch label. Deliberately without the CPU brand: `arch` is part of the
+        // miner ID, the default wallet and the node's serial binding, and no brand was ever
+        // available here before. Passing it now would turn "apple_silicon-..." into "m2-..."
+        // and move existing miners to a new wallet. The node classifies the CPU from `cpu`.
+        let (family, arch) = detect_cpu_family_arch("", &machine);
 
         // Get serial number (platform-specific)
         let serial = get_hardware_serial();
@@ -228,6 +241,30 @@ fn detect_cpu_family_arch(cpu: &str, machine: &str) -> (String, String) {
     ("unknown".to_string(), "unknown".to_string())
 }
 
+/// CPU model from sysctl (e.g. "Apple A18 Pro", "Apple M2").
+#[cfg(target_os = "macos")]
+fn macos_cpu_brand() -> Option<String> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()?;
+    let brand = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!brand.is_empty()).then_some(brand)
+}
+
+/// Validate one `networksetup` "Ethernet Address:" value: exactly six
+/// two-digit hex groups separated by ':', not all zero. Returns it lowercased.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_hw_mac(raw: &str) -> Option<String> {
+    let mac = raw.trim().to_lowercase();
+    let groups: Vec<&str> = mac.split(':').collect();
+    let well_formed = groups.len() == 6
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()));
+    (well_formed && mac != "00:00:00:00:00:00").then_some(mac)
+}
+
 /// Get hardware serial number (platform-specific)
 #[cfg(target_os = "macos")]
 fn get_hardware_serial() -> Option<String> {
@@ -346,6 +383,33 @@ fn get_mac_addresses() -> Vec<String> {
 
     #[cfg(target_os = "macos")]
     {
+        // Burned-in hardware MACs. `ifconfig` only shows per-network private
+        // (randomized) addresses on modern macOS, which churn and trip the
+        // node's MAC_MAX_UNIQUE_PER_DAY limit.
+        if let Ok(output) = std::process::Command::new("networksetup")
+            .arg("-listallhardwareports")
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Ethernet Address:") {
+                    if let Some(mac) = normalize_hw_mac(rest) {
+                        if !macs.contains(&mac) {
+                            macs.push(mac);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if macs.is_empty() {
+        eprintln!(
+            "[hardware] networksetup gave no burned-in MAC; falling back to ifconfig. \
+             On modern macOS these may be private (randomized) Wi-Fi addresses, \
+             so the hardware fingerprint can change between networks."
+        );
         if let Ok(output) = std::process::Command::new("ifconfig").output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
@@ -393,4 +457,51 @@ fn get_mac_addresses() -> Vec<String> {
 // Need hostname crate
 fn _hostname_fallback() -> String {
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::{detect_cpu_family_arch, HardwareInfo};
+
+    #[test]
+    fn collected_arch_ignores_the_cpu_brand() {
+        let hw = HardwareInfo::collect().unwrap();
+        assert_eq!((hw.family, hw.arch), detect_cpu_family_arch("", &hw.machine));
+    }
+
+    #[test]
+    fn labels_existing_miner_ids_are_built_on() {
+        let label = |machine: &str| detect_cpu_family_arch("", machine).1;
+        assert_eq!(label("aarch64"), "apple_silicon");
+        assert_eq!(label("x86_64"), "modern");
+    }
+}
+
+#[cfg(test)]
+mod mac_tests {
+    use super::normalize_hw_mac;
+
+    #[test]
+    fn accepts_well_formed_mac_and_lowercases() {
+        assert_eq!(
+            normalize_hw_mac(" A4:83:E7:0B:1C:2D "),
+            Some("a4:83:e7:0b:1c:2d".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_zero_mac() {
+        for bad in [
+            "",
+            "N/A",
+            "00:00:00:00:00:00",
+            "zz:83:e7:0b:1c:2d", // non-hex, right length
+            "a4:83:e7:0b:1c",    // too few groups
+            "a4:83:e7:0b:1c:2d:ee",
+            "a4-83-e7-0b-1c-2d",  // wrong separator
+            "a483:e7:0b:1c:2d:0", // 17 chars, wrong grouping
+        ] {
+            assert_eq!(normalize_hw_mac(bad), None, "{bad:?} should be rejected");
+        }
+    }
 }

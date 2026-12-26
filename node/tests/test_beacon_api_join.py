@@ -1,5 +1,10 @@
+import hashlib
+import json
 import sqlite3
+import time
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from flask import Flask
 
 import beacon_api
@@ -69,23 +74,57 @@ def test_beacon_join_accepts_32_byte_ed25519_pubkey(tmp_path, monkeypatch):
     assert response.get_json()["ok"] is True
 
 
-def _join(client, agent_id, pubkey_hex="22" * 32, name=None):
+def _new_key():
+    private_key = Ed25519PrivateKey.generate()
+    pubkey_hex = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    return private_key, pubkey_hex
+
+
+def _signed_headers(private_key, agent_id, body_bytes):
+    """Beacon contract-agent signature over method/path/body hash/ts/nonce/id."""
+    timestamp = str(int(time.time()))
+    nonce = hashlib.blake2b(f"{agent_id}:{time.time_ns()}".encode(), digest_size=16).hexdigest()
+    message = "\n".join([
+        "POST", "/beacon/join", hashlib.sha256(body_bytes).hexdigest(),
+        timestamp, nonce, agent_id,
+    ]).encode("utf-8")
+    return {
+        "X-Agent-Id": agent_id,
+        "X-Agent-Timestamp": timestamp,
+        "X-Agent-Nonce": nonce,
+        "X-Agent-Signature": private_key.sign(message).hex(),
+    }
+
+
+def _join(client, agent_id, pubkey_hex="22" * 32, name=None, private_key=None):
     body = {"agent_id": agent_id, "pubkey_hex": pubkey_hex}
     if name is not None:
         body["name"] = name
-    return client.post("/beacon/join", json=body)
+    if private_key is None:
+        return client.post("/beacon/join", json=body)
+    body_bytes = json.dumps(body).encode("utf-8")
+    return client.post(
+        "/beacon/join",
+        data=body_bytes,
+        content_type="application/json",
+        headers=_signed_headers(private_key, agent_id, body_bytes),
+    )
 
 
 def test_beacon_join_does_not_unban_banned_agent(tmp_path, monkeypatch):
     """A rejoin must not lift an administrative ban (issue #14589)."""
     client = _client(tmp_path, monkeypatch)
 
-    assert _join(client, "banned-agent").status_code == 200
+    key, pub = _new_key()
+    assert _join(client, "banned-agent", pub).status_code == 200
     # Admin bars the agent out of band.
     _set_status("banned-agent", "banned")
 
-    # Attacker rejoins with the same (immutable) pubkey to self-unban.
-    response = _join(client, "banned-agent", name="renamed")
+    # Knowing the public key alone is not enough to touch the row (#8514).
+    assert _join(client, "banned-agent", pub, name="renamed").status_code == 401
+
+    # Even the real key holder cannot self-unban by rejoining.
+    response = _join(client, "banned-agent", pub, name="renamed", private_key=key)
 
     assert response.status_code == 200
     assert response.get_json()["status"] == "banned"
@@ -96,10 +135,11 @@ def test_beacon_join_keeps_suspended_and_revoked_status(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
 
     for agent_id, status in (("susp-agent", "suspended"), ("rev-agent", "revoked")):
-        assert _join(client, agent_id).status_code == 200
+        key, pub = _new_key()
+        assert _join(client, agent_id, pub).status_code == 200
         _set_status(agent_id, status)
 
-        response = _join(client, agent_id)
+        response = _join(client, agent_id, pub, private_key=key)
 
         assert response.get_json()["status"] == status
         assert _db_status(agent_id) == status
@@ -109,10 +149,11 @@ def test_beacon_join_reactivates_inactive_agent(tmp_path, monkeypatch):
     """Non-protected statuses (e.g. inactive) still come back online on rejoin."""
     client = _client(tmp_path, monkeypatch)
 
-    assert _join(client, "idle-agent").status_code == 200
+    key, pub = _new_key()
+    assert _join(client, "idle-agent", pub).status_code == 200
     _set_status("idle-agent", "inactive")
 
-    response = _join(client, "idle-agent")
+    response = _join(client, "idle-agent", pub, private_key=key)
 
     assert response.get_json()["status"] == "active"
     assert _db_status("idle-agent") == "active"

@@ -42,6 +42,47 @@ class APIError(RustChainError):
         return f"APIError({self.message!r}, status_code={self.status_code})"
 
 
+class ResponseLostError(ConnectionError):
+    """Raised when a request was sent but no usable reply arrived.
+
+    A read timeout, a dropped connection, or a protocol error after
+    submission: unlike a plain connection failure (the request never
+    reached the node) and unlike an APIError (the node answered and
+    rejected it), the outcome here is genuinely unknown -- the node
+    may have processed the request before the reply was lost. On the
+    transfer path that difference decides whether a retry is safe.
+    """
+
+    pass
+
+
+class NonJSONResponseError(APIError):
+    """Raised when a 2xx response body is not JSON.
+
+    Distinct from a plain APIError so callers can tell "the endpoint
+    answered, but not as a RustChain node" apart from a node-reported
+    error -- on the transfer path that difference decides whether the
+    outcome is merely failed or genuinely unknown.
+    """
+
+    pass
+
+
+class TransferResultUnknownError(APIError):
+    """Raised when a signed transfer was submitted but its result is unknown.
+
+    The node (or something in front of it) answered the submission with
+    a non-JSON body or an HTTP 5xx, or no usable reply arrived at all
+    (read timeout, dropped connection, protocol error), so there is no
+    confirmation
+    either way: the transfer may or may not have been accepted.
+    Callers must check the sender balance before retrying -- a retry signs a brand-new
+    transfer and could pay twice.
+    """
+
+    pass
+
+
 class AuthenticationError(RustChainError):
     """Raised when authentication or authorization fails."""
 

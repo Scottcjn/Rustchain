@@ -12,6 +12,9 @@ from .exceptions import (
     RustChainError,
     ConnectionError as RCConnectionError,
     APIError,
+    NonJSONResponseError,
+    ResponseLostError,
+    TransferResultUnknownError,
 )
 
 
@@ -91,7 +94,7 @@ class RustChainClient:
             return response.json()
         except Exception:
             excerpt = (response.text or "")[:200]
-            raise APIError(
+            raise NonJSONResponseError(
                 f"Node returned a non-JSON response "
                 f"(HTTP {response.status_code}): {excerpt!r}",
                 status_code=response.status_code,
@@ -128,7 +131,19 @@ class RustChainClient:
             response.raise_for_status()
             return self._parse_json_response(response)
         except httpx.ConnectError as e:
+            # Never reached the node: nothing was submitted, so this
+            # stays a plain connection error, safe to retry.
             raise RCConnectionError(f"Failed to connect to {self._base_url}: {e}")
+        except (httpx.ReadTimeout, httpx.ReadError,
+                httpx.RemoteProtocolError) as e:
+            # The request was sent but no usable reply arrived. The
+            # node may have processed it, so callers must not treat
+            # this as a plain failure -- on the transfer path a blind
+            # retry could pay twice.
+            raise ResponseLostError(
+                f"Request to {path} was sent but no usable reply "
+                f"arrived ({type(e).__name__}: {e})"
+            ) from e
         except httpx.HTTPStatusError as e:
             error_body = None
             try:
@@ -519,7 +534,43 @@ class RustChainClient:
         if chain_id:
             payload["chain_id"] = chain_id
 
-        return await self._post_object("/wallet/transfer/signed", json_data=payload)
+        try:
+            return await self._post_object(
+                "/wallet/transfer/signed", json_data=payload
+            )
+        except (NonJSONResponseError, ResponseLostError) as e:
+            # The signed transfer was submitted, but the reply was not
+            # JSON -- or no usable reply arrived at all -- so nothing
+            # confirms whether it was accepted. Say so plainly: a blind
+            # retry signs a new transfer and could pay twice. The
+            # balance check has to come first. A ConnectError never
+            # reaches here (nothing was submitted) and an HTTP 4xx is
+            # a plain rejection; both stay unwarned.
+            if isinstance(e, NonJSONResponseError):
+                detail = f"the reply was not JSON ({e})"
+            else:
+                detail = f"the reply was lost ({e})"
+            raise TransferResultUnknownError(
+                "Transfer result unknown: the signed transfer was "
+                f"submitted, but {detail}. "
+                "Check the sender balance before trying again -- "
+                "a retry signs a new transfer and could pay twice.",
+                status_code=getattr(e, "status_code", None),
+            ) from e
+        except APIError as e:
+            # A 5xx (e.g. nginx 502/504 while the node is still working)
+            # does not prove rejection: the transfer may have gone
+            # through. A 4xx is a plain rejection and stays as-is.
+            if e.status_code is None or not 500 <= e.status_code < 600:
+                raise
+            raise TransferResultUnknownError(
+                "Transfer result unknown: the signed transfer was "
+                f"submitted, but the node replied HTTP {e.status_code}. "
+                "Check the sender balance before trying again -- "
+                "a retry signs a new transfer and could pay twice.",
+                status_code=e.status_code,
+                response_body=e.response_body,
+            ) from e
 
     # ─────────────────────────────────────────────────────────────────
     # Beacon
