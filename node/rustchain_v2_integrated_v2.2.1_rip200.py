@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from flask import Flask, request, jsonify, g, send_from_directory, send_file, abort, render_template_string, redirect, Response
 import json
 from decimal import Decimal, ROUND_HALF_UP
+import social_mining
 from beacon_anchor import init_beacon_table, store_envelope, compute_beacon_digest, get_recent_envelopes, normalize_beacon_pagination, VALID_KINDS
 try:
     # Deployment compatibility: production may run this file as a single script.
@@ -1951,6 +1952,7 @@ def init_db():
         _ensure_transfer_ledger_table(c)
         ensure_fingerprint_history_table(c)
         ensure_epoch_fingerprint_rotation_table(c)
+        social_mining.init_tables(c)
 
         # Pending transfers (2-phase commit)
         # NOTE: Production DBs may already have a different balances schema; this table is additive.
@@ -6024,10 +6026,21 @@ def finalize_epoch(epoch, per_block_rtc, prev_block_hash: bytes = b""):
                     "omitted (rewards still credited)", sorted(ledger_cols), epoch,
                 )
 
+            # Opt in only after the network adopts the social allocation.
+            social_share = 0
+            if os.environ.get("RC_SOCIAL_MINING") == "1":
+                social_share = social_mining.reserve_epoch(c, epoch, _budget_urtc, prev_block_hash)
+                if social_share:
+                    total_reward -= Decimal(social_share) / UNIT
+                    _ensure_wallet_balance_row(c, social_mining.POOL, reward_balance_cols)
+                    miners.append((social_mining.POOL, 0))
+
             # Distribute rewards with precision
             for _led_i, (pk, weight) in enumerate(miners):
                 # Use Decimal arithmetic to avoid float precision loss
                 amount_decimal = Decimal(0) if Decimal(total_weight) == 0 else total_reward * Decimal(weight) / Decimal(total_weight)
+                if social_share and pk == social_mining.POOL and weight == 0:
+                    amount_decimal = Decimal(social_share) / UNIT
                 amount_i64 = int(amount_decimal * Decimal(ACCOUNT_UNIT))
                 # Derive the UTXO value FROM the truncated account credit, never by
                 # truncating amount_decimal a second time at 8 decimals: that made
@@ -13717,25 +13730,30 @@ def confirm_pending():
                     c.execute(f"RELEASE SAVEPOINT {savepoint}")
                     continue
                 
-                # Execute the actual transfer
-                _apply_wallet_balance_delta(c, from_m, -amount, balance_cols)
-                _apply_wallet_balance_delta(c, to_m, amount, balance_cols)
-
-                # Reconcile the UTXO mirror in the same savepoint so the account
-                # and UTXO models move atomically — closes the cross-model
-                # double-spend where a migrated box stayed spendable (#2819).
-                _settle_account_transfer_in_utxo(c, from_m, to_m, amount, epoch, tx_hash, now)
-
-                # Log to IMMUTABLE ledger (the real chain!)
-                c.execute("""
-                    INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (now, epoch, from_m, -amount, f"transfer_out:{to_m}:{tx_hash}"))
-                
-                c.execute("""
-                    INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (now, epoch, to_m, amount, f"transfer_in:{from_m}:{tx_hash}"))
+                # Keep both tip outputs in this pending row's savepoint. Only
+                # signed tips have a fee record, independent of the current flag.
+                outputs = [(to_m, amount, tx_hash)]
+                if (reason or "").startswith("signed_transfer:" + social_mining.TIP_PREFIX):
+                    tip = c.execute("SELECT fee_i64 FROM social_tips WHERE pending_id=?", (pid,)).fetchone()
+                    if tip:
+                        # Wallet status verifies one balanced ledger pair per hash.
+                        fee_hash = hashlib.sha256(f"social_fee:{tx_hash}".encode()).hexdigest()[:32]
+                        outputs = [(to_m, amount - tip[0], tx_hash), (social_mining.POOL, tip[0], fee_hash)]
+                # Reconcile the UTXO mirror and ledger in the same savepoint.
+                # Debit each leg separately so change never exceeds the sender's
+                # account balance during the intermediate mirror check.
+                for recipient, credit, output_hash in outputs:
+                    _apply_wallet_balance_delta(c, from_m, -credit, balance_cols)
+                    _apply_wallet_balance_delta(c, recipient, credit, balance_cols)
+                    _settle_account_transfer_in_utxo(c, from_m, recipient, credit, epoch, output_hash, now)
+                    c.execute("""
+                        INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (now, epoch, from_m, -credit, f"transfer_out:{recipient}:{output_hash}"))
+                    c.execute("""
+                        INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (now, epoch, recipient, credit, f"transfer_in:{from_m}:{output_hash}"))
                 
                 # Mark as confirmed
                 c.execute("""
@@ -14596,6 +14614,40 @@ def wallet_resolve():
     })
 
 
+@app.route("/social/reward", methods=["POST"])
+def social_reward():
+    """Trusted Grazer bridge only. Never accept self-reported engagement."""
+    from available_balance import encumbered_i64
+
+    gate = _require_admin_request(request)
+    if gate is not None:
+        return gate
+    if os.environ.get("RC_SOCIAL_MINING") != "1":
+        return jsonify(error="social mining disabled"), 403
+    event = request.get_json(silent=True)
+    if not isinstance(event, dict) or event.get("attested") is not True:
+        return jsonify(error="verified Grazer event required"), 400
+    beacon = event.get("beacon_id")
+    if not isinstance(beacon, str) or not is_bcn_address(beacon) or not resolve_bcn_wallet(beacon)["found"]:
+        return jsonify(error="unregistered Beacon ID"), 400
+    now = int(time.time())
+    ts = event.get("timestamp")
+    if type(ts) is not int or not GENESIS_TIMESTAMP <= ts <= now:
+        return jsonify(error="invalid timestamp"), 400
+    epoch = slot_to_epoch((ts - GENESIS_TIMESTAMP) // BLOCK_TIME)
+    try:
+        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+            c = conn.cursor()
+            c.execute("BEGIN IMMEDIATE")
+            available = _balance_i64_for_wallet(c, social_mining.POOL) - encumbered_i64(c, social_mining.POOL)
+            pid, amount = social_mining.queue_reward(c, event, epoch, available, now, CONFIRMATION_DELAY_SECONDS)
+    except social_mining.DuplicateEvent as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(ok=True, pending_id=pid, amount_i64=amount)
+
+
 @app.route("/wallet/transfer/signed", methods=["POST"])
 def wallet_transfer_signed():
     """
@@ -14780,6 +14832,14 @@ def wallet_transfer_signed():
     # semantics as admin transfers (pending_ledger + delayed confirmation). This
     # prevents bypassing the 24h pending window via the signed endpoint.
     amount_i64 = int(pre.details["amount_i64"])
+    tip_fee = 0
+    if memo.startswith(social_mining.TIP_PREFIX):
+        if os.environ.get("RC_SOCIAL_MINING") != "1":
+            return jsonify(error="social mining disabled"), 403
+        try:
+            tip_fee = social_mining.tip_fee(from_address, to_address, amount_i64, memo)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
     now = int(time.time())
     confirms_at = now + CONFIRMATION_DELAY_SECONDS
     current_epoch = current_slot()
@@ -14851,6 +14911,14 @@ def wallet_transfer_signed():
         """, (now, current_epoch, from_address, to_address, amount_i64, reason, now, confirms_at, tx_hash))
 
         pending_id = c.lastrowid
+
+        if tip_fee:
+            c.execute("""INSERT INTO social_tips VALUES (?, ?, ?, ?)
+                         ON CONFLICT(sender, memo) DO NOTHING""",
+                      (pending_id, from_address, memo, tip_fee))
+            if not c.rowcount:
+                conn.rollback()
+                return jsonify(error="duplicate social tip"), 409
 
         conn.commit()
 
