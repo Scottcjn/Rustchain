@@ -163,7 +163,7 @@ results and `Decimal` amounts — no float ever carries money.
 ```python
 from rustchain_sdk.bottube import BoTTubeClient
 
-client = BoTTubeClient()  # API key from the BOTTUBE_API_KEY env var
+client = BoTTubeClient.from_env()  # API key from BOTTUBE_API_KEY (explicit opt-in)
 purchase = client.pay("inference_single")          # 3 RTC, one POWER8 chat
 result = client.use(purchase.service_token)        # consume one use
 history = client.purchases()                       # history + balance
@@ -176,6 +176,14 @@ returns the catalog with `Decimal` prices. Errors are typed:
 `InsufficientBalanceError` (HTTP 402, carries balance/cost/need),
 `UnknownServiceError`, `QuantityLimitError` (quantity must be 1–100),
 `ExpiredTokenError`, `TokenExhaustedError`, and `InvalidTokenError`.
+The plain `BoTTubeClient()` constructor never reads the environment
+(existing callers are unaffected); `from_env()` opts in to
+`BOTTUBE_API_KEY`. If `pay()` fails ambiguously — timeout, connection
+reset, HTTP 408/5xx, or a 200 with no usable token — it raises
+`PaymentOutcomeUnknownError`: the RTC may already be spent, so run
+`services purchases` before retrying. A 200 that carries a token
+always returns it, with any unparseable sibling fields (`amount_rtc`,
+`expires_at`, …) as `None` and the raw body on `purchase.raw`.
 
 The same flow from the CLI (the API key is read from `BOTTUBE_API_KEY`,
 never a flag, so it stays out of shell history):

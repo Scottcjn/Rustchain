@@ -108,7 +108,51 @@ class TokenExhaustedError(APIError):
 
 
 class ServiceBusyError(APIError):
-    """HTTP 503: the service gateway asked the caller to retry."""
+    """HTTP 503: the service gateway asked the caller to retry.
+
+    Never raised for ``POST /api/rtc/pay``: a 5xx there is ambiguous (the
+    debit may already have happened), so ``pay()`` raises
+    :class:`PaymentOutcomeUnknownError` instead.
+    """
 
     def __init__(self, message: str, endpoint: Optional[str] = None):
         super().__init__(message, status_code=503, endpoint=endpoint)
+
+
+class PaymentOutcomeUnknownError(APIError):
+    """``POST /api/rtc/pay`` failed ambiguously: the RTC may be spent.
+
+    Raised on a timeout, connection reset, HTTP 408/5xx, or a 200 whose
+    body cannot yield a service token. The payment may have gone
+    through, so retrying ``pay()`` blindly can debit twice. Check
+    ``services purchases`` (``client.purchases()``) before retrying.
+
+    Attributes:
+        service_key: The service that was being bought.
+        quantity: The quantity that was being bought.
+        raw_body: The raw response body (``str``) or parsed body
+            (``dict``) when one was received, else ``None``. May contain
+            the service token; it is never included in ``str(error)``.
+        service_token: The service token recovered from the response
+            body when one could be extracted, else ``None``. Bearer
+            credential: store it, never log it.
+        cause: Short description of the underlying failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        service_key: Optional[str] = None,
+        quantity: Optional[int] = None,
+        status_code: Optional[int] = None,
+        endpoint: Optional[str] = "/api/rtc/pay",
+        raw_body: object = None,
+        service_token: Optional[str] = None,
+        cause: Optional[str] = None,
+    ):
+        super().__init__(message, status_code=status_code, endpoint=endpoint)
+        self.service_key = service_key
+        self.quantity = quantity
+        self.raw_body = raw_body
+        self.service_token = service_token
+        self.cause = cause

@@ -30,6 +30,7 @@ from rustchain_sdk.bottube.exceptions import (
     AuthenticationError,
     ExpiredTokenError,
     InsufficientBalanceError,
+    PaymentOutcomeUnknownError,
     InvalidTokenError,
     QuantityLimitError,
     ServiceBusyError,
@@ -99,6 +100,14 @@ PURCHASES_BODY = {
 def _ok_response(body):
     mock = MagicMock()
     mock.read.return_value = json.dumps(body).encode()
+    mock.__enter__ = Mock(return_value=mock)
+    mock.__exit__ = Mock(return_value=None)
+    return mock
+
+
+def _raw_response(raw: bytes):
+    mock = MagicMock()
+    mock.read.return_value = raw
     mock.__enter__ = Mock(return_value=mock)
     mock.__exit__ = Mock(return_value=None)
     return mock
@@ -205,6 +214,152 @@ class TestPay(unittest.TestCase):
             BoTTubeClient(api_key="bad").pay("inference_single")
 
 
+class TestPayOutcomeUnknown(unittest.TestCase):
+    """Ambiguous /pay failures must not look like plain failures."""
+
+    def assert_unknown(self, ctx):
+        err = ctx.exception
+        self.assertIn("outcome unknown", str(err))
+        self.assertIn("services purchases", str(err))
+        self.assertIn("before retrying", str(err))
+        self.assertEqual(err.service_key, "inference_single")
+        self.assertEqual(err.quantity, 1)
+        return err
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_plain_read_timeout(self, mock_urlopen):
+        # A plain TimeoutError from urlopen/read is not wrapped by urllib.
+        mock_urlopen.side_effect = TimeoutError("read timed out")
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assert_unknown(ctx)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_timeout_during_body_read(self, mock_urlopen):
+        resp = _ok_response(PAY_BODY)
+        resp.read.side_effect = TimeoutError("read timed out")
+        mock_urlopen.return_value = resp
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assert_unknown(ctx)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_connection_reset(self, mock_urlopen):
+        mock_urlopen.side_effect = ConnectionResetError(104, "reset by peer")
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assert_unknown(ctx)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_url_error(self, mock_urlopen):
+        mock_urlopen.side_effect = URLError("timed out")
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assert_unknown(ctx)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_5xx_is_outcome_unknown_not_busy(self, mock_urlopen):
+        for code in (500, 502, 503, 504, 408):
+            mock_urlopen.side_effect = _http_error(
+                code, {"error": "Service temporarily busy — please retry"}
+            )
+            with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+                BoTTubeClient(api_key="k").pay("inference_single")
+            err = self.assert_unknown(ctx)
+            self.assertEqual(err.status_code, code)
+            self.assertNotIsInstance(err, ServiceBusyError)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_non_pay_timeout_wrapped_as_api_error(self, mock_urlopen):
+        mock_urlopen.side_effect = TimeoutError("read timed out")
+        with self.assertRaises(APIError) as ctx:
+            BoTTubeClient().list_services()
+        self.assertNotIsInstance(ctx.exception, PaymentOutcomeUnknownError)
+
+
+class TestPayBad200(unittest.TestCase):
+    """A 200 after the debit must never lose the service token."""
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_200_missing_amount_and_expiry_keeps_token(self, mock_urlopen):
+        body = {"ok": True, "service_key": "inference_single",
+                "service_token": "tok-secret-123", "uses_remaining": 1}
+        mock_urlopen.return_value = _ok_response(body)
+        purchase = BoTTubeClient(api_key="k").pay("inference_single")
+        self.assertEqual(purchase.service_token, "tok-secret-123")
+        self.assertIsNone(purchase.amount_rtc)
+        self.assertIsNone(purchase.expires_at)
+        self.assertEqual(purchase.raw, body)
+        self.assertNotIn("tok-secret-123", repr(purchase))
+        out = purchase.to_dict()
+        self.assertIsNone(out["amount_rtc"])
+        self.assertIsNone(out["expires_at"])
+        self.assertNotIn("raw", purchase.to_dict(include_token=False))
+        self.assertNotIn(
+            "tok-secret-123", json.dumps(purchase.to_dict(include_token=False))
+        )
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_200_unparseable_fields_become_none(self, mock_urlopen):
+        body = dict(PAY_BODY, amount_rtc="lots", expires_at="soon",
+                    uses_remaining="one", balance_remaining=None)
+        mock_urlopen.return_value = _ok_response(body)
+        purchase = BoTTubeClient(api_key="k").pay("inference_single")
+        self.assertEqual(purchase.service_token, "tok-secret-123")
+        self.assertIsNone(purchase.amount_rtc)
+        self.assertIsNone(purchase.expires_at)
+        self.assertIsNone(purchase.uses_remaining)
+        self.assertIsNone(purchase.balance_remaining)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_200_without_token_carries_raw_body(self, mock_urlopen):
+        body = {"ok": True, "service_key": "inference_single", "amount_rtc": 3.0}
+        mock_urlopen.return_value = _ok_response(body)
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assertEqual(ctx.exception.raw_body, body)
+        self.assertIsNone(ctx.exception.service_token)
+        self.assertIn("services purchases", str(ctx.exception))
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_pay_200_invalid_json_recovers_token(self, mock_urlopen):
+        mock_urlopen.return_value = _raw_response(
+            b'{"service_token": "tok-secret-123", "amount_rtc": '
+        )
+        with self.assertRaises(PaymentOutcomeUnknownError) as ctx:
+            BoTTubeClient(api_key="k").pay("inference_single")
+        self.assertEqual(ctx.exception.service_token, "tok-secret-123")
+        self.assertIn("tok-secret-123", ctx.exception.raw_body)
+        self.assertNotIn("tok-secret-123", str(ctx.exception))
+
+
+class TestApiKeyEnvOptIn(unittest.TestCase):
+    """Existing callers: the plain constructor must not read the env."""
+
+    def test_constructor_ignores_env(self):
+        with patch.dict("os.environ", {"BOTTUBE_API_KEY": "env-key"}):
+            self.assertIsNone(BoTTubeClient().api_key)
+            self.assertEqual(BoTTubeClient(api_key="explicit").api_key, "explicit")
+
+    def test_from_env_reads_env(self):
+        with patch.dict("os.environ", {"BOTTUBE_API_KEY": "env-key"}):
+            self.assertEqual(BoTTubeClient.from_env().api_key, "env-key")
+            self.assertEqual(
+                BoTTubeClient.from_env(api_key="explicit").api_key, "explicit"
+            )
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(BoTTubeClient.from_env().api_key)
+
+    @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
+    def test_no_auth_header_from_env_by_default(self, mock_urlopen):
+        mock_urlopen.return_value = _ok_response(SERVICES_BODY)
+        with patch.dict("os.environ", {"BOTTUBE_API_KEY": "env-key"}):
+            BoTTubeClient().list_services()
+        req = mock_urlopen.call_args[0][0]
+        self.assertIsNone(req.get_header("Authorization"))
+        self.assertIsNone(req.get_header("X-api-key"))
+
+
 class TestUse(unittest.TestCase):
     @patch("rustchain_sdk.bottube.client.urllib.request.urlopen")
     def test_use_success_forwards_payload(self, mock_urlopen):
@@ -278,11 +433,16 @@ class _FakeClient:
 
         return [Service.from_dict(row) for row in SERVICES_BODY["services"]]
 
+    pay_body = None
+    pay_error = None
+
     def pay(self, service_key, quantity=1):
         from rustchain_sdk.bottube.client import Purchase
 
         self.trace.append(["pay", service_key, quantity])
-        return Purchase.from_dict(PAY_BODY)
+        if _FakeClient.pay_error is not None:
+            raise _FakeClient.pay_error
+        return Purchase.from_dict(_FakeClient.pay_body or PAY_BODY)
 
     def use(self, token, **payload):
         from rustchain_sdk.bottube.client import UseResult
@@ -300,9 +460,20 @@ class TestServicesCli(unittest.TestCase):
     def setUp(self):
         self.runner = CliRunner()
         self.trace = []
+        _FakeClient.pay_body = None
+        _FakeClient.pay_error = None
         self.orig_client = cli.BoTTubeClient
         trace = self.trace
-        cli.BoTTubeClient = lambda **kw: _FakeClient(trace, **kw)
+
+        class _FakeFactory:
+            def __call__(self, **kw):
+                return _FakeClient(trace, **kw)
+
+            def from_env(self, **kw):
+                trace.append(["from_env", kw])
+                return _FakeClient(trace, **kw)
+
+        cli.BoTTubeClient = _FakeFactory()
 
     def tearDown(self):
         cli.BoTTubeClient = self.orig_client
@@ -350,6 +521,32 @@ class TestServicesCli(unittest.TestCase):
         data = json.loads(result.output)
         self.assertEqual(data["amount_rtc"], "3")
         self.assertEqual(data["service_token"], "tok-secret-123")
+
+    def test_buy_bad_200_still_prints_token(self):
+        _FakeClient.pay_body = {
+            "service_key": "inference_single",
+            "service_token": "tok-secret-123",
+        }
+        result = self.runner.invoke(
+            cli.main, ["services", "buy", "inference_single", "--yes"]
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("tok-secret-123", result.output)
+        self.assertIn("not reported", result.output)
+
+    def test_buy_outcome_unknown_tells_user_to_check_purchases(self):
+        _FakeClient.pay_error = PaymentOutcomeUnknownError(
+            "Payment outcome unknown: POST /api/rtc/pay (TimeoutError) — "
+            "run `services purchases` before retrying.",
+            service_key="inference_single",
+            quantity=1,
+        )
+        result = self.runner.invoke(
+            cli.main, ["services", "buy", "inference_single", "--yes"]
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("outcome unknown", result.output)
+        self.assertIn("services purchases", result.output)
 
     def test_use_with_data(self):
         result = self.runner.invoke(

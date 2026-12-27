@@ -31,6 +31,7 @@ from .exceptions import (
     ExpiredTokenError,
     TokenExhaustedError,
     ServiceBusyError,
+    PaymentOutcomeUnknownError,
 )
 
 __all__ = [
@@ -55,4 +56,5 @@ __all__ = [
     "ExpiredTokenError",
     "TokenExhaustedError",
     "ServiceBusyError",
+    "PaymentOutcomeUnknownError",
 ]

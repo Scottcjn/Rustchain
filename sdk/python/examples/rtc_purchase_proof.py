@@ -28,7 +28,7 @@ import json
 import sys
 
 from rustchain_sdk.bottube import BoTTubeClient
-from rustchain_sdk.bottube.exceptions import BoTTubeError
+from rustchain_sdk.bottube.exceptions import BoTTubeError, PaymentOutcomeUnknownError
 
 PROOF_SERVICE = "inference_single"
 
@@ -52,7 +52,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    client = BoTTubeClient()  # API key from BOTTUBE_API_KEY
+    client = BoTTubeClient.from_env()  # API key from BOTTUBE_API_KEY (explicit opt-in)
 
     try:
         catalog = {s.service_key: s for s in client.list_services()}
@@ -89,10 +89,20 @@ def main() -> int:
         print(json.dumps({
             "service_key": purchase.service_key,
             "service": purchase.service,
-            "amount_rtc": str(purchase.amount_rtc),
-            "balance_remaining": str(purchase.balance_remaining),
+            "amount_rtc": (
+                str(purchase.amount_rtc) if purchase.amount_rtc is not None else None
+            ),
+            "balance_remaining": (
+                str(purchase.balance_remaining)
+                if purchase.balance_remaining is not None
+                else None
+            ),
             "uses_remaining": purchase.uses_remaining,
-            "expires_at": purchase.expires_at.isoformat(),
+            "expires_at": (
+                purchase.expires_at.isoformat()
+                if purchase.expires_at is not None
+                else None
+            ),
             "service_token_sha256": fingerprint,
             "purchases_line": proof_row.to_dict() if proof_row else None,
         }, indent=2))
@@ -106,6 +116,13 @@ def main() -> int:
             "lets the maintainer verify this purchase server-side."
         )
         return 0
+    except PaymentOutcomeUnknownError as e:
+        # The 3 RTC may already be spent: never just re-run --execute.
+        print(f"Error: {e}", file=sys.stderr)
+        if e.service_token:
+            fingerprint = hashlib.sha256(e.service_token.encode()).hexdigest()
+            print(f"Recovered service_token_sha256: {fingerprint}", file=sys.stderr)
+        return 1
     except BoTTubeError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

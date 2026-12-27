@@ -2,8 +2,10 @@
 BoTTube API Client
 """
 
+import http.client
 import json
 import os
+import re
 import ssl
 import urllib.request
 import urllib.parse
@@ -26,6 +28,7 @@ from .exceptions import (
     ExpiredTokenError,
     TokenExhaustedError,
     ServiceBusyError,
+    PaymentOutcomeUnknownError,
 )
 
 
@@ -81,6 +84,77 @@ def _decimal_str(amount: Decimal) -> str:
     return format(amount.normalize(), "f") if amount else "0"
 
 
+def _optional_decimal_rtc(value: Any, field_name: str) -> Optional[Decimal]:
+    """Best-effort RTC amount: ``None`` when missing/unparseable.
+
+    Used only for ``POST /pay`` success bodies, where the RTC is already
+    spent and the service token must survive a malformed sibling field.
+    """
+    if value is None:
+        return None
+    try:
+        return _decimal_rtc(value, field_name)
+    except APIError:
+        return None
+
+
+def _optional_epoch(value: Any, field_name: str) -> Optional[datetime]:
+    """Best-effort epoch timestamp: ``None`` when missing/unparseable."""
+    if value is None:
+        return None
+    try:
+        return _epoch_to_datetime(value, field_name)
+    except APIError:
+        return None
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    """Best-effort int: ``None`` when missing/unparseable."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+_TOKEN_IN_RAW_BODY = re.compile(r'"service_token"\s*:\s*"([^"]+)"')
+
+
+def _token_from_raw_body(raw_body: Any) -> Optional[str]:
+    """Recover a service token from an unparseable /pay response body."""
+    if isinstance(raw_body, dict):
+        token = raw_body.get("service_token")
+        return token if isinstance(token, str) and token else None
+    if isinstance(raw_body, str):
+        match = _TOKEN_IN_RAW_BODY.search(raw_body)
+        return match.group(1) if match else None
+    return None
+
+
+def _payment_unknown(
+    cause: str,
+    service_key: Optional[str] = None,
+    quantity: Optional[int] = None,
+    status_code: Optional[int] = None,
+    raw_body: Any = None,
+) -> PaymentOutcomeUnknownError:
+    """Build the outcome-unknown error for an ambiguous /pay failure."""
+    return PaymentOutcomeUnknownError(
+        "Payment outcome unknown: POST /api/rtc/pay "
+        f"({cause}) — the RTC may already have been spent and a service "
+        "token may already have been minted. Do NOT retry the purchase "
+        "yet: run `services purchases` (or client.purchases()) to check "
+        "whether the payment went through before retrying.",
+        service_key=service_key,
+        quantity=quantity,
+        status_code=status_code,
+        raw_body=raw_body,
+        service_token=_token_from_raw_body(raw_body),
+        cause=cause,
+    )
+
+
 @dataclass
 class Service:
     """One RTC-payable BoTTube service (``GET /api/rtc/services``)."""
@@ -120,37 +194,48 @@ class Purchase:
 
     ``service_token`` is shown by the server exactly once and is a bearer
     credential, so it is excluded from ``repr`` and never logged here.
+
+    Every field other than the token is optional: on a 200 the RTC is
+    already spent, so a missing/unparseable ``amount_rtc`` or
+    ``expires_at`` must never raise and lose the token. Such fields come
+    back as ``None`` and the untouched response body is preserved on
+    ``raw`` (also excluded from ``repr``; it contains the token).
     """
 
     service_key: str
     service: str
-    amount_rtc: Decimal
-    service_token: str = field(repr=False)
-    expires_at: datetime = None
-    uses_remaining: int = 0
+    amount_rtc: Optional[Decimal] = None
+    service_token: str = field(default="", repr=False)
+    expires_at: Optional[datetime] = None
+    uses_remaining: Optional[int] = None
     balance_remaining: Optional[Decimal] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Purchase":
+        token = data.get("service_token")
         return cls(
-            service_key=str(data.get("service_key", "")),
-            service=str(data.get("service", "")),
-            amount_rtc=_decimal_rtc(data.get("amount_rtc"), "amount_rtc"),
-            service_token=str(data.get("service_token", "")),
-            expires_at=_epoch_to_datetime(data.get("expires_at"), "expires_at"),
-            uses_remaining=int(data.get("uses_remaining", 0)),
-            balance_remaining=(
-                _decimal_rtc(data.get("balance_remaining"), "balance_remaining")
-                if data.get("balance_remaining") is not None
-                else None
+            service_key=str(data.get("service_key") or ""),
+            service=str(data.get("service") or ""),
+            amount_rtc=_optional_decimal_rtc(data.get("amount_rtc"), "amount_rtc"),
+            service_token=token if isinstance(token, str) else "",
+            expires_at=_optional_epoch(data.get("expires_at"), "expires_at"),
+            uses_remaining=_optional_int(data.get("uses_remaining")),
+            balance_remaining=_optional_decimal_rtc(
+                data.get("balance_remaining"), "balance_remaining"
             ),
+            raw=dict(data),
         )
 
     def to_dict(self, include_token: bool = True) -> Dict[str, Any]:
+        # ``raw`` is deliberately never serialized here: it contains the
+        # token, so including it would defeat include_token=False.
         out: Dict[str, Any] = {
             "service_key": self.service_key,
             "service": self.service,
-            "amount_rtc": _decimal_str(self.amount_rtc),
+            "amount_rtc": (
+                _decimal_str(self.amount_rtc) if self.amount_rtc is not None else None
+            ),
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "uses_remaining": self.uses_remaining,
             "balance_remaining": (
@@ -283,16 +368,17 @@ class BoTTubeClient:
 
         Args:
             api_key: BoTTube API key (optional for public endpoints).
-                Falls back to the ``BOTTUBE_API_KEY`` environment variable.
                 RTC service endpoints require it (sent as ``X-API-Key``);
-                it is never logged.
+                it is never logged. The environment is NOT read here, so
+                existing callers see no behavior change; use
+                :meth:`from_env` to opt in to ``BOTTUBE_API_KEY``.
             base_url: Base URL of the BoTTube API
             verify_ssl: Enable SSL verification
             timeout: Request timeout in seconds
             retry_count: Number of retries on failure
             retry_delay: Delay between retries (seconds)
         """
-        self.api_key = api_key if api_key is not None else os.environ.get(API_KEY_ENV_VAR)
+        self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.verify_ssl = verify_ssl
         self.timeout = timeout
@@ -305,6 +391,18 @@ class BoTTubeClient:
             self._ctx.verify_mode = ssl.CERT_NONE
         else:
             self._ctx = None
+
+    @classmethod
+    def from_env(cls, **kwargs: Any) -> "BoTTubeClient":
+        """Build a client taking the API key from ``BOTTUBE_API_KEY``.
+
+        Explicit opt-in (used by the ``services`` CLI commands and the
+        proof script); the plain constructor never reads the
+        environment, preserving behavior for existing callers. An
+        explicit ``api_key=`` in ``kwargs`` wins over the environment.
+        """
+        kwargs.setdefault("api_key", os.environ.get(API_KEY_ENV_VAR))
+        return cls(**kwargs)
 
     def _get_headers(self) -> Dict[str, str]:
         """Get request headers with optional auth"""
@@ -808,6 +906,7 @@ class BoTTubeClient:
         endpoint: str,
         data: Optional[Dict] = None,
         require_auth: bool = False,
+        payment: bool = False,
     ) -> Dict[str, Any]:
         """Single-attempt request for RTC money endpoints.
 
@@ -815,11 +914,18 @@ class BoTTubeClient:
         after an ambiguous failure could debit twice, and 4xx answers
         (402/400/410) are final. Auth uses the ``X-API-Key`` header the
         RTC gateway checks; the key itself is never logged.
+
+        With ``payment=True`` (``POST /api/rtc/pay`` only), every
+        ambiguous failure — timeout (including a plain read
+        ``TimeoutError``), connection reset, HTTP 408/5xx, or a 200 body
+        that is not a JSON object — raises
+        :class:`PaymentOutcomeUnknownError` instead of a plain failure,
+        because the debit may already have happened.
         """
         if require_auth and not self.api_key:
             raise AuthenticationError(
                 f"BoTTube API key required for {endpoint}; pass api_key= "
-                f"or set the {API_KEY_ENV_VAR} environment variable"
+                f"or use BoTTubeClient.from_env() with {API_KEY_ENV_VAR} set"
             )
 
         url = f"{self.base_url}{endpoint}"
@@ -832,20 +938,76 @@ class BoTTubeClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(data).encode("utf-8")
         req = Request(url, data=body, headers=headers, method=method)
+        service_key = data.get("service_key") if payment and data else None
+        quantity = data.get("quantity") if payment and data else None
+
+        def unknown(cause, status_code=None, raw_body=None):
+            return _payment_unknown(
+                cause,
+                service_key=service_key,
+                quantity=quantity,
+                status_code=status_code,
+                raw_body=raw_body,
+            )
 
         try:
             with urllib.request.urlopen(
                 req, context=self._ctx, timeout=self.timeout
             ) as response:
                 response_data = response.read().decode("utf-8")
-                return json.loads(response_data) if response_data else {}
         except HTTPError as e:
-            error_body = e.read().decode("utf-8") if e.fp else ""
+            try:
+                error_body = e.read().decode("utf-8", "replace") if e.fp else ""
+            except Exception:
+                error_body = ""
+            if payment and (e.code == 408 or e.code >= 500):
+                raise unknown(
+                    f"HTTP {e.code} from the payment gateway",
+                    status_code=e.code,
+                    raw_body=error_body or None,
+                ) from None
             raise self._rtc_error(e.code, error_body, endpoint) from None
         except URLError as e:
+            if payment:
+                raise unknown(f"connection error: {e.reason}") from None
             raise APIError(f"Connection Error: {e.reason}", endpoint=endpoint) from None
-        except json.JSONDecodeError as e:
-            raise APIError(f"Invalid JSON response: {e}", endpoint=endpoint) from None
+        except (TimeoutError, ConnectionError, OSError, http.client.HTTPException) as e:
+            # Includes a plain read TimeoutError / connection reset,
+            # which urllib does not wrap in URLError.
+            if payment:
+                raise unknown(f"{type(e).__name__}: {e}") from None
+            raise APIError(
+                f"Connection Error: {type(e).__name__}: {e}", endpoint=endpoint
+            ) from None
+        except UnicodeDecodeError as e:
+            if payment:
+                raise unknown(f"undecodable response body: {e}") from None
+            raise APIError(f"Invalid response body: {e}", endpoint=endpoint) from None
+
+        if not response_data:
+            parsed: Any = {}
+        else:
+            try:
+                parsed = json.loads(response_data)
+            except json.JSONDecodeError as e:
+                if payment:
+                    raise unknown(
+                        f"200 response body did not parse as JSON: {e}",
+                        status_code=200,
+                        raw_body=response_data,
+                    ) from None
+                raise APIError(
+                    f"Invalid JSON response: {e}", endpoint=endpoint
+                ) from None
+        if not isinstance(parsed, dict):
+            if payment:
+                raise unknown(
+                    "200 response body was not a JSON object",
+                    status_code=200,
+                    raw_body=response_data,
+                )
+            raise APIError("Invalid JSON response: expected an object", endpoint=endpoint)
+        return parsed
 
     @staticmethod
     def _rtc_error(status_code: int, error_body: str, endpoint: str) -> BoTTubeError:
@@ -916,6 +1078,12 @@ class BoTTubeClient:
             UnknownServiceError: ``service_key`` not in the catalog.
             InsufficientBalanceError: HTTP 402; carries balance/cost/need.
             AuthenticationError: missing or rejected API key.
+            PaymentOutcomeUnknownError: timeout/reset/408/5xx, or a 200
+                with no usable service token — the RTC may be spent;
+                run ``services purchases`` before retrying. A 200 that
+                carries a token always returns a :class:`Purchase`,
+                with unparseable sibling fields as ``None`` and the raw
+                body on ``purchase.raw``.
 
         Example:
             >>> purchase = client.pay("inference_single")
@@ -943,8 +1111,22 @@ class BoTTubeClient:
             "/api/rtc/pay",
             data={"service_key": service_key, "quantity": quantity},
             require_auth=True,
+            payment=True,
         )
-        return Purchase.from_dict(data)
+        purchase = Purchase.from_dict(data)
+        if not purchase.service_token:
+            # 200 but no token to hand back: the debit may have happened
+            # and the token is only in the raw body. Never lose it.
+            raise _payment_unknown(
+                "200 response carried no service_token",
+                service_key=service_key,
+                quantity=quantity,
+                status_code=200,
+                raw_body=data,
+            )
+        if not purchase.service_key:
+            purchase.service_key = service_key
+        return purchase
 
     def use(self, service_token: str, **payload: Any) -> UseResult:
         """Consume one use of a service token.
