@@ -314,6 +314,11 @@ def api_contributors():
 def approve_contributor(username):
     if not _contributor_admin_authorized():
         abort(401)
+    # Normalize like /register does: strip surrounding whitespace and a
+    # leading `@`, and validate against the GitHub username rules. Without
+    # this, `/approve/@alice` matches no stored row and returns 404 even
+    # though contributor `alice` exists.
+    username = normalize_github_username(username)
     if len(username) > 128:
         abort(400, description="Username too long")
 
