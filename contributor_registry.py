@@ -318,10 +318,12 @@ def approve_contributor(username):
         abort(400, description="Username too long")
 
     with db_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             'UPDATE contributors SET status = "approved" WHERE github_username = ?',
             (username,)
         )
+        if cursor.rowcount == 0:
+            abort(404, description=f'Contributor @{username} is not registered')
     flash(f'Approved @{username} for 5 RTC bounty!')
     return redirect(url_for('index'))
 
