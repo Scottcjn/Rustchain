@@ -25,8 +25,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from catalog_provider.daemon import ProviderConfig, ProviderDaemon
-from catalog_provider.docs_lint_worker import DocsLintWorker
-from catalog_provider.state import StateError, StateStore
+from catalog_provider.docs_lint_worker import (
+    DocsLintWorker, urllib_fetcher, validate_fetch_url)
+from catalog_provider.state import InstanceLock, StateError, StateStore
 from catalog_provider.worker import WorkerError
 
 SECRET_SENTINEL = "c0ffee" * 10 + "deadbeef"  # stands in for key material
@@ -119,21 +120,25 @@ class DaemonTestBase(unittest.TestCase):
             out_dir=str(root / "out"),
             status_path=str(root / "status.json"),
             kill_switch_path=str(root / "STOP"),
-            poll_interval_s=30, lease_ttl_s=600, max_concurrent=2,
+            poll_interval_s=30, lease_ttl_s=600, max_orders_per_cycle=2,
             min_api_interval_s=1.0, backoff_base_s=5, backoff_max_s=60)
         self.root = root
 
     def tearDown(self):
+        for daemon in getattr(self, "_daemons", []):
+            daemon.close()  # release the single-instance lock
         self.tmp.cleanup()
 
     def make_daemon(self, worker=None, owner="owner-a"):
-        return ProviderDaemon(
+        daemon = ProviderDaemon(
             self.config, client_factory=lambda: self.catalog,
             worker=worker or self.worker,
             now_fn=lambda: self.clock[0],
             sleep_fn=lambda s: (self.sleeps.append(s),
                                 self.clock.__setitem__(0, self.clock[0] + s)),
             owner_id=owner)
+        self._daemons = getattr(self, "_daemons", []) + [daemon]
+        return daemon
 
     def advance(self, seconds):
         self.clock[0] += seconds
@@ -158,7 +163,9 @@ class TestHappyPath(DaemonTestBase):
 
     def test_restart_never_double_delivers(self):
         self.catalog.add_order("ord_1")
-        self.make_daemon().run_once()
+        first = self.make_daemon()
+        first.run_once()
+        first.close()  # process exit releases the single-instance lock
         # Fresh daemon, same state dir: the order is delivered server-side
         # and locally; a second cycle must not deliver again.
         daemon2 = self.make_daemon(owner="owner-b")
@@ -246,19 +253,19 @@ class TestSafety(DaemonTestBase):
         self.assertEqual(len(self.catalog.deliver_calls), 0)
         self.assertEqual(self.worker.runs, 0)
 
-    def test_max_concurrent_caps_batch(self):
+    def test_max_orders_per_cycle_caps_batch(self):
+        # The daemon is sequential; the cap is orders worked per cycle
+        # (the old max_concurrent counted live leases, which were always
+        # released synchronously, so it never actually capped anything).
         for i in range(3):
             self.catalog.add_order(f"ord_{i}", buyer=f"bcn_b{i}")
-        self.config.max_concurrent = 1
-        # Pre-hold one live lease: with max_concurrent=1 the daemon must
-        # not start any further order this cycle.
-        store = StateStore(Path(self.config.state_path),
-                           now_fn=lambda: self.clock[0])
-        store.ensure("ord_0", buyer="bcn_b0")
-        store.acquire_lease("ord_0", "other-owner", 600)
+        self.config.max_orders_per_cycle = 1
         daemon = self.make_daemon()
         summary = daemon.run_once()
-        self.assertEqual(summary["delivered"], 0)
+        self.assertEqual(summary["delivered"], 1)
+        summary = daemon.run_once()  # next cycle picks up the next order
+        self.assertEqual(summary["delivered"], 1)
+        self.assertEqual(len(self.catalog.deliver_calls), 2)
 
     def test_rate_limit_spaces_api_calls(self):
         self.catalog.add_order("ord_1")
@@ -481,6 +488,235 @@ class TestStateStore(unittest.TestCase):
             reloaded = StateStore(path)
             self.assertEqual(reloaded.get("ord_1")["status"], "delivered")
             self.assertTrue(reloaded.get("ord_1")["history"])
+
+
+
+class TestCrashExpiryReconcile(DaemonTestBase):
+    """Review regression: crash -> lease expiry -> reconcile.
+
+    reclaim_expired used to move a checkpointed `worked` order back to
+    `pending`, where _reconcile_worked (scans `worked`) and the payment
+    watch (scans delivered/accepted) never saw it again — the stranded
+    order this PR exists to prevent.
+    """
+
+    def _crash_after_checkpoint(self, order_id="ord_1", server_delivered=True):
+        self.catalog.add_order(order_id)
+        artifact = b"# report\n"
+        out = self.root / "out" / f"{order_id}.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(artifact)
+        digest = hashlib.sha256(artifact).hexdigest()
+        store = StateStore(Path(self.config.state_path),
+                           now_fn=lambda: self.clock[0])
+        store.ensure(order_id, buyer="bcn_buyer1")
+        store.acquire_lease(order_id, "crashed-owner", 60)
+        store.transition(order_id, "worked", deliverable_sha256=digest,
+                         deliverable_path=str(out))
+        if server_delivered:
+            # /deliver landed before the crash; the response was lost.
+            self.catalog.orders[order_id]["status"] = "delivered"
+            self.catalog.orders[order_id]["deliverable_hash"] = digest
+            self.catalog.live_hashes[digest] = order_id
+        return digest
+
+    def test_crash_expiry_reconcile_already_delivered_then_paid(self):
+        digest = self._crash_after_checkpoint(server_delivered=True)
+        self.advance(61)  # lease expires with the owner gone
+        daemon = self.make_daemon(owner="owner-b")
+        summary = daemon.run_once()
+        self.assertEqual(summary["reclaimed"], 1)
+        # Reconciled, not stranded in pending and not redelivered.
+        self.assertEqual(daemon.state.get("ord_1")["status"], "delivered")
+        self.assertEqual(self.catalog.deliver_calls, [])
+        self.assertEqual(self.worker.runs, 0)
+        # And the payment watch now sees it through to paid.
+        self.catalog.buyer_accept("ord_1")
+        self.catalog.confirm_payment("ord_1")
+        summary = daemon.run_once()
+        self.assertEqual(summary["paid"], 1)
+        self.assertEqual(daemon.state.get("ord_1")["status"], "paid")
+
+    def test_crash_expiry_reconcile_still_requested_delivers_recorded(self):
+        digest = self._crash_after_checkpoint(server_delivered=False)
+        self.advance(61)
+        daemon = self.make_daemon(owner="owner-b")
+        summary = daemon.run_once()
+        self.assertEqual(summary["reclaimed"], 1)
+        self.assertEqual(self.catalog.deliver_calls, [("ord_1", digest)])
+        self.assertEqual(daemon.state.get("ord_1")["status"], "delivered")
+        self.assertEqual(self.worker.runs, 0)
+
+    def test_reclaim_keeps_worked_with_hash_pending_without(self):
+        store = StateStore(Path(self.config.state_path),
+                           now_fn=lambda: self.clock[0])
+        store.ensure("ord_worked")
+        store.acquire_lease("ord_worked", "gone", 60)
+        store.transition("ord_worked", "worked", deliverable_sha256="ab" * 32)
+        store.ensure("ord_leased")
+        store.acquire_lease("ord_leased", "gone", 60)
+        self.advance(61)
+        self.assertEqual(sorted(store.reclaim_expired()),
+                         ["ord_leased", "ord_worked"])
+        self.assertEqual(store.get("ord_worked")["status"], "worked")
+        self.assertIsNone(store.get("ord_worked")["lease"])
+        self.assertEqual(store.get("ord_leased")["status"], "pending")
+
+    def test_failed_deliver_stays_worked_and_reconciles_later(self):
+        # Same stranding class: a non-409 deliver failure used to move
+        # the order to pending. It must stay worked for reconcile.
+        self.catalog.add_order("ord_1")
+        self.catalog.deliver_error = FakeCatalogError("bad request", status=400)
+        daemon = self.make_daemon()
+        daemon.run_once()
+        rec = daemon.state.get("ord_1")
+        self.assertEqual(rec["status"], "worked")
+        self.assertEqual(rec["attempts"], 1)
+        summary = daemon.run_once()  # catalog healthy now; reconcile delivers
+        self.assertEqual(daemon.state.get("ord_1")["status"], "delivered")
+        self.assertEqual(len(self.catalog.deliver_calls), 1)
+
+
+class TestOrderIdValidation(DaemonTestBase):
+    def test_unsafe_order_ids_refused_before_filesystem(self):
+        for bad in ("../../etc/passwd", "a/b", "a\\b", "..", "a.b",
+                    "ord 1", "ord%2f1", "ord;rm"):
+            self.catalog.add_order(bad)
+        self.catalog.add_order("ord_good-1_X")
+        daemon = self.make_daemon()
+        summary = daemon.run_once()
+        self.assertEqual(summary["invalid_order_ids"], 8)
+        self.assertEqual(summary["delivered"], 1)
+        self.assertEqual([c[0] for c in self.catalog.deliver_calls],
+                         ["ord_good-1_X"])
+        # Nothing was written outside out_dir, and no state records exist
+        # for the refused ids.
+        written = {p.name for p in self.root.rglob("*.md")}
+        self.assertEqual(written, {"ord_good-1_X.md"})
+        for bad in ("../../etc/passwd", "a/b", ".."):
+            self.assertIsNone(daemon.state.get(bad))
+
+
+class TestInstanceLockAndOwner(DaemonTestBase):
+    def test_second_instance_refuses_to_cycle(self):
+        self.catalog.add_order("ord_1")
+        first = self.make_daemon(owner="owner-a")
+        self.assertEqual(first.run_once()["delivered"], 1)
+        second = self.make_daemon(owner="owner-b")
+        self.catalog.add_order("ord_2")
+        summary = second.run_once()
+        self.assertTrue(summary["stopped"])
+        self.assertTrue(summary["lock_contended"])
+        self.assertEqual(len(self.catalog.deliver_calls), 1)  # no API work
+        first.close()  # lock released: the second instance may now cycle
+        summary = second.run_once()
+        self.assertEqual(summary["delivered"], 1)
+
+    def test_owner_id_stable_across_restarts(self):
+        one = ProviderDaemon(self.config,
+                             client_factory=lambda: self.catalog,
+                             worker=self.worker,
+                             now_fn=lambda: self.clock[0],
+                             sleep_fn=lambda s: None)
+        two = ProviderDaemon(self.config,
+                             client_factory=lambda: self.catalog,
+                             worker=self.worker,
+                             now_fn=lambda: self.clock[0],
+                             sleep_fn=lambda s: None)
+        self.assertTrue(one.owner_id.startswith("provider-"))
+        self.assertEqual(one.owner_id, two.owner_id)
+
+    def test_config_accepts_legacy_max_concurrent_key(self):
+        cfg_path = self.root / "cfg.json"
+        cfg_path.write_text(json.dumps({"max_concurrent": 3}),
+                            encoding="utf-8")
+        self.assertEqual(
+            ProviderConfig.from_json(str(cfg_path)).max_orders_per_cycle, 3)
+
+
+def _resolver_returning(*addresses):
+    def resolve(host, port, proto=0):
+        return [(2, 1, proto, "", (addr, port)) for addr in addresses]
+    return resolve
+
+
+class TestFetchSsrfGuard(unittest.TestCase):
+    def test_http_and_credentialed_urls_refused(self):
+        for url in ("http://example.org/README.md",
+                    "https://user:pass@example.org/README.md",
+                    "ftp://example.org/README.md",
+                    "https:///README.md"):
+            with self.assertRaises(WorkerError, msg=url):
+                validate_fetch_url(url)
+
+    def test_non_public_hosts_refused(self):
+        for url in ("https://localhost/README.md",
+                    "https://foo.local/README.md",
+                    "https://127.0.0.1/README.md",
+                    "https://10.0.0.5/README.md",
+                    "https://192.168.1.1/README.md",
+                    "https://172.16.0.1/README.md",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "https://[::1]/README.md",
+                    "https://[fd00::1]/README.md",
+                    "https://0.0.0.0/README.md"):
+            with self.assertRaises(WorkerError, msg=url):
+                validate_fetch_url(url)
+
+    def test_public_https_allowed(self):
+        self.assertEqual(
+            validate_fetch_url("https://raw.githubusercontent.com/a/b/HEAD/README.md"),
+            "https://raw.githubusercontent.com/a/b/HEAD/README.md")
+        validate_fetch_url("https://8.8.8.8/README.md")
+
+    def test_hostname_resolving_to_private_refused(self):
+        with self.assertRaises(WorkerError):
+            validate_fetch_url("https://evil.example/README.md",
+                               resolver=_resolver_returning("93.184.216.34",
+                                                            "127.0.0.1"))
+        validate_fetch_url("https://good.example/README.md",
+                           resolver=_resolver_returning("93.184.216.34"))
+
+    def test_worker_refuses_http_note_even_with_fetcher(self):
+        worker = DocsLintWorker(fetcher=lambda url: b"# x\n")
+        with self.assertRaises(WorkerError):
+            worker.run({"id": "o", "note": "http://169.254.169.254/latest/"})
+        with self.assertRaises(WorkerError):
+            worker.run({"id": "o", "note": "https://127.0.0.1/admin"})
+
+    def test_urllib_fetcher_validates_dns_and_redirect_target(self):
+        class ExplodingOpener:
+            def open(self, req, timeout=None):
+                raise AssertionError("must not connect to a private host")
+
+        fetch = urllib_fetcher(
+            resolver=_resolver_returning("10.1.2.3"),
+            opener=ExplodingOpener())  # validation raises before connecting
+        with self.assertRaises(WorkerError):
+            fetch("https://rebind.example/README.md")
+
+        class FakeResponse:
+            def geturl(self):
+                return "https://127.0.0.1/secret"  # redirect landed inside
+
+            def read(self, n=-1):
+                return b"# secret\n"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResponse()
+
+        fetch = urllib_fetcher(
+            resolver=_resolver_returning("93.184.216.34"),
+            opener=FakeOpener())
+        with self.assertRaises(WorkerError):
+            fetch("https://good.example/README.md")
 
 
 if __name__ == "__main__":

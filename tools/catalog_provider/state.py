@@ -14,12 +14,22 @@ make restarts safe:
   written, sha256 known) *before* it calls ``/deliver``, so a crash
   between the deliverable write and the API call resumes by delivering
   the recorded hash instead of re-running the worker or double-delivering.
-- **Leases with heartbeat and reclaim.** Working an order requires a
-  lease: owner id, acquired/heartbeat/expiry timestamps. A live worker
-  heartbeats to extend its lease; when a lease expires (crashed worker,
-  killed daemon), :meth:`StateStore.reclaim_expired` returns the order
-  to ``pending`` so it is picked up again — never stuck, never worked by
-  two owners at once.
+- **Single instance, leases as crash markers.** One daemon per state
+  file, enforced by an exclusive non-blocking ``flock`` held for the
+  daemon's lifetime (:class:`InstanceLock`); a second daemon on the same
+  state file refuses to cycle instead of racing the first. The owner id
+  is generated once and persisted in the state file, so it is stable
+  across restarts. Within that single instance, a per-order lease
+  (owner, heartbeat, expiry) marks work in progress: when a lease
+  expires (crashed worker, killed daemon),
+  :meth:`StateStore.reclaim_expired` clears it — an order with no
+  checkpointed deliverable returns to ``pending`` to be reworked, while
+  a ``worked`` order with a recorded ``deliverable_sha256`` **stays**
+  ``worked`` so the daemon's reconcile step can resolve its unknown
+  delivery outcome against the catalog. Moving it to ``pending`` would
+  strand it: the catalog no longer lists a delivered order as
+  ``requested``, so neither reconcile nor the payment watch would ever
+  see it again.
 - **Fail closed on corruption.** If the state file exists but does not
   parse, loading raises :class:`StateError` and the daemon refuses to
   start. Starting from empty state could redeliver live orders; refusing
@@ -36,6 +46,11 @@ import json
 import os
 import time
 import uuid
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-Unix; lock degrades to no-op
+    fcntl = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -48,6 +63,51 @@ TERMINAL = ("paid", "rejected", "cancelled", "failed", "hash_conflict")
 
 class StateError(Exception):
     """State file is unreadable or corrupt; the daemon must not start."""
+
+
+class InstanceLock:
+    """Exclusive single-instance lock for one state file (``flock``).
+
+    Held for the daemon's lifetime. ``acquire()`` is non-blocking and
+    returns False when another live process already holds it, so a
+    second daemon on the same state file fails fast instead of racing
+    state writes. The lock is released by the OS if the holder dies,
+    so a crash never wedges the next start. On platforms without
+    ``fcntl`` this degrades to a no-op (documented, not silent: the
+    daemon logs it) — run one instance per state file there.
+    """
+
+    def __init__(self, state_path: Path):
+        self.lock_path = Path(str(state_path) + ".lock")
+        self._fh = None
+
+    @property
+    def supported(self) -> bool:
+        return fcntl is not None
+
+    def acquire(self) -> bool:
+        if self._fh is not None:
+            return True  # already held by this process
+        if fcntl is None:
+            return True
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        return True
+
+    def release(self) -> None:
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            self._fh.close()
+            self._fh = None
 
 
 class StateStore:
@@ -93,6 +153,20 @@ class StateStore:
                 os.close(fd)
         except OSError:
             pass  # some filesystems refuse directory fsync; rename still atomic
+
+    def owner_id(self) -> str:
+        """Stable owner id for this state file, generated once, persisted.
+
+        A fresh random id per restart made lease ownership meaningless
+        (a restarted daemon could not recognise its own leases); the id
+        now lives in the state file and survives restarts.
+        """
+        owner = self._data.get("owner_id")
+        if not owner:
+            owner = f"provider-{uuid.uuid4().hex[:8]}"
+            self._data["owner_id"] = owner
+            self.save()
+        return owner
 
     # -- orders ----------------------------------------------------------
 
@@ -187,7 +261,16 @@ class StateStore:
             self.save()
 
     def reclaim_expired(self) -> List[str]:
-        """Return leased-but-expired orders to pending. Returns their ids."""
+        """Clear expired leases. Returns the affected order ids.
+
+        An order with no checkpointed deliverable returns to ``pending``
+        to be reworked. A ``worked`` order with a recorded
+        ``deliverable_sha256`` stays ``worked``: its ``/deliver`` outcome
+        is unknown (crash or lost response), the catalog may already
+        show it delivered, and only the reconcile step — which scans
+        ``worked`` — can resolve it and hand it to the payment watch.
+        Returning it to ``pending`` stranded exactly those orders.
+        """
         now = self._now()
         reclaimed = []
         for order_id, rec in self.orders.items():
@@ -195,12 +278,13 @@ class StateStore:
             if lease and lease.get("expires_at", 0) <= now \
                     and rec["status"] in ("leased", "worked"):
                 rec["lease"] = None
-                # A worked order keeps its recorded deliverable; it goes
-                # back to pending and the next owner delivers the recorded
-                # hash rather than re-running the worker.
-                rec["status"] = "pending"
-                self._record(rec, "lease-reclaimed",
-                             f"previous owner {lease.get('owner')}")
+                if rec["status"] == "worked" and rec.get("deliverable_sha256"):
+                    detail = ("expired lease cleared; kept worked for "
+                              "reconcile (deliverable checkpointed)")
+                else:
+                    rec["status"] = "pending"
+                    detail = f"previous owner {lease.get('owner')}"
+                self._record(rec, "lease-reclaimed", detail)
                 reclaimed.append(order_id)
         if reclaimed:
             self.save()

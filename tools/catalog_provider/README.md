@@ -27,8 +27,11 @@ Each cycle the daemon:
 
 1. **Kill switch** — if the configured kill-switch file exists, it stops
    before any API call.
-2. **Reclaim** — expired worker leases return their orders to pending, so
-   a crashed worker's order is picked up again instead of sticking.
+2. **Reclaim** — expired worker leases are cleared. An order with no
+   checkpointed deliverable returns to pending and is picked up again; a
+   `worked` order with a recorded sha256 stays `worked` for reconcile,
+   so a delivery that landed before a crash is resolved and its payment
+   watched instead of stranding.
 3. **Reconcile** — orders whose delivery outcome is unknown (crash or
    lost response after the deliverable was checkpointed) are checked
    against the catalog and resolved: already delivered, still requested
@@ -38,8 +41,10 @@ Each cycle the daemon:
    confirmation is logged with its tx hash.
 5. **Poll** — `GET /catalog/orders?role=provider&status=requested`,
    rate-limited, with exponential backoff on 429/5xx.
-6. **Work + deliver** — under a durable lease (heartbeat while working),
-   the worker produces the deliverable; it is written atomically, its
+6. **Work + deliver** — up to `max_orders_per_cycle` orders per cycle
+   (the daemon is sequential), under a per-order lease (heartbeat while
+   working), the worker produces the deliverable; it is written
+   atomically, its
    sha256 is checkpointed in state *before* `/deliver` is called, then
    delivery happens. A restart therefore never re-runs the worker for a
    checkpointed order and never double-delivers a live one. If the
@@ -82,8 +87,23 @@ category-agnostic.
 - **Rate limit** (`min_api_interval_s`) spaces catalog calls;
   429/5xx responses back the daemon off exponentially
   (`backoff_base_s` … `backoff_max_s`).
-- **Concurrency cap** (`max_concurrent`) bounds live leases; further
-  orders wait for the next cycle.
+- **Single instance.** One daemon per state file, enforced by an
+  exclusive `flock` held for the daemon's lifetime; a second daemon on
+  the same state file refuses to cycle. The owner id is persisted in
+  the state file, so it is stable across restarts. (On platforms
+  without `fcntl` the lock is a logged no-op — run one instance.)
+- **Per-cycle cap** (`max_orders_per_cycle`, formerly `max_concurrent`)
+  bounds orders worked per cycle; the daemon is sequential, there are
+  no parallel workers. Further orders wait for the next cycle.
+- **Fetch guard** (`allow_fetch`): buyer-named URLs must be https to a
+  public host. Loopback/private/link-local/reserved addresses, embedded
+  credentials, hostnames resolving to non-public addresses, and
+  redirects to any of those are refused (SSRF). Known residual: DNS is
+  resolved for validation and again to connect, so a short-TTL
+  rebinding race is not fully excluded.
+- **Order-id validation**: server-supplied order ids must match
+  `^[A-Za-z0-9_-]+$` before they are used in any file path; anything
+  else is refused and counted in the cycle summary.
 - **Kill switch**: `touch STOP` (the configured path) stops the daemon
   before its next API call.
 - **Delivery retry cap** (`max_attempts`): an order whose delivery
@@ -108,9 +128,11 @@ python -m unittest discover -s tools/catalog_provider/tests
 
 The suite runs the full lifecycle against a fake in-memory catalog (no
 network, no cryptography): poll → work → deliver, sha256 correctness,
-restart with no double-delivery, crash-after-checkpoint recovery, lease
-expiry reclaim and heartbeat, kill switch, rate limit and concurrency
-cap, 429 backoff, hash-conflict (409) parking, lost-response
+restart with no double-delivery, crash-after-checkpoint recovery,
+crash → lease-expiry → reconcile, lease heartbeat, kill switch, rate
+limit and per-cycle cap, single-instance lock and stable owner id,
+order-id validation, fetch SSRF guard, 429 backoff, hash-conflict (409)
+parking, lost-response
 reconciliation, payment watch pending → confirmed, counts-only
 `status.json`, and a guarantee that key material never reaches logs,
 state or status.
@@ -118,7 +140,7 @@ state or status.
 ## Operating notes
 
 - Run it under your service manager of choice; it is restart-safe by
-  design (state + leases on disk).
+  design (state + leases on disk, single-instance lock).
 - `python -m catalog_provider --config ... --status` prints the counts
   without touching the network. `--once` runs a single cycle.
 - Payments confirm on the ledger's normal schedule (signed transfers

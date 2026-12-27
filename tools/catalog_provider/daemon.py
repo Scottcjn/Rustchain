@@ -5,8 +5,10 @@ One cycle:
 
 1. **Kill switch.** If the kill-switch file exists, stop before any API
    call. (Also checked between orders.)
-2. **Reclaim.** Expired leases return their orders to ``pending`` — a
-   crashed worker's order is picked up again, never stuck.
+2. **Reclaim.** Expired leases are cleared — a crashed worker's order
+   with no checkpointed deliverable returns to ``pending`` and is picked
+   up again; a ``worked`` order with a recorded sha256 stays ``worked``
+   for reconcile (step 3), never stranded in ``pending``.
 3. **Reconcile.** Orders left in ``worked`` (deliverable checkpointed,
    ``/deliver`` outcome unknown after a crash or lost response) are
    checked against the catalog: already delivered -> ``delivered``;
@@ -21,7 +23,8 @@ One cycle:
    watching across restarts because the watch list lives in state.
 5. **Poll.** ``GET /catalog/orders?role=provider&status=requested``
    (rate-limited; 429/5xx backs the whole cycle off exponentially).
-6. **Work.** For each new order (up to ``max_concurrent`` live leases):
+6. **Work.** For each new order (up to ``max_orders_per_cycle`` per
+   cycle; the daemon is sequential, there are no parallel workers):
    acquire a lease, heartbeat it while the worker runs, write the
    deliverable atomically, record ``worked`` + sha256 in state
    (checkpoint *before* the API call), then ``/deliver``. A crash after
@@ -57,18 +60,25 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .docs_lint_worker import DocsLintWorker, urllib_fetcher
-from .state import StateStore
+from .state import InstanceLock, StateStore
 from .worker import Worker, WorkerError
 
 log = logging.getLogger("catalog_provider")
+
+# Server-supplied order ids end up in file paths (deliverables/<id>.md)
+# and in the deliverable URI template. Anything outside this alphabet
+# (path separators, dots, whitespace) is refused before it touches the
+# filesystem — stricter than catalog_cli._safe_id, which guards URL path
+# segments; this guards local paths.
+ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 WORKERS: Dict[str, Callable[..., Worker]] = {
     "docs": lambda cfg: DocsLintWorker(
@@ -99,7 +109,10 @@ class ProviderConfig:
     deliverable_uri_template: str = ""   # e.g. https://example.org/d/{order_id}.md
     poll_interval_s: float = 30.0
     lease_ttl_s: float = 600.0
-    max_concurrent: int = 2
+    # Sequential daemon: this caps orders worked per cycle, it is not a
+    # parallel-worker count. (Renamed from max_concurrent, which implied
+    # concurrency that never existed; the old key is still accepted.)
+    max_orders_per_cycle: int = 2
     max_attempts: int = 5
     min_api_interval_s: float = 1.0      # rate limit between catalog calls
     backoff_base_s: float = 5.0
@@ -109,6 +122,8 @@ class ProviderConfig:
     @classmethod
     def from_json(cls, path: str) -> "ProviderConfig":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if "max_concurrent" in data:  # pre-rename key, same meaning
+            data.setdefault("max_orders_per_cycle", data.pop("max_concurrent"))
         known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         unknown = set(data) - known
         if unknown:
@@ -147,12 +162,36 @@ class ProviderDaemon:
         self.worker = worker
         self._now = now_fn
         self._sleep = sleep_fn
-        self.owner_id = owner_id or f"provider-{uuid.uuid4().hex[:8]}"
         self.state = StateStore(Path(config.state_path), now_fn=now_fn)
+        # Stable across restarts: persisted in the state file (an
+        # explicit owner_id still wins, e.g. in tests).
+        self.owner_id = owner_id or self.state.owner_id()
+        self._lock = InstanceLock(Path(config.state_path))
+        self._lock_held = False
         self._limiter = _RateLimiter(config.min_api_interval_s, now_fn, sleep_fn)
         self._backoff_until = 0.0
         self._backoff_s = config.backoff_base_s
         self._stopped = False
+
+    def close(self) -> None:
+        """Release the single-instance lock (process exit also releases)."""
+        self._lock.release()
+        self._lock_held = False
+
+    def _ensure_instance_lock(self) -> bool:
+        """Take the single-instance lock on first cycle; hold it for life."""
+        if self._lock_held:
+            return True
+        if not self._lock.supported:
+            log.warning("fcntl unavailable: single-instance lock is a "
+                        "no-op on this platform; run one daemon per "
+                        "state file")
+            self._lock_held = True
+            return True
+        if self._lock.acquire():
+            self._lock_held = True
+            return True
+        return False
 
     # -- plumbing --------------------------------------------------------
 
@@ -362,7 +401,12 @@ class ProviderDaemon:
                                           attempts=attempts)
                     summary["failed"] += 1
                 else:
-                    self.state.transition(order_id, "pending",
+                    # Stay "worked": the deliverable hash is checkpointed
+                    # and the /deliver outcome may still be unknown, so
+                    # reconcile (which scans worked) must keep seeing
+                    # this order. "pending" would strand it the same way
+                    # the old lease reclaim did.
+                    self.state.transition(order_id, "worked",
                                           f"deliver attempt {attempts} failed: {exc}",
                                           attempts=attempts)
             return
@@ -372,6 +416,11 @@ class ProviderDaemon:
 
     def _work_order(self, order: Dict[str, Any], summary: Dict[str, Any]) -> None:
         order_id = str(order["id"])
+        if not ORDER_ID_RE.match(order_id):
+            # Never let a server-supplied id reach a file path unchecked.
+            log.warning("refusing order with unsafe id %r", order_id)
+            summary["invalid_order_ids"] += 1
+            return
         rec = self.state.ensure(order_id, buyer=str(order.get("buyer") or ""),
                                 listing_id=str(order.get("listing_id") or ""))
         if rec["status"] in ("delivered", "accepted", "paid", "rejected",
@@ -418,7 +467,17 @@ class ProviderDaemon:
                                    "hash_conflicts": 0, "reclaimed": 0,
                                    "payment_watch_errors": 0,
                                    "payment_missing": 0,
+                                   "invalid_order_ids": 0,
+                                   "lock_contended": False,
                                    "payment_watch_error": None}
+        if not self._ensure_instance_lock():
+            # Another live daemon owns this state file. Cycling anyway
+            # would race its state writes; refuse before any API call.
+            log.warning("another catalog_provider instance holds the lock "
+                        "for %s; not cycling", self.config.state_path)
+            summary["stopped"] = True
+            summary["lock_contended"] = True
+            return summary
         if self._kill_switch_on():
             log.warning("kill switch %s present; stopping before any API call",
                         self.config.kill_switch_path)
@@ -460,19 +519,28 @@ class ProviderDaemon:
             self.write_status()
             return summary
 
+        worked_this_cycle = 0
         for order in orders:
             if self._kill_switch_on():
                 summary["stopped"] = True
                 self._stopped = True
                 break
-            if self.state.active_leases() >= self.config.max_concurrent:
-                log.info("max_concurrent=%d reached; deferring remaining orders",
-                         self.config.max_concurrent)
+            if worked_this_cycle >= self.config.max_orders_per_cycle:
+                log.info("max_orders_per_cycle=%d reached; deferring "
+                         "remaining orders to the next cycle",
+                         self.config.max_orders_per_cycle)
                 break
             if not isinstance(order, dict) or not order.get("id"):
                 continue
             if not self._wanted(order):
                 continue
+            if not ORDER_ID_RE.match(str(order["id"])):
+                # Refused before any file path; does not consume a
+                # per-cycle work slot. _work_order re-checks as defense.
+                log.warning("refusing order with unsafe id %r", order["id"])
+                summary["invalid_order_ids"] += 1
+                continue
+            worked_this_cycle += 1
             self._work_order(order, summary)
 
         self.write_status()

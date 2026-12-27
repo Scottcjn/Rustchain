@@ -26,12 +26,27 @@ only inline-markdown notes are accepted and anything else raises
 :class:`WorkerError` with a message the buyer can act on. Tests inject a
 fake fetcher; production can pass the small urllib fetcher below. No model,
 no network dependency in the lint itself: standard library only.
+
+Fetch URLs are buyer-controlled, so they are treated as hostile
+(SSRF): https only, no credentials in the URL, and the host must be a
+public address — IP literals are checked directly, hostnames are
+resolved and every answer must be public, and redirects are
+re-validated hop by hop. Loopback/private/link-local/reserved targets
+(including cloud metadata addresses) are refused. One residual risk
+is documented, not hidden: validation resolves the hostname and the
+HTTP client then resolves it again to connect, so a DNS-rebinding
+attacker with a very short TTL could still race the check; pinning
+the validated address would need a custom transport and is out of
+scope here.
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
+import socket
+import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .worker import Worker, WorkerError
@@ -70,6 +85,9 @@ class DocsLintWorker(Worker):
                 "public raw-markdown URL / 'repo: owner/name path: FILE'")
         lowered = note.lower()
         if lowered.startswith(("http://", "https://")) and "\n" not in note:
+            # validate_fetch_url refuses http and non-public hosts; the
+            # fetcher re-validates with DNS before connecting.
+            validate_fetch_url(note)
             return self._fetch(note, note)
         if lowered.startswith("repo:"):
             match = re.match(r"repo:\s*([\w.-]+/[\w.-]+)(?:\s+path:\s*(\S+))?",
@@ -212,14 +230,85 @@ class DocsLintWorker(Worker):
         return "\n".join(out).encode("utf-8")
 
 
-def urllib_fetcher(timeout: float = 20.0) -> Callable[[str], bytes]:
-    """Production fetcher for public raw-markdown URLs (stdlib only)."""
+def _is_public_ip(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text).is_global
+    except ValueError:
+        return False
+
+
+def validate_fetch_url(url: str, resolver: Optional[Callable] = None) -> str:
+    """Refuse any fetch URL that is not https to a public host (SSRF guard).
+
+    With ``resolver=None`` only the URL itself is checked (scheme,
+    credentials, host shape, IP-literal range) — that is the check the
+    worker applies before handing a buyer URL to any fetcher. The
+    production fetcher passes a resolver (``socket.getaddrinfo``) so
+    hostnames are additionally required to resolve *only* to public
+    addresses. Raises :class:`WorkerError`; returns the URL unchanged.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https":
+        raise WorkerError(f"refusing non-https fetch URL: {url[:80]!r}")
+    if parts.username or parts.password:
+        raise WorkerError("refusing fetch URL with embedded credentials")
+    host = parts.hostname
+    if not host:
+        raise WorkerError(f"fetch URL has no host: {url[:80]!r}")
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith((".localhost", ".local",
+                                             ".internal", ".home", ".lan")):
+        raise WorkerError(f"refusing fetch of non-public host {host!r}")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not literal.is_global:
+            raise WorkerError(
+                f"refusing fetch of non-public address {host!r}")
+        return url
+    if resolver is not None:
+        try:
+            answers = resolver(host, 443, proto=socket.IPPROTO_TCP)
+        except OSError as exc:
+            raise WorkerError(f"cannot resolve fetch host {host!r}: {exc}")
+        addresses = {answer[4][0] for answer in answers}
+        if not addresses or not all(_is_public_ip(a) for a in addresses):
+            raise WorkerError(
+                f"refusing fetch: {host!r} resolves to non-public "
+                f"address(es) {sorted(addresses)}")
+    return url
+
+
+def urllib_fetcher(timeout: float = 20.0,
+                   resolver: Optional[Callable] = None,
+                   opener: Any = None) -> Callable[[str], bytes]:
+    """Production fetcher: https to public hosts only (stdlib only).
+
+    Every URL — the buyer's and each redirect hop — passes
+    :func:`validate_fetch_url` with DNS resolution before connecting.
+    ``resolver``/``opener`` are injectable for tests.
+    """
     import urllib.request
 
+    resolve = resolver if resolver is not None else socket.getaddrinfo
+
+    class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            validate_fetch_url(newurl, resolver=resolve)
+            return super().redirect_request(req, fp, code, msg, headers,
+                                            newurl)
+
+    open_url = opener.open if opener is not None else \
+        urllib.request.build_opener(_ValidatingRedirectHandler()).open
+
     def fetch(url: str) -> bytes:
+        validate_fetch_url(url, resolver=resolve)
         req = urllib.request.Request(
             url, headers={"User-Agent": "rustchain-catalog-provider"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - public URL named by buyer
+        with open_url(req, timeout=timeout) as resp:
+            validate_fetch_url(resp.geturl(), resolver=resolve)
             return resp.read(1_000_000)
 
     return fetch
