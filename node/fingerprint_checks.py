@@ -21,6 +21,7 @@ import os
 import platform
 import statistics
 import subprocess
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -1023,8 +1024,13 @@ def check_pico_bridge_attestation(
     return all_passed, data
 
 
-def validate_all_checks(include_rom_check: bool = True) -> Tuple[bool, Dict]:
-    """Run all core fingerprint checks (and optional ROM check)."""
+def validate_all_checks(include_rom_check: bool = True, miner_id: Optional[str] = None, db_path: Optional[str] = None) -> Tuple[bool, Dict]:
+    """Run all core fingerprint checks (and optional ROM check).
+
+    When ``miner_id`` is given the freshly computed fingerprint is recorded in
+    the temporal-validation history (``tools/temporal_validation.py``) and a
+    ``temporal_verdict`` is attached to the returned results dict.
+    """
     results = {}
     all_passed = True
 
@@ -1065,6 +1071,21 @@ def validate_all_checks(include_rom_check: bool = True) -> Tuple[bool, Dict]:
     if not all_passed:
         failed = [k for k, v in results.items() if not v["passed"]]
         print("Failed checks: {}".format(failed))
+
+    # --- bounty #19: temporal validation of the entropy profile -------------
+    if miner_id is not None:
+        try:
+            _tools_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+            if _tools_dir not in sys.path:
+                sys.path.insert(0, _tools_dir)
+            from temporal_validation import FingerprintHistory, validate_temporal_consistency  # noqa: E402
+            _history = FingerprintHistory(miner_id=miner_id, db_path=db_path)
+            _history.record(results)
+            _verdict = validate_temporal_consistency(results, _history)
+            results["temporal_verdict"] = _verdict
+            print("[temporal] miner {}: {} {}".format(miner_id, _verdict["verdict"], "; ".join(_verdict["reasons"])))
+        except Exception as _e:  # pragma: no cover - best-effort wiring, never breaks attestation
+            print("[temporal] miner {}: temporal validation unavailable ({!r})".format(miner_id, _e))
 
     return all_passed, results
 
