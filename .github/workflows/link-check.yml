@@ -1,0 +1,44 @@
+name: Link Check
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'README.md'
+      - 'docs/**'
+      - 'scripts/**'
+      - '.github/workflows/link-check.yml'
+  pull_request:
+    paths:
+      - 'README.md'
+      - 'docs/**'
+      - 'scripts/**'
+      - '.github/workflows/link-check.yml'
+  workflow_dispatch:
+
+jobs:
+  link-check:
+    name: Enforce relative markdown links
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Check relative links (scripts/check_relative_links.py)
+        run: |
+          python scripts/check_relative_links.py
+        shell: bash
+
+      - name: Check relative links (tools/check_relative_links.py)
+        run: |
+          python tools/check_relative_links.py
+        shell: bash
+
+      - name: Fail on broken relative links
+        if: failure()
+        run: exit 1
