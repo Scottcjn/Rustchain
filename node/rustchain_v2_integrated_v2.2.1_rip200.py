@@ -38,6 +38,28 @@ try:
 except ImportError:
     from node import integrity_baseline
 
+# Bounty #18: attestation nonce binding & replay prevention. Optional import:
+# if the attestation package is unavailable the node keeps running on the
+# existing sqlite used_nonces path (fail-open), never fail-closed on import.
+try:
+    _ATTEST_NONCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _ATTEST_NONCE_ROOT not in sys.path:
+        sys.path.insert(0, _ATTEST_NONCE_ROOT)
+    from attestation.nonce_store import (  # noqa: F401
+        NONCE_FRESHNESS_SECONDS,
+        nonce_check,
+        nonce_check_and_record,
+        nonce_check_timestamp,
+        nonce_consume_challenge,
+        nonce_record,
+        nonce_record_challenge,
+        nonce_store_prune,
+    )
+    _ATTEST_NONCE_STORE_OK = True
+except Exception as _attest_nonce_err:
+    _ATTEST_NONCE_STORE_OK = False
+    print(f"[ATTEST/NONCE] bounty #18 nonce store unavailable: {_attest_nonce_err}")
+
 # Hardware Binding v2.0 - Anti-Spoof with Entropy Validation
 try:
     from hardware_binding_v2 import bind_hardware_v2, extract_entropy_profile
@@ -6348,6 +6370,15 @@ def get_challenge():
         )
         c.commit()
 
+    # Bounty #18: record the server-issued challenge in the fast nonce store so
+    # submit can echo-check it (per-miner keyed, 300s window). Unbound/legacy
+    # challenges recorded under the empty-string key never false-reject.
+    if _ATTEST_NONCE_STORE_OK:
+        try:
+            nonce_record_challenge(requested_miner or "", nonce)
+        except Exception as _nce_rec:
+            print(f"[ATTEST/NONCE] challenge record failed (non-fatal): {_nce_rec}")
+
     return jsonify({
         "nonce": nonce,
         "expires_at": expires,
@@ -6963,6 +6994,48 @@ def _submit_attestation_impl():
             "code": "MISSING_NONCE"
         }), 400
 
+    # ── Bounty #18: client-timestamp freshness (documented default 300s) ─────
+    # A legacy payload with no timestamp is accepted (no client-clock
+    # requirement). When a timestamp is present it must be within ±window/2
+    # (±150s) of server time or the submission is rejected with a distinct,
+    # machine-readable error. Fail-open if the nonce store module is absent.
+    if _ATTEST_NONCE_STORE_OK:
+        _attest_ts = data.get("timestamp")
+        if _attest_ts is None and isinstance(report, dict):
+            _attest_ts = report.get("server_time")
+        _attest_ts_dec = nonce_check_timestamp(_attest_ts)
+        if not _attest_ts_dec.ok:
+            return jsonify({
+                "ok": False,
+                "error": _attest_ts_dec.error,
+                "message": _attest_ts_dec.message,
+                "code": _attest_ts_dec.code,
+            }), _attest_ts_dec.http_status
+
+        # ── Bounty #18: fast per-miner nonce store (O(1), no full-table scan) ─
+        # Distinct errors: duplicate within 300s -> 409 "nonce already used";
+        # nonce older than the window -> 400 "stale nonce". The authoritative
+        # one-time sqlite challenge consumption below remains the cross-process
+        # source of truth; this is an additive fast path with a clearer error
+        # taxonomy. Challenge echo: if this miner has live server-issued
+        # challenges, the echoed nonce must be one of them.
+        _attest_nonce_dec = nonce_check(miner, nonce)
+        if not _attest_nonce_dec.ok:
+            return jsonify({
+                "ok": False,
+                "error": _attest_nonce_dec.error,
+                "message": _attest_nonce_dec.message,
+                "code": _attest_nonce_dec.code,
+            }), _attest_nonce_dec.http_status
+        _attest_challenge_dec = nonce_consume_challenge(miner, nonce)
+        if _attest_challenge_dec is False:
+            return jsonify({
+                "ok": False,
+                "error": "challenge_invalid",
+                "message": "Attestation nonce was not issued to this miner by /attest/challenge",
+                "code": "CHALLENGE_INVALID",
+            }), 409
+
     with closing(sqlite3.connect(DB_PATH, timeout=10.0)) as nonce_conn:
         nonce_ok, nonce_err, _ = attest_validate_and_store_nonce(
             nonce_conn,
@@ -7001,6 +7074,12 @@ def _submit_attestation_impl():
             "message": message,
             "code": code
         }), http_status
+    # Bounty #18: record the accepted attestation nonce (first-seen ts wins).
+    if _ATTEST_NONCE_STORE_OK and nonce is not None:
+        try:
+            nonce_record(miner, nonce)
+        except Exception as _nce_rec:
+            print(f"[ATTEST/NONCE] record failed (non-fatal): {_nce_rec}")
     signals = _normalize_attestation_signals(data.get('signals'))
     fingerprint = _attest_mapping(data.get('fingerprint'))  # NEW: Extract fingerprint
 
