@@ -6,6 +6,9 @@ Usage:
     rustchain wallet create
     rustchain wallet balance <address>
     rustchain wallet send <from> <to> <amount>
+    rustchain-wallet wallet create
+    rustchain-wallet wallet balance <address>
+    rustchain-wallet wallet send <to> <amount> --from <keystore.json>
     rustchain node status
     rustchain epoch info
     rustchain miners list
@@ -51,21 +54,8 @@ def wallet_group():
     pass
 
 
-@wallet_group.command(name="create")
-@click.option(
-    "--words",
-    type=int,
-    default=12,
-    help="Number of seed words: 12 or 24.",
-)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Output as JSON.",
-)
-def wallet_create(words: int, as_json: bool):
-    """Create a new RustChain wallet with BIP39 seed phrase."""
+def _wallet_create(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase (shared impl)."""
     try:
         if words not in (12, 24):
             raise ValueError("Number of seed words must be 12 or 24")
@@ -85,6 +75,24 @@ def wallet_create(words: int, as_json: bool):
     except Exception as e:
         click.echo(f"❌  Error creating wallet: {e}", err=True)
         sys.exit(1)
+
+
+@wallet_group.command(name="create")
+@click.option(
+    "--words",
+    type=int,
+    default=12,
+    help="Number of seed words: 12 or 24.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_create(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase."""
+    _wallet_create(words, as_json)
 
 
 @wallet_group.command(name="balance")
@@ -136,9 +144,9 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
 
 
 @wallet_group.command(name="send")
-@click.argument("from_address")
-@click.argument("to_address")
-@click.argument("amount", type=str)
+@click.argument("from_address", required=False)
+@click.argument("to_address", required=False)
+@click.argument("amount", type=str, required=False)
 @click.option(
     "--fee",
     type=str,
@@ -148,8 +156,21 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
 @click.option(
     "--seed",
     "seed_phrase",
-    required=True,
+    required=False,
+    default=None,
     help="Seed phrase of sender wallet (space-separated words).",
+)
+@click.option(
+    "--keystore",
+    "keystore_path",
+    default=None,
+    help="Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}).",
+)
+@click.option(
+    "--from",
+    "keystore_path",
+    default=None,
+    help="Alias for --keystore: path to a keystore file.",
 )
 @click.option(
     "--node",
@@ -168,16 +189,104 @@ def wallet_send(
     amount: str,
     fee: str,
     seed_phrase: str,
+    keystore_path: str,
     node: str,
     as_json: bool,
 ):
     """Send RTC from one wallet to another.
 
+    Seed form (legacy, still supported):
+        rustchain wallet send <from> <to> <amount> --seed "word1 word2 ..."
+    Keystore form (bounty #39):
+        rustchain wallet send <to> <amount> --from keystore.json
+
     Exit codes: 0 = submitted, 1 = failed/rejected (safe to fix and
     retry), 3 = result unknown -- the transfer may have been accepted,
     so check the sender balance before retrying; never auto-retry on 3.
     """
-    words = seed_phrase.split()
+    _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
+
+
+def _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json):
+    """Resolve the sender identity (seed phrase or keystore file) and send.
+
+    A keystore file has the same shape as ``rustchain wallet create --json``:
+    ``{"seed_phrase": ["word1", ...], "address": "RTC..."}``. Missing or
+    unreadable keystore files and invalid keystore JSON exit 1 cleanly.
+    """
+    if amount is None:
+        if to_address is None:
+            click.echo(
+                "❌  Error: 'wallet send' needs <to> <amount> plus --keystore/--from, "
+                "or <from> <to> <amount> plus --seed",
+                err=True,
+            )
+            sys.exit(1)
+        from_address, to_address, amount = None, from_address, to_address
+
+    if keystore_path:
+        try:
+            with open(keystore_path, "r", encoding="utf-8") as keystore_file:
+                keystore_data = json.load(keystore_file)
+        except FileNotFoundError:
+            click.echo(f"❌  Error: keystore file not found: {keystore_path}", err=True)
+            sys.exit(1)
+        except OSError:
+            click.echo(f"❌  Error: could not read keystore file: {keystore_path}", err=True)
+            sys.exit(1)
+        except ValueError:
+            click.echo(f"❌  Error: keystore file is not valid JSON: {keystore_path}", err=True)
+            sys.exit(1)
+
+        seed_words = keystore_data.get("seed_phrase")
+        if isinstance(seed_words, str):
+            seed_words = seed_words.split()
+        if (
+            not isinstance(seed_words, list)
+            or len(seed_words) not in (12, 24)
+            or not all(isinstance(word, str) and word for word in seed_words)
+        ):
+            click.echo(
+                f"❌  Error: keystore file has no valid 12/24-word seed_phrase: {keystore_path}",
+                err=True,
+            )
+            sys.exit(1)
+
+        keystore_address = keystore_data.get("address")
+        if from_address is None:
+            if not keystore_address:
+                click.echo(
+                    f"❌  Error: keystore file has no address field: {keystore_path}",
+                    err=True,
+                )
+                sys.exit(1)
+            from_address = keystore_address
+        elif keystore_address and from_address != keystore_address:
+            click.echo(
+                f"❌  Address mismatch: keystore address is {keystore_address}, "
+                f"but expected {from_address}",
+                err=True,
+            )
+            sys.exit(1)
+
+        words = seed_words
+    elif seed_phrase is not None:
+        words = seed_phrase.split()
+    else:
+        click.echo(
+            "❌  Error: provide --seed \"word1 word2 ...\" or a keystore file "
+            "(--keystore PATH / --from PATH)",
+            err=True,
+        )
+        sys.exit(1)
+
+    if from_address is None:
+        click.echo(
+            "❌  Error: sender address is required (positional <from>, or a keystore file with an address field)",
+            err=True,
+        )
+        sys.exit(1)
+
     asyncio.run(_wallet_send(from_address, to_address, amount, fee, words, node, as_json))
 
 
@@ -240,6 +349,98 @@ async def _wallet_send(
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)
+
+
+
+
+@main.command(name="create")
+@click.option(
+    "--words",
+    type=int,
+    default=12,
+    help="Number of seed words: 12 or 24.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_create_alias(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase (rustchain-wallet create)."""
+    _wallet_create(words, as_json)
+
+
+@main.command(name="balance")
+@click.argument("address")
+@click.option(
+    "--node",
+    default=DEFAULT_NODE_URL,
+    help="RustChain node URL.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_balance_alias(address: str, node: str, as_json: bool):
+    """Check the balance of a wallet address (rustchain-wallet balance)."""
+    asyncio.run(_wallet_balance(address, node, as_json))
+
+
+@main.command(name="send")
+@click.argument("from_address", required=False)
+@click.argument("to_address", required=False)
+@click.argument("amount", type=str, required=False)
+@click.option(
+    "--fee",
+    type=str,
+    default="0",
+    help="Transaction fee (RTC; up to 6 decimals).",
+)
+@click.option(
+    "--seed",
+    "seed_phrase",
+    required=False,
+    default=None,
+    help="Seed phrase of sender wallet (space-separated words).",
+)
+@click.option(
+    "--keystore",
+    "keystore_path",
+    default=None,
+    help="Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}).",
+)
+@click.option(
+    "--from",
+    "keystore_path",
+    default=None,
+    help="Alias for --keystore: path to a keystore file.",
+)
+@click.option(
+    "--node",
+    default=DEFAULT_NODE_URL,
+    help="RustChain node URL.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_send_alias(
+    from_address: str,
+    to_address: str,
+    amount: str,
+    fee: str,
+    seed_phrase: str,
+    keystore_path: str,
+    node: str,
+    as_json: bool,
+):
+    """Send RTC from one wallet to another (rustchain-wallet send <to> <amount> --from keystore.json)."""
+    _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
 
 
 # ─────────────────────────────────────────────────────────────────
