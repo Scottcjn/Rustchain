@@ -279,8 +279,17 @@ def main():
         for ln, rule, sev, msg, code in sorted(found):
             if only and rule not in only: continue
             if sev not in sev_ok: continue
-            if diff_map is not None and ln not in diff_map.get(str(fp), diff_map.get(os.path.abspath(fp), set())):
-                continue
+            if diff_map is not None:
+                changed_key = (str(fp) if str(fp) in diff_map else
+                               os.path.abspath(fp) if os.path.abspath(fp) in diff_map else None)
+                changed = diff_map.get(changed_key, set())
+                # SyntaxError can point at an unchanged line (or EOF), and a
+                # deletion-only edit can break syntax with no added line. An
+                # unparseable file in the delta means its changes were not linted.
+                if rule == "FG000" and changed_key is not None:
+                    pass
+                elif ln not in changed:
+                    continue
             print(f"{fp}:{ln}: [{rule}/{sev}] {msg}")
             if code: print(f"    {code}")
             total += 1

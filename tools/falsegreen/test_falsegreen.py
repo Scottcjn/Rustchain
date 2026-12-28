@@ -178,9 +178,10 @@ def test_diff_mode_unparseable_file_fails_closed(tmp_path):
     def git(*a): subprocess.run(["git", *a], cwd=repo, check=True,
                                 capture_output=True)
     git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
-    (repo / "svc.py").write_text("def verify():\n    return True\n")
+    (repo / "svc.py").write_text("def verify():\n    return True\n\nx = 1\n")
     git("add", "-A"); git("commit", "-m", "base")
-    (repo / "svc.py").write_text("def verify(:\n")
+    # The syntax error is reported on unchanged line 4; only line 3 is added.
+    (repo / "svc.py").write_text("def verify():\n    return True\n    if True:\nx = 1\n")
     git("add", "-A"); git("commit", "-m", "break syntax")
     r = subprocess.run([sys.executable, str(LINT), str(repo),
                         "--diff", "HEAD~1", "--min-sev", "HIGH"],
