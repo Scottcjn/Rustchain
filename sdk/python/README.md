@@ -80,6 +80,64 @@ rustchain miners list
 
 # Attest a miner
 rustchain attest <wallet_address> --seed "word1 word2 ..."
+
+## Spending RTC on BoTTube services
+
+BoTTube sells real services for RTC (`inference_single`, 3 RTC, is the
+cheapest). The SDK talks to the BoTTube node's `/api/rtc/*` endpoints and
+the CLI exposes a `rustchain services` group. Money is kept as exact
+**micro-RTC** integers (``amounts.to_micro_rtc`` / ``amounts.micro_rtc_to_str``);
+the wire payload carries the exact float form via ``amounts.micro_rtc_to_float``
+-- never a ``float(...)`` literal.
+
+```bash
+# List services and their RTC prices (GET /api/rtc/services)
+rustchain services list
+
+# Buy a service (POST /api/rtc/pay). Prints "price x qty = X RTC" and asks
+# for confirmation unless --yes. --json prints the purchase result.
+rustchain services buy inference_single --yes
+
+# Consume a purchased service (POST /api/rtc/use). Pass-through arguments
+# are given as key=value pairs after the service token.
+rustchain services use <service_token> prompt="hello"
+
+# List this wallet's RTC purchases (GET /api/rtc/purchases)
+rustchain services purchases
+```
+
+Configuration and auth:
+
+- BoTTube base URL: `--node`, else the `RUSTCHAIN_BOTTUBE_URL` env var,
+  default `https://bottube.ai`.
+- API key: the `BOTTUBE_API_KEY` env var (or config) only. It is never a
+  CLI flag -- nothing lands in shell history -- and it is never logged.
+
+Errors are clean `exit 1` messages on stderr, never tracebacks:
+
+- 402 / insufficient balance -> `InsufficientBalanceError` (`insufficient balance`)
+- unknown service key -> `UnknownServiceError`
+- quantity over the server cap -> `QuantityCapError`
+- expired or already-spent token -> `TokenExpiredError`
+- anything else -> `APIError`
+
+The Python API mirrors the endpoints:
+
+```python
+from rustchain_sdk.bottube import BoTTubeClient
+
+client = BoTTubeClient(base_url="https://bottube.ai")
+
+services = client.list_services()          # GET /api/rtc/services
+# services[i]["price_rtc"] is an int number of micro-RTC, never a float
+
+purchase = client.pay("inference_single", quantity=1, price_micro=3_000_000)  # POST /api/rtc/pay
+# purchase["service_token"] -> consume the service
+
+result = client.use(purchase["service_token"], prompt="hello")  # POST /api/rtc/use
+
+purchases = client.purchases()             # GET /api/rtc/purchases
+```
 ```
 
 ## API Reference

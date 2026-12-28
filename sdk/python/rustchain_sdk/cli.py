@@ -13,6 +13,7 @@ Usage:
 """
 
 import asyncio
+import os
 import sys
 import json
 from typing import Optional
@@ -23,6 +24,16 @@ from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
 from . import __version__
 from .exceptions import RustChainError, TransferResultUnknownError
+from .bottube.client import BoTTubeClient
+from .bottube.exceptions import (
+    BoTTubeError,
+    RtcServiceError,
+    InsufficientBalanceError,
+    UnknownServiceError,
+    QuantityCapError,
+    TokenExpiredError,
+)
+from .amounts import micro_rtc_to_str
 
 
 @click.group()
@@ -484,6 +495,200 @@ async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bo
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)
+
+
+def _bottube_base(node: Optional[str]) -> str:
+    """BoTTube base URL: explicit --node, else RUSTCHAIN_BOTTUBE_URL, else default."""
+    if node:
+        return node.rstrip("/")
+    return os.environ.get("RUSTCHAIN_BOTTUBE_URL") or BoTTubeClient.DEFAULT_BASE_URL
+
+
+def _bottube_client(node: Optional[str], api_key: Optional[str] = None) -> BoTTubeClient:
+    """Build a BoTTubeClient; the API key is read from env (BOTTUBE_API_KEY) only.
+
+    Never from a CLI flag (nothing that lands in shell history), and never
+    echoed or logged anywhere in the services commands.
+    """
+    if api_key is None:
+        api_key = os.environ.get("BOTTUBE_API_KEY")
+    return BoTTubeClient(base_url=_bottube_base(node), api_key=api_key)
+
+
+def _clean_exit(message: str, exit_code: int = 1) -> None:
+    """Print a clean error message to stderr and exit without a traceback."""
+    click.echo(message, err=True)
+    sys.exit(exit_code)
+
+
+# ─────────────────────────────────────────────────────────────────
+# Services Commands (BoTTube RTC spend)
+# ─────────────────────────────────────────────────────────────────
+
+
+@main.group(name="services")
+def services_group():
+    """Spend RTC on BoTTube services: list / buy / use / purchases."""
+    pass
+
+
+@services_group.command(name="list")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_list(node: Optional[str], as_json: bool):
+    """List BoTTube services purchasable with RTC (GET /api/rtc/services)."""
+    try:
+        client = _bottube_client(node)
+        services = client.list_services()
+        if as_json:
+            click.echo(json.dumps(services, indent=2))
+        else:
+            if not services:
+                click.echo("No services available.")
+                return
+            for svc in services:
+                key = svc.get("service_key", "")
+                name = svc.get("name", key) or ""
+                price = micro_rtc_to_str(int(svc.get("price_rtc", 0) or 0))
+                cap = svc.get("quantity_cap")
+                cap_text = f" (cap {cap})" if cap else ""
+                click.echo(f"{key:<20} {name:<24} {price} RTC{cap_text}")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="buy")
+@click.argument("service_key")
+@click.option("--qty", "quantity", type=int, default=1, help="Number of units to buy.")
+@click.option("--yes", "yes", is_flag=True, help="Skip the confirmation prompt.")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_buy(service_key: str, quantity: int, yes: bool, node: Optional[str], as_json: bool):
+    """Buy a BoTTube service (POST /api/rtc/pay) after confirming the price."""
+    try:
+        client = _bottube_client(node)
+        services = client.list_services()
+        match = next((s for s in services if s.get("service_key") == service_key), None)
+        if match is None:
+            raise UnknownServiceError(f"unknown service '{service_key}'")
+        price_micro = int(match.get("price_rtc", 0) or 0)
+        total_micro = price_micro * quantity
+        price_text = micro_rtc_to_str(price_micro)
+        total_text = micro_rtc_to_str(total_micro)
+        click.echo(f"{price_text} x {quantity} = {total_text} RTC")
+        if not yes:
+            click.confirm(
+                f"Buy {service_key} x {quantity} for {total_text} RTC?",
+                abort=True,
+            )
+        result = client.pay(service_key, quantity=quantity, price_micro=price_micro)
+        token = result.get("service_token") or result.get("token") or ""
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
+        else:
+            click.echo(f"✅  Purchased {service_key} x {quantity} for {total_text} RTC")
+            if token:
+                click.echo(f"   service_token: {token}")
+            purchase_id = result.get("purchase_id")
+            if purchase_id:
+                click.echo(f"   purchase_id: {purchase_id}")
+    except InsufficientBalanceError:
+        _clean_exit("insufficient balance")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="use")
+@click.argument("service_token")
+@click.argument("payload", nargs=-1, type=str)
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_use(service_token: str, payload: tuple, node: Optional[str], as_json: bool):
+    """Consume a purchased service (POST /api/rtc/use) with pass-through key=value args."""
+    try:
+        client = _bottube_client(node)
+        kwargs: dict = {}
+        for item in payload:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                kwargs[key] = value
+            else:
+                kwargs[str(item)] = True
+        result = client.use(service_token, **kwargs)
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
+        else:
+            click.echo("✅  Service call result:")
+            click.echo(json.dumps(result, indent=2))
+    except TokenExpiredError as e:
+        _clean_exit(f"Error: {e}")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="purchases")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_purchases(node: Optional[str], as_json: bool):
+    """List this wallet's BoTTube RTC purchases (GET /api/rtc/purchases)."""
+    try:
+        client = _bottube_client(node)
+        purchases = client.purchases()
+        if as_json:
+            click.echo(json.dumps(purchases, indent=2))
+        else:
+            if not purchases:
+                click.echo("No purchases found.")
+                return
+            click.echo(f"Purchases ({len(purchases)}):")
+            for p in purchases:
+                click.echo(f"  {json.dumps(p)}")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
 
 
 # Allow running as `python -m rustchain_sdk.cli`
