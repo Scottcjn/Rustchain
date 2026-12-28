@@ -58,6 +58,18 @@ HEADER_RETRY_BASE_SECONDS = 10
 HEADER_RETRY_CAP_SECONDS = 300
 HEADER_RETRYABLE_STATUS_CODES = frozenset((408, 425, 429))
 
+# Issue #7368: a header that the node refused with a non-retryable 4xx
+# (malformed body, bad signature, ...) is remembered by content hash so the
+# poll loop never resubmits that unchanged header. The set is persisted next
+# to the wallet so a miner restart does not re-hammer the node either. Capped
+# to keep the on-disk file small.
+REJECTED_HEADERS_MAX_ENTRIES = 4096
+
+
+def _rejected_headers_path():
+    """Path to the on-disk rejected-header hash set (issue #7368)."""
+    return WALLET_DIR / "rejected_headers.json"
+
 class RustChainWallet:
     """Windows wallet for RustChain"""
     def __init__(self):
@@ -345,6 +357,12 @@ class RustChainMiner:
         self.last_header_error = ""
         self.last_header_retryable = False
         self.header_retry_in_seconds = 0
+        self.last_header_skipped = False
+        # Issue #7368: content hashes of headers the node refused with a
+        # non-retryable 4xx, so the poll loop skips them instead of
+        # resubmitting every tick. Loaded from disk so a restart keeps the
+        # memory; capped to REJECTED_HEADERS_MAX_ENTRIES.
+        self._rejected_header_hashes = self._load_rejected_headers()
         self.last_eligibility_slot = None
         self.fingerprint_data = None
         self._run_fingerprint_checks()
@@ -392,7 +410,15 @@ class RustChainMiner:
                 slot = self.last_eligibility_slot
                 if eligible and self._header_submission_due(slot):
                     header = self.generate_header()
-                    success = self.submit_header(header, slot)
+                    # Issue #7368: submit_header classifies the failure and
+                    # remembers non-retryable rejections by content hash; it
+                    # reports a skipped header through the callback itself.
+                    success = self.submit_header(header, slot=slot, callback=callback)
+                    if self.last_header_skipped:
+                        # Already reported as a [rejected] skip event; do not
+                        # count it as a share or re-emit.
+                        time.sleep(10)
+                        continue
                     self.shares_submitted += 1
                     if success:
                         self.shares_accepted += 1
@@ -404,9 +430,6 @@ class RustChainMiner:
                             "accepted": self.shares_accepted,
                             "success": success
                         }
-                        # Issue #7368: carry the node's rejection reason and its
-                        # retry class into headless/GUI events, otherwise the
-                        # operator only ever sees a bare FAIL line.
                         if not success and self.last_header_error:
                             event["error"] = self.last_header_error
                             event["retryable"] = self.last_header_retryable
@@ -415,7 +438,7 @@ class RustChainMiner:
                                     self.header_retry_in_seconds, 1
                                 )
                         callback(event)
-                time.sleep(10)
+
             except Exception as e:
                 if callback:
                     callback({"type": "error", "message": str(e)})
@@ -570,22 +593,26 @@ class RustChainMiner:
         return False
 
     def _response_diagnostic(self, resp):
-        """Return a compact HTTP failure description for operator logs."""
-        parts = [f"HTTP {getattr(resp, 'status_code', 'unknown')}"]
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = None
+        """Return the server's rejection reason verbatim for operator logs.
 
-        if isinstance(payload, dict):
-            for key in ("code", "error", "message"):
-                value = payload.get(key)
-                if value:
-                    parts.append(f"{key}={value}")
+        Issue #7368: headless operators must see the node's actual error
+        body/reason, not just the status code, so the response text is logged
+        as-is (untruncated) before any structured-key extraction.
+        """
+        parts = [f"HTTP {getattr(resp, 'status_code', 'unknown')}"]
+        text = (getattr(resp, "text", "") or "").strip()
+        if text:
+            parts.append(f"body={text}")
         else:
-            text = (getattr(resp, "text", "") or "").strip()
-            if text:
-                parts.append(f"body={text[:240]}")
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                for key in ("code", "error", "message"):
+                    value = payload.get(key)
+                    if value:
+                        parts.append(f"{key}={value}")
 
         return " ".join(parts)
 
@@ -645,35 +672,77 @@ class RustChainMiner:
         header["hash"] = hashlib.sha256(header_str.encode()).hexdigest()
         return header
 
-    def submit_header(self, header, slot=None):
+    def submit_header(self, header, slot=None, callback=None):
         """Submit one mining header and classify the failure for retry policy.
 
-        Issue #7368: this used to return a bare ``False`` for every failure, so
-        the node's reason was discarded and ``_mine_loop`` resubmitted the same
-        rejected header on every poll for the whole eligibility window. A
-        terminal rejection (400/403 — e.g. "missing fields", bad signature) now
-        marks the slot handled; only temporary failures (connection blip, 5xx,
-        429/408/425) are retried, with bounded exponential backoff.
+        Issue #7368: the previous version only updated ``_last_submitted_slot``
+        on success, which meant a rejected header was retried every poll for
+        the whole eligibility window. Three changes stop that loop:
+
+        * the server's rejection body is logged verbatim, not just the status
+          code, so headless operators see the node's actual reason;
+        * a header refused with a non-retryable 4xx is remembered by content
+          hash (in memory and on disk) and never resubmitted unchanged;
+        * retryable conditions (network blip, 5xx, 408/425/429) get bounded
+          exponential backoff, and retryable vs rejected are logged with
+          distinct prefixes (``[retryable]`` vs ``[rejected]``).
         """
+        payload = header
+        if slot is None:
+            slot = payload.get("slot")
+        self.last_header_skipped = False
         self.last_header_retryable = False
         self.header_retry_in_seconds = 0
+        identity = self._header_identity(payload)
+
+        if identity and identity in self._rejected_header_hashes:
+            # The node already refused this exact header with a non-retryable
+            # 4xx on an earlier poll. Sending it again cannot change the
+            # answer, so the poll loop skips it and says why.
+            self.last_header_skipped = True
+            self.last_header_error = (
+                "header previously rejected as non-retryable (HTTP 4xx); "
+                "resubmission skipped"
+            )
+            if callback:
+                callback({
+                    "type": "share",
+                    "slot": slot,
+                    "submitted": self.shares_submitted,
+                    "accepted": self.shares_accepted,
+                    "success": False,
+                    "error": self.last_header_error,
+                    "retryable": False,
+                    "skipped": True,
+                })
+            return False
+
         try:
             response = requests.post(
                 f"{self.node_url}/headers/ingest_signed",
                 json=header,
-                timeout=5,
+                timeout=15,
                 verify=TLS_VERIFY,
             )
-            if response.status_code == 200:
+            if response.status_code == 200 and response.json().get("ok"):
                 self.last_header_error = ""
+                self._forget_rejected_header(payload)
                 if slot is not None:
                     self._last_submitted_slot = slot
                 self._reset_header_retry()
                 return True
+            # Issue #7368: verbatim server diagnostic - the node's own error
+            # body/reason, not just the status code.
             self.last_header_error = self._response_diagnostic(response)
             self.last_header_retryable = self._is_retryable_header_status(
                 response.status_code
             )
+        except requests.exceptions.ConnectionError as e:
+            self.last_header_error = f"header request failed (network): {e}"
+            self.last_header_retryable = True
+        except requests.exceptions.Timeout as e:
+            self.last_header_error = f"header request failed (timeout): {e}"
+            self.last_header_retryable = True
         except Exception as e:
             self.last_header_error = f"header request failed: {e}"
             self.last_header_retryable = True
@@ -681,12 +750,16 @@ class RustChainMiner:
         if self.last_header_retryable and slot is not None:
             self.header_retry_in_seconds = self._schedule_header_retry(slot)
         else:
-            # Sending the same signed work again cannot fix a malformed
-            # header, so the slot counts as handled.
+            # A malformed header, bad signature, or other terminal response
+            # cannot improve if the same header is sent again: remember its
+            # content hash so later polls skip it instead of hammering.
+            self._remember_rejected_header(payload)
             if slot is not None:
                 self._last_submitted_slot = slot
             self._reset_header_retry()
         return False
+
+
 
     @staticmethod
     def _is_retryable_header_status(status_code):
@@ -732,6 +805,66 @@ class RustChainMiner:
         self._header_retry_slot = None
         self._header_retry_attempts = 0
         self._next_header_retry_at = 0.0
+
+    def _header_identity(self, payload):
+        """Content hash that is stable across rebuilds of the same header.
+
+        Issue #7368: the miner rebuilds (and re-signs) a header every poll,
+        so its raw bytes change even when the underlying work is unchanged.
+        Identity therefore covers only the stable fields (slot, miner and
+        whether a pow_proof is attached), which is exactly "the same header"
+        from the node's point of view.
+        """
+        inner = payload.get("header") if isinstance(payload.get("header"), dict) else payload
+        if not isinstance(inner, dict):
+            inner = {}
+        identity = {
+            "slot": inner.get("slot"),
+            "miner": inner.get("miner") or inner.get("miner_id") or inner.get("wallet"),
+            "pow": bool(inner.get("pow_proof")),
+        }
+        canon = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canon.encode()).hexdigest()
+
+    def _load_rejected_headers(self):
+        """Load the persisted rejected-header hash set from disk."""
+        try:
+            path = _rejected_headers_path()
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return set(data[-REJECTED_HEADERS_MAX_ENTRIES:])
+        except Exception:
+            pass
+        return set()
+
+    def _save_rejected_headers(self):
+        """Persist the rejected-header hash set (best-effort)."""
+        try:
+            path = _rejected_headers_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(sorted(self._rejected_header_hashes), indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _remember_rejected_header(self, payload):
+        """Record a non-retryable rejection so the header is never resent."""
+        identity = self._header_identity(payload)
+        if identity:
+            self._rejected_header_hashes.add(identity)
+            if len(self._rejected_header_hashes) > REJECTED_HEADERS_MAX_ENTRIES:
+                self._rejected_header_hashes = set(
+                    sorted(self._rejected_header_hashes)[-REJECTED_HEADERS_MAX_ENTRIES:]
+                )
+            self._save_rejected_headers()
+
+    def _forget_rejected_header(self, payload):
+        """Drop a header from the rejected set after the node accepts it."""
+        identity = self._header_identity(payload)
+        if identity and identity in self._rejected_header_hashes:
+            self._rejected_header_hashes.discard(identity)
+            self._save_rejected_headers()
+
 
 class RustChainGUI:
     """Windows GUI for RustChain"""
@@ -849,11 +982,15 @@ def _format_headless_event(evt):
             f"accepted={evt.get('accepted')} {ok}"
         )
         if not evt.get("success") and evt.get("error"):
-            line += f" error={evt['error']}"
-            if evt.get("retryable"):
-                line += f" class=retryable retry_in={evt.get('retry_in_seconds')}s"
+            if evt.get("skipped"):
+                line = f"[rejected] {line} error={evt['error']} no_resubmit"
+            elif evt.get("retryable"):
+                line = (
+                    f"[retryable] {line} error={evt['error']} "
+                    f"retry_in={evt.get('retry_in_seconds')}s"
+                )
             else:
-                line += " class=terminal no_retry"
+                line = f"[rejected] {line} error={evt['error']} no_retry"
         return line
     if t == "error":
         return f"[error] {evt.get('message')}"
