@@ -105,6 +105,7 @@ class RustChainClient:
         path: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Any:
         """
         Internal POST helper.
@@ -127,6 +128,7 @@ class RustChainClient:
                 path,
                 params=params,
                 json=json_data,
+                headers=headers,
             )
             response.raise_for_status()
             return self._parse_json_response(response)
@@ -165,6 +167,7 @@ class RustChainClient:
         self,
         path: str,
         params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Any:
         """
         Internal GET helper.
@@ -182,7 +185,9 @@ class RustChainClient:
         """
         try:
             client = await self._get_client()
-            response = await client.get(path, params=params, follow_redirects=False)
+            response = await client.get(
+                path, params=params, follow_redirects=False, headers=headers
+            )
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location", "")
                 raise APIError(
@@ -215,8 +220,9 @@ class RustChainClient:
         path: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        result = await self._post(path, params=params, json_data=json_data)
+        result = await self._post(path, params=params, json_data=json_data, headers=headers)
         if not isinstance(result, dict):
             raise APIError("Expected JSON object response")
         return result
@@ -225,8 +231,9 @@ class RustChainClient:
         self,
         path: str,
         params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        result = await self._get(path, params=params)
+        result = await self._get(path, params=params, headers=headers)
         if not isinstance(result, dict):
             raise APIError("Expected JSON object response")
         return result
@@ -671,6 +678,129 @@ class RustChainClient:
             if isinstance(proposals, list):
                 return proposals
         return []
+
+    # ─────────────────────────────────────────────────────────────────
+    # Governance (signed, /api/governance/* server contract)
+    # ─────────────────────────────────────────────────────────────────
+
+    async def governance_propose_signed(
+        self,
+        miner_id: str,
+        title: str,
+        description: str,
+        proposal_type: str,
+        signature: str,
+        timestamp: int,
+        parameter_key: Optional[str] = None,
+        parameter_value: Optional[str] = None,
+        admin_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Submit a signed governance proposal to ``POST /api/governance/propose``.
+
+        The caller must have signed the canonical message
+        ``f"propose:{miner_id}:{timestamp}"`` with the Ed25519 key that
+        controls ``miner_id`` (the node verifies this server-side).
+        """
+        body: Dict[str, Any] = {
+            "miner_id": miner_id,
+            "title": title,
+            "description": description,
+            "proposal_type": proposal_type,
+            "signature": signature,
+            "timestamp": int(timestamp),
+        }
+        if parameter_key is not None:
+            body["parameter_key"] = parameter_key
+        if parameter_value is not None:
+            body["parameter_value"] = parameter_value
+        headers = {"X-Admin-Key": admin_key} if admin_key else None
+        return await self._post_object(
+            "/api/governance/propose", json_data=body, headers=headers
+        )
+
+    async def governance_vote_signed(
+        self,
+        miner_id: str,
+        proposal_id: int,
+        vote: str,
+        signature: str,
+        timestamp: int,
+        admin_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cast a signed vote on ``POST /api/governance/vote``.
+
+        The caller must have signed the canonical message
+        ``f"vote:{miner_id}:{timestamp}"`` with the Ed25519 key that
+        controls ``miner_id`` (an active attestation is required server-side).
+        """
+        headers = {"X-Admin-Key": admin_key} if admin_key else None
+        return await self._post_object(
+            "/api/governance/vote",
+            json_data={
+                "miner_id": miner_id,
+                "proposal_id": int(proposal_id),
+                "vote": vote,
+                "signature": signature,
+                "timestamp": int(timestamp),
+            },
+            headers=headers,
+        )
+
+    async def governance_list_proposals(
+        self,
+        status: Optional[str] = None,
+        admin_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        List proposals from ``GET /api/governance/proposals``.
+
+        Returns the server's ``{"proposals": [...], "count": n}`` object.
+        Some deployments gate this route behind ``X-Admin-Key``; pass
+        ``admin_key`` when the node requires it.
+        """
+        params: Dict[str, Any] = {}
+        if status:
+            params["status"] = status
+        headers = {"X-Admin-Key": admin_key} if admin_key else None
+        result = await self._get("/api/governance/proposals", params=params, headers=headers)
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, list):
+            return {"proposals": result, "count": len(result)}
+        return {"proposals": [], "count": 0}
+
+    async def governance_get_proposal(
+        self,
+        proposal_id: int,
+        admin_key: Optional[str] = None,
+        votes_limit: int = 500,
+    ) -> Dict[str, Any]:
+        """
+        Fetch one proposal with its vote tally from
+        ``GET /api/governance/proposal/<id>``.
+
+        The returned ``votes`` entries carry the server-computed antiquity
+        ``weight`` field (1 RTC = 1 vote, weighted by hardware antiquity).
+        """
+        headers = {"X-Admin-Key": admin_key} if admin_key else None
+        return await self._get_object(
+            f"/api/governance/proposal/{int(proposal_id)}",
+            params={"votes_limit": int(votes_limit)},
+            headers=headers,
+        )
+
+    async def governance_get_results(
+        self,
+        proposal_id: int,
+        admin_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch final results from ``GET /api/governance/results/<id>``."""
+        headers = {"X-Admin-Key": admin_key} if admin_key else None
+        return await self._get_object(
+            f"/api/governance/results/{int(proposal_id)}", headers=headers
+        )
 
     # ─────────────────────────────────────────────────────────────────
     # Explorer

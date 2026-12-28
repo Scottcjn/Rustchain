@@ -42,6 +42,13 @@ __author__ = "kuanglaodi2-sudo"
 from .client import RustChainClient
 from .wallet import RustChainWallet
 from .governance import GovernanceManager
+from .governance import (
+    ANTIQUITY_WEIGHTS,
+    LIFECYCLE_DAYS,
+    LIFECYCLE_SECONDS,
+    MIN_STAKE_MICRO_RTC,
+    PROPOSAL_TYPES,
+)
 from .amounts import MICRO_RTC_PER_RTC, to_micro_rtc, micro_rtc_to_str
 from .exceptions import (
     RustChainError,
@@ -66,6 +73,12 @@ __all__ = [
     "RustChainWallet",
     # Governance
     "GovernanceManager",
+    # Governance constants (bounty #50)
+    "ANTIQUITY_WEIGHTS",
+    "LIFECYCLE_DAYS",
+    "LIFECYCLE_SECONDS",
+    "MIN_STAKE_MICRO_RTC",
+    "PROPOSAL_TYPES",
     # Exceptions
     "RustChainError",
     "AuthenticationError",

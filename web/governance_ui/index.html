@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>RustChain Governance</title>
+  <style>
+    :root { --ink:#1c2430; --card:#f7f8fa; --line:#d9dde3; --accent:#2f6fed; }
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink);
+           max-width: 960px; margin: 2rem auto; padding: 0 1rem; background:#fbfbfc; }
+    h1 { margin-bottom: 0.25rem; }
+    .muted { color:#667; font-size:0.92rem; }
+    .card { border:1px solid var(--line); border-radius:8px; padding:1rem 1.25rem;
+            margin-bottom:1.25rem; background:var(--card); }
+    h2 { margin:0 0 0.75rem; font-size:1.1rem; }
+    input, textarea, select, button { width:100%; margin:0.25rem 0 0.75rem; padding:0.5rem;
+                                     box-sizing:border-box; font-size:0.95rem; }
+    button { cursor:pointer; background:var(--accent); color:#fff; border:0; border-radius:6px;
+             font-weight:600; }
+    button.ghost { background:#e7ebf1; color:var(--ink); }
+    pre { background:#eef1f4; padding:0.75rem; border-radius:6px; overflow:auto; font-size:0.85rem; }
+    .row { display:flex; gap:0.75rem; }
+    .row > * { flex:1; }
+    .tally { font-family: ui-monospace, monospace; font-size:0.9rem; }
+    .error { color:#b33; }
+    .note { font-size:0.85rem; color:#556; }
+  </style>
+</head>
+<body>
+  <h1>RustChain Governance</h1>
+  <p class="muted">
+    Lifecycle: Draft &rarr; Active (7 days) &rarr; Passed/Failed.
+    Voting: 1 RTC = 1 vote for attested miners, weighted by hardware antiquity
+    (G4 = 2.5x, G5 = 3.0x &hellip;). Proposals require a &ge; 10 RTC stake.
+  </p>
+
+  <div class="card">
+    <h2>Node</h2>
+    <div class="row">
+      <input id="node_base" value="https://50.28.86.131" placeholder="Node base URL" />
+      <input id="admin_key" placeholder="X-Admin-Key (optional, for list/show)" />
+    </div>
+    <button onclick="refreshProposals()">Refresh proposals</button>
+    <button class="ghost" onclick="document.getElementById('out').textContent=''">Clear</button>
+  </div>
+
+  <div class="card">
+    <h2>Create Proposal</h2>
+    <input id="p_miner" placeholder="Miner public key hex (miner_id)" />
+    <input id="p_title" placeholder="Title" />
+    <select id="p_type">
+      <option value="feature_activation">feature_activation</option>
+      <option value="parameter_change">parameter_change</option>
+      <option value="emergency">emergency</option>
+    </select>
+    <input id="p_param_key" placeholder="Parameter key (required for parameter_change)" />
+    <input id="p_param_value" placeholder="Parameter value (optional)" />
+    <textarea id="p_desc" rows="4" placeholder="Description (body)"></textarea>
+    <input id="p_stake" placeholder="Stake in RTC (>= 10 RTC, enforced client-side)" value="10" />
+    <input id="p_signature" placeholder="Signature hex for propose:&lt;miner_id&gt;:&lt;timestamp&gt;" />
+    <button onclick="createProposal()">Submit Proposal</button>
+    <p class="note">The SDK signs <code>propose:{miner_id}:{timestamp}</code> with the wallet's
+      Ed25519 key and posts it to <code>/api/governance/propose</code>. The node charges a 10 RTC
+      proposal fee and requires an active attestation for the miner.</p>
+  </div>
+
+  <div class="card">
+    <h2>Vote</h2>
+    <input id="v_proposal" placeholder="Proposal ID" />
+    <input id="v_miner" placeholder="Miner public key hex (miner_id)" />
+    <select id="v_vote">
+      <option value="for">for</option>
+      <option value="against">against</option>
+      <option value="abstain">abstain</option>
+    </select>
+    <textarea id="v_sig" rows="3" placeholder="Signature hex for vote:&lt;miner_id&gt;:&lt;timestamp&gt;"></textarea>
+    <button onclick="submitVote()">Submit Vote</button>
+    <p class="note">The SDK signs <code>vote:{miner_id}:{timestamp}</code> and posts it to
+      <code>/api/governance/vote</code>. Only attested (active) miners may vote; the node returns
+      HTTP 403 for unattested miner ids. Each vote counts 1 RTC &times; the antiquity weight.</p>
+  </div>
+
+  <div class="card">
+    <h2>Proposals</h2>
+    <div id="list"></div>
+  </div>
+
+  <h2>Response</h2>
+  <pre id="out"></pre>
+
+  <script>
+    "use strict";
+    const out = document.getElementById('out');
+
+    function show(value) {
+      if (value instanceof Error) {
+        out.textContent = value.message;
+        return;
+      }
+      out.textContent = JSON.stringify(value, null, 2);
+    }
+
+    function escapeHtml(value) {
+      const div = document.createElement('div');
+      div.textContent = String(value ?? '');
+      return div.innerHTML;
+    }
+
+    function safeNumber(value, fallback) {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
+    function nodeBase() {
+      return document.getElementById('node_base').value.trim().replace(/\/+$/, '');
+    }
+
+    function adminKey() {
+      const v = document.getElementById('admin_key').value.trim();
+      return v ? v : undefined;
+    }
+
+    /** Try the canonical /api/governance/* routes, fall back to /governance/*. */
+    async function api(path, method, body) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (adminKey()) headers['X-Admin-Key'] = adminKey();
+      const candidates = [nodeBase() + path,
+                          nodeBase() + path.replace('/api/governance/', '/governance/')];
+      let lastErr = null;
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url, {
+            method,
+            headers,
+            body: body ? JSON.stringify(body) : undefined
+          });
+          const data = await res.json().catch(() => ({}));
+          data._http_status = res.status;
+          data._url = url;
+          return data;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      throw lastErr || new Error('all governance endpoints failed');
+    }
+
+    async function createProposal() {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const stakeRtc = document.getElementById('p_stake').value.trim();
+      const microStake = Math.round(Number(stakeRtc) * 1000000);
+      if (!Number.isFinite(microStake) || microStake < 10000000) {
+        show({ error: 'proposal stake must be at least 10 RTC (10_000_000 micro-RTC)',
+               stake_rtc: stakeRtc });
+        return;
+      }
+      const data = await api('/api/governance/propose', 'POST', {
+        miner_id: document.getElementById('p_miner').value.trim(),
+        title: document.getElementById('p_title').value.trim(),
+        description: document.getElementById('p_desc').value.trim(),
+        proposal_type: document.getElementById('p_type').value,
+        parameter_key: document.getElementById('p_param_key').value.trim() || null,
+        parameter_value: document.getElementById('p_param_value').value.trim() || null,
+        timestamp: timestamp,
+        signature: document.getElementById('p_signature').value.trim()
+      });
+      show(data);
+      await refreshProposals();
+    }
+
+    async function submitVote() {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const data = await api('/api/governance/vote', 'POST', {
+        proposal_id: Number(document.getElementById('v_proposal').value.trim()),
+        miner_id: document.getElementById('v_miner').value.trim(),
+        vote: document.getElementById('v_vote').value,
+        timestamp: timestamp,
+        signature: document.getElementById('v_sig').value.trim()
+      });
+      show(data);
+      await refreshProposals();
+    }
+
+    async function loadProposalDetail(pid) {
+      const data = await api('/api/governance/proposal/' + pid, 'GET', null);
+      const wrap = document.getElementById('detail-' + pid);
+      if (!wrap) return;
+      if (data instanceof Error || data.error) {
+        wrap.innerHTML = '<div class="error">detail error: ' +
+                         escapeHtml(data.error || String(data)) + '</div>';
+        return;
+      }
+      const p = data;
+      const votes = Array.isArray(p.votes) ? p.votes : [];
+      const weightTotal = votes.reduce((s, v) => s + safeNumber(v.weight, 0), 0);
+      const rows = votes.map(v =>
+        '<div class="tally">' + escapeHtml(v.vote) + ' weight=' + safeNumber(v.weight, 0).toFixed(4) +
+        ' miner=' + escapeHtml(v.miner_id || v.voter || '') + '</div>'
+      ).join('');
+      wrap.innerHTML =
+        '<div class="tally">status=' + escapeHtml(p.status) +
+        ' proposer=' + escapeHtml(p.proposed_by || p.proposer_wallet || '') +
+        ' votes_for=' + safeNumber(p.votes_for, 0).toFixed(4) +
+        ' votes_against=' + safeNumber(p.votes_against, 0).toFixed(4) +
+        ' votes_abstain=' + safeNumber(p.votes_abstain, 0).toFixed(4) +
+        ' vote_weight_total=' + weightTotal.toFixed(4) +
+        ' (1 RTC = 1 vote x antiquity weight)' +
+        '</div>' + (rows.length ? '<div class="note">vote log:</div>' + rows : '');
+    }
+
+    async function refreshProposals() {
+      const data = await api('/api/governance/proposals', 'GET', null);
+      show(data);
+      const list = document.getElementById('list');
+      list.innerHTML = '';
+      const proposals = Array.isArray(data.proposals) ? data.proposals
+                        : Array.isArray(data) ? data : [];
+      for (const p of proposals) {
+        const div = document.createElement('div');
+        div.className = 'card';
+        div.style.marginBottom = '0.5rem';
+        const idEl = document.createElement('b');
+        idEl.textContent = '#' + safeNumber(p.id, '?') + ' ' + String(p.title ?? '');
+        const mutedEl = document.createElement('span');
+        mutedEl.className = 'muted';
+        mutedEl.textContent = String(p.proposed_by ?? p.proposer_wallet ?? '') + ' • ' +
+                              String(p.status ?? '') + ' • expires_at=' + String(p.expires_at ?? '');
+        const descEl = document.createElement('div');
+        descEl.textContent = String(p.description ?? '');
+        const tallyEl = document.createElement('div');
+        tallyEl.className = 'tally';
+        tallyEl.textContent = 'votes_for=' + safeNumber(p.votes_for, 0).toFixed(4) +
+                              ' votes_against=' + safeNumber(p.votes_against, 0).toFixed(4) +
+                              ' votes_abstain=' + safeNumber(p.votes_abstain, 0).toFixed(4) +
+                              ' (1 RTC = 1 vote, antiquity-weighted; G4=2.5x G5=3.0x)';
+        const detail = document.createElement('div');
+        detail.id = 'detail-' + safeNumber(p.id, -1);
+        const btn = document.createElement('button');
+        btn.className = 'ghost';
+        btn.style.width = 'auto';
+        btn.textContent = 'load tally (weight field)';
+        btn.onclick = () => loadProposalDetail(p.id);
+        div.appendChild(idEl);
+        div.appendChild(document.createElement('br'));
+        div.appendChild(mutedEl);
+        div.appendChild(document.createElement('br'));
+        div.appendChild(descEl);
+        div.appendChild(document.createElement('br'));
+        div.appendChild(tallyEl);
+        div.appendChild(document.createElement('br'));
+        div.appendChild(btn);
+        div.appendChild(detail);
+        list.appendChild(div);
+      }
+    }
+
+    refreshProposals();
+  </script>
+</body>
+</html>
