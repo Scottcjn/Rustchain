@@ -46,6 +46,10 @@
   .empty { padding: 16px; text-align: center; color: var(--muted); }
   .sound-toggle { background: none; border: 1px solid var(--border); color: var(--text); padding: 4px 10px;
                   border-radius: 4px; cursor: pointer; font-size: 0.8em; }
+  .topnav { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0 16px; }
+  .topnav a { color: var(--blue); text-decoration: none; padding: 5px 10px; border: 1px solid var(--border);
+              border-radius: 6px; font-size: 0.85em; }
+  @media (max-width: 600px) { .topnav { flex-direction: column; align-items: stretch; } }
 </style>
 </head>
 <body>
@@ -60,6 +64,12 @@
     </div>
     <button class="sound-toggle" id="sound-btn" onclick="toggleSound()">🔔 Sound</button>
   </div>
+  <nav class="topnav" aria-label="Explorer pages">
+    <a href="/explorer">Explorer</a>
+    <a href="/museum/index.html">Hardware Museum</a>
+    <a href="/museum/museum.html">2D Museum</a>
+    <a href="/museum/museum3d.html">3D Museum</a>
+  </nav>
 
   <div class="metrics">
     <div class="metric">

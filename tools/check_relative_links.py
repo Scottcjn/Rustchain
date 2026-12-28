@@ -45,6 +45,16 @@ def check_file(file_path: str, repo_root: str) -> list:
     return broken
 
 def main():
+    # Windows consoles may use a non-UTF8 code page (cp1251/cp1252); keep the
+    # success/failure output and the ✅/❌ markers encodable instead of crashing
+    # the whole run after all the work is done.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     print(f"Scanning markdown files in {repo_root} for broken relative links...")
 

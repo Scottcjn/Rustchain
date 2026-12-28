@@ -5,8 +5,9 @@
 
 class RealtimeClient {
     constructor(options = {}) {
-        this.wsUrl = options.wsUrl || 'ws://localhost:8080/ws';
-        this.httpBase = options.httpBase || 'http://localhost:8080';
+        const loc = window.location;
+        this.wsUrl = options.wsUrl || (loc.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + loc.host + '/ws';
+        this.httpBase = options.httpBase || loc.origin;
         this.reconnectInterval = options.reconnectInterval || 3000;
         this.maxReconnectAttempts = options.maxReconnectAttempts || 5;
         this.heartbeatInterval = options.heartbeatInterval || 30000;
@@ -243,7 +244,8 @@ class RealtimeClient {
 // Fallback polling client for environments without WebSocket support
 class PollingClient {
     constructor(options = {}) {
-        this.httpBase = options.httpBase || 'http://localhost:8080';
+        const loc = window.location;
+        this.httpBase = options.httpBase || loc.origin;
         this.pollInterval = options.pollInterval || 5000;
         this.listeners = new Map();
         this.state = {

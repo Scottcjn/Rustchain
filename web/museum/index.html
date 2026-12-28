@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RustChain Hardware Museum &mdash; Vintage Architectures (Phase 1, 2D)</title>
+  <meta name="description" content="Phase-1 2D Hardware Museum: vintage CPU architectures rewarded by RustChain Proof-of-Antiquity, with year ranges and antiquity multipliers. Data rendered from cpu_vintage_architectures.py." />
+  <link rel="canonical" href="https://rustchain.org/museum/index.html" />
+  <style>
+    :root {
+      --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
+      --muted: #8b949e; --green: #3fb950; --blue: #58a6ff; --gold: #d29922;
+      --accent: #8b5cf6;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+           background: var(--bg); color: var(--text); padding: 16px; line-height: 1.5; }
+    .container { max-width: 1080px; margin: 0 auto; }
+    .topnav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+              margin: 12px 0 20px; }
+    .topnav a { color: var(--blue); text-decoration: none; padding: 6px 10px;
+                border: 1px solid var(--border); border-radius: 6px; font-size: 0.88em; }
+    .topnav a.is-active { color: var(--text); border-color: var(--accent);
+                          background: rgba(139, 92, 246, 0.12); }
+    h1 { font-size: 1.6em; margin-bottom: 4px; }
+    .lead { color: var(--muted); margin-bottom: 12px; max-width: 72ch; }
+    .phase-note { background: rgba(210, 153, 34, 0.10); border: 1px solid var(--gold);
+                  border-radius: 8px; padding: 10px 12px; margin-bottom: 18px; font-size: 0.9em; }
+    .phase-note b { color: var(--gold); }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    .controls input, .controls select { background: var(--panel); border: 1px solid var(--border);
+                                        color: var(--text); border-radius: 6px; padding: 8px 10px;
+                                        font-size: 0.9em; }
+    .controls input { flex: 1 1 220px; min-width: 180px; }
+    .stats { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+    .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+            padding: 10px 14px; flex: 1 1 150px; min-width: 140px; }
+    .stat-k { color: var(--muted); font-size: 0.8em; }
+    .stat-v { font-size: 1.25em; font-weight: 600; margin-top: 2px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+            gap: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+            padding: 14px; }
+    .card-head { display: flex; justify-content: space-between; align-items: center;
+                 gap: 8px; margin-bottom: 8px; }
+    .arch { font-weight: 700; font-family: ui-monospace, monospace; font-size: 1.02em;
+            word-break: break-all; }
+    .badge { font-size: 0.72em; padding: 3px 8px; border-radius: 999px; border: 1px solid;
+             white-space: nowrap; }
+    .badge-vintage { color: var(--gold); border-color: var(--gold); }
+    .badge-modern { color: var(--green); border-color: var(--green); }
+    .badge-other { color: var(--muted); border-color: var(--border); }
+    .card .year { color: var(--muted); font-size: 0.85em; }
+    .card .multi { font-size: 1.5em; font-weight: 700; color: var(--accent); margin: 6px 0 4px; }
+    .card .desc { font-size: 0.88em; opacity: 0.85; }
+    .empty { padding: 24px; text-align: center; color: var(--muted); }
+    footer { color: var(--muted); font-size: 0.8em; margin-top: 24px; padding-top: 12px;
+             border-top: 1px solid var(--border); }
+    @media (max-width: 520px) {
+      .topnav { flex-direction: column; align-items: stretch; }
+      h1 { font-size: 1.35em; }
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <nav class="topnav" aria-label="Hardware Museum">
+    <a href="/explorer">Explorer</a>
+    <a href="/museum/museum.html">2D Museum</a>
+    <a href="/museum/museum3d.html">3D Museum</a>
+    <a class="is-active" href="/museum/index.html">Vintage Archive</a>
+  </nav>
+
+  <h1>RustChain Hardware Museum &mdash; Vintage Architectures</h1>
+  <p class="lead">Phase 1 (2D): every vintage architecture rewarded by Proof-of-Antiquity, with
+    its launch year, end-of-life year and base antiquity multiplier. Rendered from
+    <code>cpu_vintage_architectures.py</code> via <code>vintage_architectures.json</code> &mdash;
+    no hardware facts are invented, all rows come from the detection tables.</p>
+  <div class="phase-note"><b>Phase 2 (3D interactive museum)</b> is a follow-up bounty stage: it
+    needs the repo's 3D asset list (three.js already vendored in <code>web/museum/vendor/</code>)
+    plus low-poly machine models or photo-on-pedestal assets per architecture. This page stays
+    useful until those assets land.</div>
+
+  <div class="controls">
+    <input id="q" type="search" placeholder="Search arch / family / description..." aria-label="Search architectures" />
+    <select id="family" aria-label="Filter by family">
+      <option value="">All families</option>
+    </select>
+    <select id="sort" aria-label="Sort order">
+      <option value="mult_desc">Multiplier (high first)</option>
+      <option value="year_asc">Year (oldest first)</option>
+      <option value="arch_asc">Architecture (A-Z)</option>
+    </select>
+  </div>
+
+  <div class="stats" id="stats" aria-label="Museum statistics"></div>
+  <div class="grid" id="cards" role="list"></div>
+
+  <footer>RustChain Hardware Museum &mdash; Phase 1 (2D data gallery), bounty #29.
+    Source data: <code>cpu_vintage_architectures.py</code> tables
+    (VINTAGE_INTEL_X86, ODDBALL_X86_VENDORS, VINTAGE_AMD_X86, MOTOROLA_68K,
+    POWERPC_AMIGA, RISC_WORKSTATIONS).</footer>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const cards = $("cards");
+  const statsBox = $("stats");
+  const familySelect = $("family");
+  let rows = [];
+
+  function badgeClass(family) {
+    const f = String(family || "").toLowerCase();
+    if (f.includes("vintage") || f.includes("motorola") || f.includes("powerpc") ||
+        f.includes("risc") || f.includes("amd")) return "badge-vintage";
+    if (f.includes("intel")) return "badge-modern";
+    return "badge-other";
+  }
+
+  function render(list) {
+    cards.innerHTML = "";
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "No architectures match this filter.";
+      cards.appendChild(empty);
+      return;
+    }
+    for (const r of list) {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.setAttribute("role", "listitem");
+
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const arch = document.createElement("div");
+      arch.className = "arch";
+      arch.textContent = r.arch;
+      const badge = document.createElement("span");
+      badge.className = "badge " + badgeClass(r.family);
+      badge.textContent = r.family;
+      head.append(arch, badge);
+
+      const year = document.createElement("div");
+      year.className = "year";
+      year.textContent = r.year + " \u2013 " + r.year_end;
+
+      const multi = document.createElement("div");
+      multi.className = "multi";
+      multi.textContent = r.multiplier.toFixed(1) + "x antiquity";
+
+      const desc = document.createElement("div");
+      desc.className = "desc";
+      desc.textContent = r.description || "No description.";
+
+      card.append(head, year, multi, desc);
+      cards.appendChild(card);
+    }
+  }
+
+  function summarize(list) {
+    statsBox.innerHTML = "";
+    const add = (k, v) => {
+      const box = document.createElement("div");
+      box.className = "stat";
+      const kk = document.createElement("div");
+      kk.className = "stat-k";
+      kk.textContent = k;
+      const vv = document.createElement("div");
+      vv.className = "stat-v";
+      vv.textContent = String(v);
+      box.append(kk, vv);
+      statsBox.appendChild(box);
+    };
+    const mults = list.map((r) => r.multiplier);
+    const years = list.map((r) => r.year).filter((y) => y);
+    const families = new Set(list.map((r) => r.family));
+    add("Architectures", list.length);
+    add("Top multiplier", Math.max(...mults).toFixed(1) + "x");
+    add("Earliest launch", years.length ? Math.min(...years) : "n/a");
+    add("Families", families.size);
+  }
+
+  function applyFilters() {
+    const q = $("q").value.trim().toLowerCase();
+    const family = familySelect.value;
+    let out = rows;
+    if (q) {
+      out = out.filter((r) => (r.arch + " " + r.family + " " + r.description + " " + r.vendor).toLowerCase().includes(q));
+    }
+    if (family) out = out.filter((r) => r.family === family);
+    const sort = $("sort").value;
+    const cmp = {
+      mult_desc: (a, b) => b.multiplier - a.multiplier || a.year - b.year,
+      year_asc: (a, b) => a.year - b.year || b.multiplier - a.multiplier,
+      arch_asc: (a, b) => String(a.arch).localeCompare(String(b.arch)),
+    }[sort] || ((a, b) => 0);
+    const ordered = out.slice().sort(cmp);
+    render(ordered);
+    summarize(ordered);
+  }
+
+  async function load() {
+    let data;
+    try {
+      const res = await fetch("vintage_architectures.json", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      data = await res.json();
+    } catch (e) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Failed to load vintage_architectures.json: " + String(e);
+      cards.appendChild(empty);
+      return;
+    }
+    rows = (data.architectures || []).filter((r) => r && typeof r === "object");
+
+    const families = [...new Set(rows.map((r) => r.family))].sort();
+    for (const f of families) {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      familySelect.appendChild(opt);
+    }
+
+    $("q").addEventListener("input", applyFilters);
+    familySelect.addEventListener("change", applyFilters);
+    $("sort").addEventListener("change", applyFilters);
+    applyFilters();
+  }
+
+  load();
+})();
+</script>
+</body>
+</html>
