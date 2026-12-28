@@ -13,6 +13,7 @@ Usage:
 """
 
 import asyncio
+import hashlib
 import sys
 import json
 from typing import Optional
@@ -23,6 +24,14 @@ from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
 from . import __version__
 from .exceptions import RustChainError, TransferResultUnknownError
+from . import vanity
+from .vanity import (
+    bind_agent,
+    format_vanity_address,
+    hardware_fingerprint,
+    mine_vanity_prefix,
+    validate_agent_name,
+)
 
 
 @click.group()
@@ -489,3 +498,214 @@ async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bo
 # Allow running as `python -m rustchain_sdk.cli`
 if __name__ == "__main__":
     main()
+
+
+def _vanity_error(message: str, as_json: bool) -> None:
+    """Clean, non-traceback error for the vanity CLI group (exit 1)."""
+    if as_json:
+        click.echo(json.dumps({"error": message}), err=True)
+    else:
+        click.echo(f"❌  Error: {message}", err=True)
+    sys.exit(1)
+
+
+@main.group(name="vanity")
+def vanity_group():
+    """Vanity agent wallets and agent-hardware binding."""
+    pass
+
+
+@vanity_group.command(name="address")
+@click.option(
+    "--name",
+    "agent_name",
+    required=True,
+    help="Agent name (alphanumeric, 3-20 chars).",
+)
+@click.option(
+    "--fingerprint",
+    default=None,
+    help="Hardware fingerprint hex (default: computed from this machine).",
+)
+@click.option(
+    "--prefix",
+    default=None,
+    help="Optional prefix to check against the vanity hash.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def vanity_address(agent_name: str, fingerprint: Optional[str], prefix: Optional[str], as_json: bool):
+    """Compute the vanity address for an agent name (+ wallet address)."""
+    try:
+        validate_agent_name(agent_name)
+    except ValueError as e:
+        _vanity_error(str(e), as_json)
+        return
+
+    fp = fingerprint or hardware_fingerprint()
+    try:
+        wallet = RustChainWallet.create(strength=128)
+        vanity_addr = format_vanity_address(agent_name, fp, wallet.public_key_hex)
+    except Exception as e:
+        _vanity_error(str(e), as_json)
+        return
+
+    prefix_match = False
+    if prefix:
+        hash_tail = vanity_addr.rsplit("-", 1)[-1]
+        prefix_match = hash_tail.startswith(prefix.lower()) or vanity_addr.startswith(prefix)
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "command": "vanity_address",
+                    "agent_name": agent_name,
+                    "fingerprint": fp,
+                    "vanity_address": vanity_addr,
+                    "wallet_address": wallet.address,
+                    "public_key": wallet.public_key_hex,
+                    "prefix": prefix,
+                    "prefix_match": prefix_match,
+                },
+                indent=2,
+            )
+        )
+    else:
+        click.echo(f"Vanity address: {vanity_addr}")
+        click.echo(f"Wallet address: {wallet.address}")
+        click.echo(f"Fingerprint:  {fp}")
+        if prefix:
+            click.echo(f"Prefix '{prefix}': {'match' if prefix_match else 'no match'}")
+
+
+@vanity_group.command(name="bind")
+@click.option(
+    "--name",
+    "agent_name",
+    required=True,
+    help="Agent name (alphanumeric, 3-20 chars).",
+)
+@click.option(
+    "--fingerprint",
+    default=None,
+    help="Hardware fingerprint hex (default: computed from this machine).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def vanity_bind(agent_name: str, fingerprint: Optional[str], as_json: bool):
+    """Print the agent-hardware binding record for an agent name."""
+    try:
+        validate_agent_name(agent_name)
+    except ValueError as e:
+        _vanity_error(str(e), as_json)
+        return
+
+    fp = fingerprint or hardware_fingerprint()
+    # Deterministic keypair seed derived from (agent_name, fingerprint) so
+    # the same identity on the same machine always yields the same record.
+    seed = hashlib.sha256(f"{agent_name}|{fp}".encode("utf-8")).digest()
+    record = bind_agent(agent_name, fp, seed)
+
+    if as_json:
+        click.echo(
+            json.dumps({"command": "vanity_bind", **record}, indent=2)
+        )
+    else:
+        click.echo(f"Agent:        {record['agent_name']}")
+        click.echo(f"Fingerprint:  {record['fingerprint']}")
+        click.echo(f"Public key:   {record['public_key']}")
+        click.echo(f"Binding hash: {record['binding_hash']}")
+
+
+@vanity_group.command(name="mine")
+@click.option(
+    "--name",
+    "agent_name",
+    required=True,
+    help="Agent name (alphanumeric, 3-20 chars).",
+)
+@click.option(
+    "--prefix",
+    "prefix",
+    required=True,
+    help="Desired prefix (matched against the vanity hash, case-insensitive).",
+)
+@click.option(
+    "--limit",
+    "limit",
+    type=int,
+    default=20000,
+    help="Maximum keypairs to try.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def vanity_mine(agent_name: str, prefix: str, limit: int, as_json: bool):
+    """Mine for a vanity address whose hash starts with the given prefix."""
+    try:
+        validate_agent_name(agent_name)
+    except ValueError as e:
+        _vanity_error(str(e), as_json)
+        return
+
+    fp = hardware_fingerprint()
+    try:
+        result = mine_vanity_prefix(agent_name, fp, prefix, limit)
+    except ValueError as e:
+        _vanity_error(str(e), as_json)
+        return
+
+    if result is None:
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "command": "vanity_mine",
+                        "agent_name": agent_name,
+                        "fingerprint": fp,
+                        "prefix": prefix,
+                        "found": False,
+                        "attempts": int(limit),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            click.echo(f"No vanity address matching prefix '{prefix}' found in {limit} tries.")
+            click.echo(f"Fingerprint: {fp}")
+        return
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "command": "vanity_mine",
+                    "agent_name": agent_name,
+                    "fingerprint": fp,
+                    "prefix": prefix,
+                    "found": True,
+                    "vanity_address": result["vanity_address"],
+                    "wallet_address": result["wallet_address"],
+                    "public_key": result["public_key"],
+                    "hash": result["hash"],
+                    "attempts": result["attempts"],
+                },
+                indent=2,
+            )
+        )
+    else:
+        click.echo(f"Vanity address: {result['vanity_address']}")
+        click.echo(f"Wallet address: {result['wallet_address']}")
+        click.echo(f"Fingerprint:  {fp}")

@@ -82,6 +82,83 @@ rustchain miners list
 rustchain attest <wallet_address> --seed "word1 word2 ..."
 ```
 
+## Vanity agent wallets & hardware binding
+
+Vanity addresses bind an *agent name* to a wallet **and** the machine that
+wallet was created on:
+
+```
+RTC-<agent-name>-<hash>
+```
+
+where `<hash>` is the first 6 hex characters of
+`sha256(agent_name + hardware_fingerprint + public_key)`.
+
+Agent name rules:
+
+- alphanumeric only (`A-Z`, `a-z`, `0-9`), 3-20 characters
+- rejected (clean `ValueError`, never a traceback) if too short/long or
+  non-alphanumeric
+- anti-impersonation blocklist (case-insensitive): `admin`, `system`,
+  `node`, `miner`, `faucet`, `rustchain`, `foundation`, `treasury`, `bot`
+
+The hardware fingerprint is a sha256 hex of `platform.uname()`,
+`uuid.getnode()` and `os.cpu_count()`, computed defensively so it never
+crashes when a field is unavailable.
+
+The agent-hardware binding record mixes the fingerprint into its hash, so the
+same agent name on a **different** machine produces a **different** binding
+hash (one agent per physical machine).
+
+```python
+from rustchain_sdk.vanity import (
+    validate_agent_name,
+    hardware_fingerprint,
+    format_vanity_address,
+    generate_vanity_wallet,
+    mine_vanity_prefix,
+    bind_agent,
+)
+
+fp = hardware_fingerprint()                 # stable sha256 hex for this machine
+wallet, addr = generate_vanity_wallet("alpha", fp)   # (RustChainWallet, "RTC-alpha-<6hex>")
+addr = format_vanity_address("alpha", fp, wallet.public_key_hex)
+
+# Mine for a vanity address whose 6-hex hash starts with a prefix (deterministic
+# when a seeded random.Random is injected via `rng`):
+match = mine_vanity_prefix("alpha", fp, "a", limit=20000, rng=random.Random(42))
+
+# Agent-hardware binding record (same name + different fingerprint -> different
+# binding_hash):
+record = bind_agent("alpha", fp, keypair_seed)
+# {"agent_name": "alpha", "fingerprint": fp, "public_key": "...", "binding_hash": "..."}
+```
+
+### CLI
+
+```bash
+# Vanity address (+ wallet address) for an agent name
+rustchain vanity address --name alpha
+rustchain vanity address --name alpha --fingerprint <hex> --prefix a --json
+
+# Agent-hardware binding record
+rustchain vanity bind --name alpha --json
+
+# Mine for a vanity address whose hash starts with a prefix
+rustchain vanity mine --name alpha --prefix a --limit 20000 --json
+```
+
+`--json` output keys:
+
+| command | keys |
+|---|---|
+| `vanity address` | `command`, `agent_name`, `fingerprint`, `vanity_address`, `wallet_address`, `public_key`, `prefix`, `prefix_match` |
+| `vanity bind` | `command`, `agent_name`, `fingerprint`, `public_key`, `binding_hash` |
+| `vanity mine` | `command`, `agent_name`, `fingerprint`, `prefix`, `found`, `vanity_address`, `wallet_address`, `public_key`, `hash`, `attempts` (when found) / `found: false` + `attempts` when exhausted |
+
+Validation errors exit with code 1 and a message on stderr; with `--json` the
+error is `{"error": "..."}` on stderr (never a traceback).
+
 ## API Reference
 
 ### RustChainClient
