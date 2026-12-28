@@ -285,12 +285,17 @@ def find_existing_payment_marker(comments: list, repo_owner: str,
             return PAYMENT_STARTED_MARKER
         if ALREADY_PAID_MARKER not in body:
             continue
-        if f"{ALREADY_PAID_MARKER}:MANUAL" in body:
+        # A FAILED marker records a transfer the VPS REJECTED: it must never
+        # read as "paid", or the retry stays suppressed and the money never
+        # moves on a green run (audit bounty #16471).
+        if f"{ALREADY_PAID_MARKER}:FAILED" in body or f"{ALREADY_PAID_MARKER}:MANUAL" in body:
             continue
+        # Suppress only the exact payment this run is about. An unkeyed
+        # marker (legacy format) must not silently skip a payment whose
+        # idempotency key never received a confirmation.
         if f"payment_key={payment_key}" in body:
             return ALREADY_PAID_MARKER
-        if "payment_key=" not in body:
-            return ALREADY_PAID_MARKER
+        continue
     return ""
 
 
