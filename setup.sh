@@ -224,7 +224,7 @@ setup_wallet() {
   echo -e "  Choose a wallet name (letters, numbers, hyphens). This is your identity on the network."
   while true; do
     read -p "  Wallet name: " WALLET_NAME
-    if echo "$WALLET_NAME" | grep -qE '^[a-zA-Z0-9][a-zA-Z0-9_-]{2,31}$'; then
+    if [[ "$WALLET_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{2,31}$ ]]; then
       break
     else
       warn "Invalid name. Use 3-32 chars: letters, numbers, hyphens, underscores."

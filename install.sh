@@ -14,9 +14,18 @@
 #
 # This installs the RTC miner alongside your existing GPU mining setup.
 # CPU overhead: <0.1% | GPU impact: 0% | RAM: <50MB
+#
+# macOS notes:
+#   - Runs on macOS system bash 3.2 (no associative arrays, no `declare -A`).
+#   - No GNU-only tools: no `sed -i` (use `sed -i ''`), no `readlink -f`,
+#     no `grep -P`, no `apt` assumption (brew on macOS, apt/dnf/pacman on
+#     Linux, clear error if unsupported).
+#   - Apple Silicon (arm64) and Intel (x86_64) are both handled. The miner
+#     is a Python script, so no Rosetta translation is required; the same
+#     `miners/macos/rustchain_mac_miner_v2.5.py` runs natively on both.
 # ============================================================================
 
-set -e
+set -euo pipefail
 
 # Colors
 RED='\033[0;31m'
@@ -31,6 +40,89 @@ BASE_URL="${RUSTCHAIN_BASE_URL:-https://raw.githubusercontent.com/Scottcjn/Rustc
 CHECKSUM_URL="${BASE_URL}/miners/checksums.sha256"
 NODE_URL="https://rustchain.org"
 VERSION="1.0.0"
+
+# ─── Platform Detection (bash 3.2-safe: plain case, no declare -A) ──────
+
+detect_platform() {
+    # RUSTCHAIN_UNAME_S / RUSTCHAIN_UNAME_M allow dry-run simulation of other
+    # platforms (e.g. macOS on a Linux box) without changing the script.
+    local os arch
+    os="${RUSTCHAIN_UNAME_S:-$(uname -s)}"
+    arch="${RUSTCHAIN_UNAME_M:-$(uname -m)}"
+    OS="$os"
+    ARCH="$arch"
+
+    case "$OS" in
+        Linux)
+            case "$ARCH" in
+                x86_64|aarch64|arm64|ppc64le|ppc64|ppc) ;;
+                *)
+                    echo -e "${RED}Unsupported architecture: $ARCH${NC}" >&2
+                    echo "  Supported Linux architectures: x86_64, aarch64, arm64, ppc64le, ppc64, ppc." >&2
+                    exit 1
+                    ;;
+            esac
+            MINER_PATH="linux/rustchain_linux_miner.py"
+            FINGERPRINT_PATH="linux/fingerprint_checks.py"
+            ;;
+        Darwin)
+            case "$ARCH" in
+                arm64)
+                    ARCH_NAME="Apple Silicon (arm64)"
+                    ;;
+                x86_64)
+                    ARCH_NAME="Intel (x86_64)"
+                    ;;
+                *)
+                    echo -e "${RED}Unsupported macOS architecture: $ARCH${NC}" >&2
+                    echo "  Supported macOS architectures: arm64 (Apple Silicon), x86_64 (Intel)." >&2
+                    echo "  The miner is a Python script and needs no Rosetta translation." >&2
+                    exit 1
+                    ;;
+            esac
+            # The macOS miner is a pure-Python script: identical file runs
+            # natively on Apple Silicon and Intel, so no arch-specific path
+            # (and no Rosetta) is needed.
+            MINER_PATH="macos/rustchain_mac_miner_v2.5.py"
+            FINGERPRINT_PATH="macos/fingerprint_checks.py"
+            ;;
+        FreeBSD)
+            case "$ARCH" in
+                amd64|arm64|i386|powerpc|powerpc64|riscv64) ;;
+                *)
+                    echo -e "${RED}Unsupported FreeBSD architecture: $ARCH${NC}" >&2
+                    exit 1
+                    ;;
+            esac
+            MINER_PATH="linux/rustchain_linux_miner.py"
+            FINGERPRINT_PATH="linux/fingerprint_checks.py"
+            ;;
+        *)
+            echo -e "${RED}Unsupported operating system: $OS${NC}" >&2
+            echo "  This installer supports Linux, macOS (Darwin), and FreeBSD." >&2
+            echo "  For Windows, use miners/windows/install-miner.sh from Git Bash." >&2
+            exit 1
+            ;;
+    esac
+}
+
+recommend_python_install() {
+    if [ "$OS" = "Darwin" ]; then
+        echo "  Install with: brew install python@3.11"
+    elif command -v apt-get &>/dev/null; then
+        echo "  Install with: sudo apt-get install -y python3 python3-pip"
+    elif command -v dnf &>/dev/null; then
+        echo "  Install with: sudo dnf install -y python3 python3-pip"
+    elif command -v pacman &>/dev/null; then
+        echo "  Install with: sudo pacman -S python python-pip"
+    elif command -v apk &>/dev/null; then
+        echo "  Install with: sudo apk add python3 py3-pip"
+    elif command -v pkg &>/dev/null; then
+        echo "  Install with: sudo pkg install python3"
+    else
+        echo "  Install Python 3.6+ from your platform's package manager."
+    fi
+}
 
 # ─── Parse Arguments ─────────────────────────────────────────────────
 
@@ -64,24 +156,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Detect platform once so dry-run and the real install agree.
+detect_platform
+
 # ─── Early Dry Run Check ─────────────────────────────────────────────
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    OS=$(uname -s)
-    ARCH=$(uname -m)
-
-    case "$OS" in
-        Linux)
-            MINER_PATH="linux/rustchain_linux_miner.py"
-            FINGERPRINT_PATH="linux/fingerprint_checks.py"
-            ;;
-        Darwin)
-            MINER_PATH="macos/rustchain_mac_miner_v2.4.py"
-            FINGERPRINT_PATH="macos/fingerprint_checks.py"
-            ;;
-        *)      echo -e "${RED}Unsupported OS: $OS${NC}"; exit 1 ;;
-    esac
-
     if [ -z "$WALLET" ]; then
         HOSTNAME=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | head -c 20)
         WALLET="${HOSTNAME:-miner}-$(echo "$ARCH" | tr '[:upper:]' '[:lower:]')"
@@ -92,7 +172,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 
     echo -e "${YELLOW}[DRY RUN] Would install to: $INSTALL_DIR${NC}"
     echo "  OS: $OS"
-    echo "  Architecture: $ARCH"
+    echo "  Architecture: ${ARCH_NAME:-$ARCH}"
     echo "  Miner: $MINER_URL"
     echo "  Fingerprint: $FINGERPRINT_URL"
     echo "  Checksums: $CHECKSUM_URL"
@@ -115,39 +195,25 @@ echo -e "${NC}"
 # ─── System Detection ────────────────────────────────────────────────
 
 echo -e "${GREEN}[1/6]${NC} Detecting system..."
-
-OS=$(uname -s)
-ARCH=$(uname -m)
-
-case "$OS" in
-    Linux)
-        echo "  OS: Linux"
-        MINER_PATH="linux/rustchain_linux_miner.py"
-        FINGERPRINT_PATH="linux/fingerprint_checks.py"
-        ;;
-    Darwin)
-        echo "  OS: macOS"
-        MINER_PATH="macos/rustchain_mac_miner_v2.4.py"
-        FINGERPRINT_PATH="macos/fingerprint_checks.py"
-        ;;
-    *)      echo -e "${RED}  Unsupported OS: $OS${NC}"; exit 1 ;;
-esac
-
-MINER_URL="${BASE_URL}/miners/${MINER_PATH}"
-FINGERPRINT_URL="${BASE_URL}/miners/${FINGERPRINT_PATH}"
-
-echo "  Architecture: $ARCH"
+echo "  OS: $OS"
+echo "  Architecture: ${ARCH_NAME:-$ARCH}"
 
 # Detect CPU
 if [ -f /proc/cpuinfo ]; then
-    CPU=$(grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs)
-    [ -z "$CPU" ] && CPU=$(grep -m1 "cpu" /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs)
+    CPU=$(grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || true)
+    [ -z "$CPU" ] && CPU=$(grep -m1 "cpu" /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || true)
 elif command -v sysctl &>/dev/null; then
     CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "$ARCH")
 else
     CPU="$ARCH"
 fi
 echo "  CPU: $CPU"
+
+if [ "$OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ]; then
+    echo -e "  ${YELLOW}Note: Intel (x86_64) macOS detected. The miner is a Python script and runs natively; no Rosetta needed.${NC}"
+elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
+    echo -e "  ${GREEN}Note: Apple Silicon (arm64) macOS detected. The miner runs natively.${NC}"
+fi
 
 # ─── Download Helpers ────────────────────────────────────────────────
 
@@ -231,7 +297,7 @@ done
 
 if [ -z "$PYTHON" ]; then
     echo -e "${RED}  Python 3.6+ required but not found.${NC}"
-    echo "  Install with: sudo apt install python3 python3-pip"
+    recommend_python_install
     exit 1
 fi
 
@@ -253,10 +319,16 @@ if [ -z "$WALLET" ]; then
     HOSTNAME=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | head -c 20)
     DEFAULT_WALLET="${HOSTNAME:-miner}-$(echo "$ARCH" | tr '[:upper:]' '[:lower:]')"
 
-    echo "  Enter your wallet name (or press Enter for: $DEFAULT_WALLET)"
-    echo -n "  Wallet: "
-    read -r WALLET
-    [ -z "$WALLET" ] && WALLET="$DEFAULT_WALLET"
+    if [ -t 0 ]; then
+        echo "  Enter your wallet name (or press Enter for: $DEFAULT_WALLET)"
+        echo -n "  Wallet: "
+        read -r WALLET
+    else
+        WALLET=""
+    fi
+    if [ -z "$WALLET" ]; then
+        WALLET="$DEFAULT_WALLET"
+    fi
 fi
 
 echo -e "  Wallet: ${CYAN}$WALLET${NC}"
@@ -267,6 +339,9 @@ echo ""
 echo -e "${GREEN}[4/6]${NC} Downloading miner..."
 
 mkdir -p "$INSTALL_DIR"
+
+MINER_URL="${BASE_URL}/miners/${MINER_PATH}"
+FINGERPRINT_URL="${BASE_URL}/miners/${FINGERPRINT_PATH}"
 
 download_file "$CHECKSUM_URL" "$INSTALL_DIR/checksums.sha256"
 download_file "$MINER_URL" "$INSTALL_DIR/rustchain_miner.py"
@@ -374,7 +449,7 @@ echo ""
 echo -e "${CYAN}  ╔══════════════════════════════════════════════════╗"
 echo -e "  ║  ✓ RustChain Miner Installed Successfully!       ║"
 echo -e "  ╠══════════════════════════════════════════════════╣"
-echo -e "  ║  Wallet:  $WALLET$(printf '%*s' $((36 - ${#WALLET})) '')║"
+printf "  ║  Wallet:  %s%*s║\n" "$WALLET" "$((36 - ${#WALLET}))" ""
 echo -e "  ║  Install: ~/.rustchain/                          ║"
 echo -e "  ║  CPU:     <0.1% overhead                         ║"
 echo -e "  ║  GPU:     0% impact (proven by benchmark)        ║"
