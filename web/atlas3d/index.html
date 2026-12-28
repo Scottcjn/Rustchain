@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Beacon Atlas Phase-1 3D viewer: renders the agent list (GET /beacon/atlas, fallback /api/agents) as positioned markers with orbit camera controls, an agent_id search filter, and epoch/agent counts. Static page, three.js ES modules from a CDN, no build step.">
+<title>Beacon Atlas 3D — Phase 1</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: #04120a; color: #33ff33; font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace; overflow: hidden; }
+  #hud { position: absolute; inset: 0 0 auto 0; padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; z-index: 10; pointer-events: none; }
+  #hud * { pointer-events: auto; }
+  #title { color: #88ff88; font-size: 16px; white-space: nowrap; }
+  #count { color: #ffcc33; }
+  #search { background: #06160e; border: 1px solid #2a4a2a; color: #33ff33; padding: 5px 8px; width: 260px; font: inherit; }
+  #search::placeholder { color: #2f5c2f; }
+  #status { color: #5c8a5c; margin-left: auto; white-space: nowrap; }
+  #info { position: absolute; bottom: 10px; left: 14px; right: 14px; z-index: 10; background: rgba(4,18,10,.82); border: 1px solid #2a4a2a; padding: 8px 12px; display: none; }
+  #info.show { display: block; }
+  #info b { color: #88ff88; }
+  #hint { position: absolute; bottom: 10px; right: 14px; z-index: 10; color: #2f5c2f; font-size: 12px; text-align: right; }
+  .warn { color: #ff8844; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span id="title">Beacon Atlas 3D (phase 1)</span>
+  <span id="epoch"></span>
+  <span id="count"></span>
+  <input id="search" type="text" placeholder="filter by agent_id substring (e.g. alpha)" autocomplete="off">
+  <span id="status">fixture only (checking live…)</span>
+</div>
+<div id="info"></div>
+<div id="hint">drag = orbit · wheel = zoom · right-drag = pan · click a marker for agent_id + pubkey prefix</div>
+<script src="atlas_data.js"></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+(function () {
+  'use strict';
+
+  // BEGIN: atlas3d.pos
+  // Deterministic position derivation (FNV-1a 32-bit over seed::agent_id).
+  // No randomness or clock reads here: identical fixture + seed => identical positions.
+  var POS_SEED = 'atlas3d-phase1';
+  function fnv1a(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+  function deriveMarkerPosition(row, seed) {
+    var s = String(seed || POS_SEED);
+    var a = String((row && row.agent_id) || '');
+    var hx = fnv1a(s + '::' + a + '::x');
+    var hy = fnv1a(s + '::' + a + '::y');
+    var hz = fnv1a(s + '::' + a + '::z');
+    var p = { x: (hx % 2001) - 1000, y: (hy % 2001) - 1000, z: (hz % 2001) - 1000 };
+    var m = (row && row.metadata) || {};
+    if (isFinite(m.x) && isFinite(m.y) && isFinite(m.z)) {
+      p.x = Number(m.x); p.y = Number(m.y); p.z = Number(m.z);
+    } else if (isFinite(m.score)) {
+      p.z = Math.min(1000, Math.max(-1000, Number(m.score)));
+    }
+    return p;
+  }
+  // END: atlas3d.pos
+
+  // BEGIN: atlas3d.search
+  // Pure filter: case-insensitive agent_id substring match. Returns a new array;
+  // never mutates its input, performs no I/O, no clock, no randomness.
+  function atlasFilter(rows, query) {
+    var q = String(query || '').toLowerCase();
+    if (!q.replace(/\s+/g, '')) return rows.slice();
+    return rows.filter(function (r) {
+      return String(r && r.agent_id || '').toLowerCase().indexOf(q) !== -1;
+    });
+  }
+  // END: atlas3d.search
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function pubPrefix(pk) { return String(pk || '').slice(0, 16); }
+  function hueOf(row) {
+    var h = fnv1a('hue::' + String((row && row.agent_id) || ''));
+    return (h % 360) / 360;
+  }
+  function rowsFromFixture() {
+    var f = window.ATLAS_FIXTURE || {};
+    var list = f.relay_agents || f.agents || [];
+    return Array.isArray(list) ? list : [];
+  }
+
+  var scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x04120a);
+  var camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 8000);
+  camera.position.set(420, 560, 780);
+  var renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+  var controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.rotateSpeed = 0.7;
+
+  var hemi = new THREE.HemisphereLight(0x33ff33, 0x04120a, 0.9);
+  scene.add(hemi);
+  var dir = new THREE.DirectionalLight(0xccffcc, 0.6);
+  dir.position.set(300, 600, 400);
+  scene.add(dir);
+
+  var markers = [];
+  var markerGroup = null;
+  var infoEl = document.getElementById('info');
+  var epochEl = document.getElementById('epoch');
+  var countEl = document.getElementById('count');
+  var statusEl = document.getElementById('status');
+  var searchEl = document.getElementById('search');
+  var liveEpoch = null;
+  var liveDone = false;
+
+  function fixtureEpoch() {
+    var f = window.ATLAS_FIXTURE || {};
+    var e = f.epoch;
+    if (typeof e === 'number' && isFinite(e)) return e;
+    if (typeof e === 'string' && e.trim()) return e.trim();
+    return null;
+  }
+
+  function renderCounts(visible) {
+    var epoch = liveEpoch !== null ? liveEpoch : fixtureEpoch();
+    var epochLabel = epoch === null ? '—' : String(epoch);
+    if (liveEpoch === null && epoch !== null) epochLabel += ' (fixture)';
+    epochEl.textContent = 'epoch ' + epochLabel;
+    countEl.textContent = visible === null
+      ? markers.length + ' agents'
+      : visible + ' / ' + markers.length + ' agents';
+  }
+
+  function buildScene(rows) {
+    if (markerGroup) scene.remove(markerGroup);
+    markers = [];
+    var group = new THREE.Group();
+    markerGroup = group;
+    rows.forEach(function (row) {
+      if (!row || !row.agent_id) return;
+      var p = deriveMarkerPosition(row, POS_SEED);
+      var color = new THREE.Color().setHSL(hueOf(row), 0.85, 0.55);
+      var geo = new THREE.SphereGeometry(6, 20, 20);
+      var mat = new THREE.MeshLambertMaterial({ color: color, emissive: color, emissiveIntensity: 0.35 });
+      var mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(p.x, p.z, p.y); // x/y plane, z-up height
+      mesh.userData = { agent_id: row.agent_id, pubkey_hex: row.pubkey_hex, px: p.x, py: p.y, pz: p.z };
+      group.add(mesh);
+      markers.push({ row: row, mesh: mesh });
+    });
+    scene.add(group);
+    renderCounts(null);
+  }
+
+  function applyFilter() {
+    var rows = rowsFromFixture();
+    var keep = atlasFilter(rows, searchEl.value).map(function (r) { return r.agent_id; });
+    var set = {};
+    keep.forEach(function (id) { set[id] = true; });
+    var visible = 0;
+    markers.forEach(function (m) {
+      var on = Object.prototype.hasOwnProperty.call(set, m.row.agent_id);
+      m.mesh.visible = on;
+      if (on) visible++;
+    });
+    renderCounts(visible);
+  }
+
+  var raycaster = new THREE.Raycaster();
+  var pointer = new THREE.Vector2();
+  function onPointerDown(ev) {
+    pointer.x = ((ev.clientX / window.innerWidth) * 2) - 1;
+    pointer.y = -((ev.clientY / window.innerHeight) * 2) + 1;
+    raycaster.setFromCamera(pointer, camera);
+    var visible = markers.filter(function (m) { return m.mesh.visible; }).map(function (m) { return m.mesh; });
+    var hits = raycaster.intersectObjects(visible, false);
+    if (hits.length === 0) { infoEl.classList.remove('show'); return; }
+    var d = hits[0].object.userData;
+    infoEl.classList.add('show');
+    // textContent, never assign HTML strings: agent_id/pubkey can come from a remote endpoint.
+    while (infoEl.firstChild) infoEl.removeChild(infoEl.firstChild);
+    var title = document.createElement('b');
+    title.textContent = String(d.agent_id);
+    infoEl.appendChild(title);
+    infoEl.appendChild(document.createTextNode(' · pubkey ' + pubPrefix(d.pubkey_hex) + '…'));
+    infoEl.appendChild(document.createElement('br'));
+    infoEl.appendChild(document.createTextNode(
+      'pos x ' + d.px.toFixed(1) + ' · y ' + d.py.toFixed(1) + ' · z ' + d.pz.toFixed(1)
+    ));
+  }
+  renderer.domElement.addEventListener('pointerdown', onPointerDown, false);
+
+  function mergeLive(list) {
+    if (!Array.isArray(list)) return false;
+    var base = rowsFromFixture();
+    var map = {};
+    base.forEach(function (r) { if (r && r.agent_id) map[r.agent_id] = r; });
+    var changed = 0;
+    list.forEach(function (r) {
+      if (!r || !r.agent_id) return;
+      if (!map[r.agent_id]) { map[r.agent_id] = r; changed++; }
+    });
+    if (changed) {
+      var current = window.ATLAS_FIXTURE || {};
+      window.ATLAS_FIXTURE = {
+        relay_agents: Object.keys(map).map(function (k) { return map[k]; }),
+        epoch: current.epoch
+      };
+      return true;
+    }
+    return false;
+  }
+
+  function tryLive() {
+    var base = 'https://50.28.86.131';
+    var attempts = [
+      { url: base + '/beacon/atlas', label: '/beacon/atlas' },
+      { url: base + '/api/agents', label: '/api/agents' }
+    ];
+    function next(i) {
+      if (i >= attempts.length) return;
+      var attempt = attempts[i];
+      var url = attempt.url;
+      if (url.indexOf('https://') !== 0) return next(i + 1);
+      var ctrl = new AbortController();
+      var timer = setTimeout(function () { ctrl.abort(); }, 4000);
+      fetch(url, { method: 'GET', mode: 'cors', signal: ctrl.signal })
+        .then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json().then(function (json) {
+            var list = json && (json.relay_agents || json.agents);
+            if (!Array.isArray(list)) return null;
+            var ep = json.epoch;
+            if (ep === undefined || ep === null) ep = json.current_epoch;
+            if (ep === undefined || ep === null) ep = json.epoch_number;
+            if (typeof ep === 'number' && isFinite(ep)) liveEpoch = ep;
+            return list;
+          });
+        })
+        .then(function (list) {
+          clearTimeout(timer);
+          liveDone = true;
+          var ok = mergeLive(list);
+          statusEl.textContent = ok
+            ? 'live ' + attempt.label + ' merged with fixture'
+            : 'live ' + attempt.label + ' reachable; fixture rows shown';
+          buildScene(rowsFromFixture());
+          applyFilter();
+        })
+        .catch(function () { clearTimeout(timer); next(i + 1); });
+    }
+    next(0);
+    setTimeout(function () {
+      if (!liveDone) statusEl.textContent = 'offline: fixture only (not live)';
+    }, 8500);
+  }
+
+  searchEl.addEventListener('input', applyFilter);
+
+  window.addEventListener('resize', function () {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  function animate() {
+    requestAnimationFrame(animate);
+    controls.update();
+    renderer.render(scene, camera);
+  }
+
+  buildScene(rowsFromFixture());
+  applyFilter();
+  tryLive();
+  animate();
+})();
+</script>
+</body>
+</html>
