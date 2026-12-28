@@ -13,6 +13,7 @@ bug). So each rule targets a specific, load-bearing shape and every finding prin
 the exact line, so a human verifies in seconds.
 
 Rules:
+  FG000  unparseable source — the file cannot be proven clean.
   FG001  except-block returns success  — `except ...: return True/[]/{}/0/None`
          with no re-raise, in a function whose name suggests a check/fetch/verify.
   FG002  status-code-only health check — reads `.status_code` / HTTP code but never
@@ -152,7 +153,9 @@ def check_py(path, text):
     try:
         tree = ast.parse(text)
     except SyntaxError as e:
-        return [(e.lineno or 0, "FG000", "SKIP", f"unparseable: {e.msg}", "")]
+        return [(e.lineno or 1, "FG000", "HIGH",
+                 f"unparseable Python — gate cannot prove this file clean: {e.msg}",
+                 "")]
     lines = text.splitlines()
     v = FG(lines)
     v.visit(tree)
@@ -235,7 +238,7 @@ def added_lines(base):
     out, cur = {}, None
     for ln in diff.splitlines():
         if ln.startswith("+++ b/"):
-            cur = os.path.join(root, ln[6:]); out.setdefault(cur, set())
+            cur = str(Path(root) / ln[6:]); out.setdefault(cur, set())
         elif ln.startswith("@@") and cur is not None:
             m = re.search(r"\+(\d+)(?:,(\d+))?", ln)
             if m:
@@ -274,8 +277,6 @@ def main():
         found = (check_py(fp, text) if fp.suffix == ".py"
                  else check_yaml(fp, text))
         for ln, rule, sev, msg, code in sorted(found):
-            if rule == "FG000":  # skip/parse note — suppress unless verbose
-                continue
             if only and rule not in only: continue
             if sev not in sev_ok: continue
             if diff_map is not None and ln not in diff_map.get(str(fp), diff_map.get(os.path.abspath(fp), set())):
