@@ -135,10 +135,10 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
         sys.exit(1)
 
 
-@wallet_group.command(name="send")
+@wallet_group.command(name="send", context_settings={"ignore_unknown_options": True})
 @click.argument("from_address")
 @click.argument("to_address")
-@click.argument("amount", type=str)
+@click.argument("amount", type=click.UNPROCESSED)
 @click.option(
     "--fee",
     type=str,
