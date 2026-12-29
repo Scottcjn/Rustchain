@@ -26,7 +26,7 @@ import sqlite3
 import time
 from hashlib import blake2b
 
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file, send_from_directory
 
 # Try to import PDF generator (optional — only needed for cert endpoint)
 try:
@@ -129,6 +129,15 @@ def _parse_bounded_int_arg(name: str, default: int, maximum: int):
 # Maximum field lengths to prevent SQLite/DOS via unbounded TEXT fields
 MAX_CERT_ID_LENGTH = 128       # cert_id (UUID-like)
 MAX_REPO_LENGTH = 256          # org/repo name
+
+# Static badge-generator UI. The file is served from a fixed directory, never
+# from a caller-supplied path.
+BADGE_GENERATOR_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "web",
+    "bcos",
+)
+BADGE_GENERATOR_FILE = "badge-generator.html"
 MAX_COMMIT_SHA_LENGTH = 64     # SHA-256 hex (40) → 64 is generous
 MAX_REVIEWER_LENGTH = 128      # reviewer username/identifier
 MAX_COMMITMENT_LENGTH = 256    # BLAKE2b hex commitment
@@ -416,6 +425,12 @@ def bcos_attest():
         import logging
         logging.exception("bcos_handler failed")
         return jsonify({"error": "internal_error"}), 500
+
+
+@bcos_bp.route("/bcos/badge-generator", methods=["GET"])
+def bcos_badge_generator():
+    """Serve the static BCOS badge generator web tool."""
+    return send_from_directory(BADGE_GENERATOR_DIR, BADGE_GENERATOR_FILE)
 
 
 @bcos_bp.route("/bcos/verify/<cert_id>", methods=["GET"])

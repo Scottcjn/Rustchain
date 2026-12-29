@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -11,13 +11,15 @@
       --bg: #0a0a0a;
       --card-bg: #111;
       --border: #2a2a2a;
+      --error: #ff6666;
+      --warn: #ffd166;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: 'Courier New', monospace;
       background: var(--bg);
       color: var(--green);
-      max-width: 720px;
+      max-width: 780px;
       margin: 0 auto;
       padding: 2rem 1rem;
       line-height: 1.6;
@@ -32,22 +34,19 @@
       border-radius: 4px;
     }
     label { display: block; color: var(--dim); font-size: 0.8rem; margin-bottom: 0.25rem; }
-    input, select, textarea {
+    input, select {
       width: 100%;
       background: var(--bg);
       border: 1px solid var(--border);
       color: var(--green);
       font-family: 'Courier New', monospace;
-      padding: 0.5rem;
-      margin-bottom: 1rem;
+      padding: 0.6rem;
+      margin-bottom: 0.5rem;
       font-size: 0.9rem;
       border-radius: 2px;
     }
-    input:focus, select:focus, textarea:focus {
-      outline: none;
-      border-color: var(--green);
-    }
-    textarea { resize: vertical; min-height: 60px; }
+    input:focus, select:focus { outline: none; border-color: var(--green); }
+    .hint { color: var(--dim); font-size: 0.75rem; margin-bottom: 1rem; }
     button {
       background: var(--green);
       color: var(--bg);
@@ -60,38 +59,19 @@
       border-radius: 2px;
     }
     button:hover { background: #66ff66; }
+    button:disabled { cursor: wait; opacity: 0.65; }
+    .status { min-height: 1.5rem; margin-top: 0.75rem; font-size: 0.85rem; }
+    .status.error { color: var(--error); }
+    .status.warn { color: var(--warn); }
     .preview-area {
       text-align: center;
       padding: 1.5rem;
       border: 1px dashed var(--border);
       margin-bottom: 1rem;
-      min-height: 60px;
+      min-height: 70px;
+      overflow-wrap: anywhere;
     }
     .preview-area img { max-width: 100%; }
-    .copy-btn {
-      background: transparent;
-      color: var(--dim);
-      border: 1px solid var(--border);
-      padding: 0.3rem 0.8rem;
-      font-size: 0.75rem;
-      margin-left: 0.5rem;
-    }
-    .copy-btn:hover { color: var(--green); border-color: var(--green); }
-    .copied { color: var(--green) !important; }
-    .code-block {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      padding: 0.75rem;
-      margin-bottom: 0.75rem;
-      overflow-x: auto;
-      font-size: 0.8rem;
-      position: relative;
-      word-break: break-all;
-    }
-    .code-block .copy-btn { position: absolute; top: 0.25rem; right: 0.25rem; }
-    .error { color: #ff4444; font-size: 0.85rem; }
-    .muted { color: var(--dim); font-size: 0.8rem; }
-    a { color: var(--green); }
     .tabs { display: flex; gap: 0; margin-bottom: 0; }
     .tab {
       background: transparent;
@@ -101,9 +81,32 @@
       padding: 0.4rem 1rem;
       font-size: 0.8rem;
       border-radius: 2px 2px 0 0;
-      cursor: pointer;
     }
     .tab.active { color: var(--green); background: var(--card-bg); border-color: var(--green); }
+    .code-block {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 0.75rem;
+      margin-bottom: 0.75rem;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      position: relative;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .code-block[hidden] { display: none; }
+    .copy-btn {
+      background: transparent;
+      color: var(--dim);
+      border: 1px solid var(--border);
+      padding: 0.3rem 0.8rem;
+      font-size: 0.75rem;
+      margin-top: 0.5rem;
+    }
+    .copy-btn:hover { color: var(--green); border-color: var(--green); }
+    .cert-meta { color: var(--dim); font-size: 0.8rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
+    .muted { color: var(--dim); font-size: 0.8rem; }
+    a { color: var(--green); }
   </style>
 </head>
 <body>
@@ -111,145 +114,449 @@
   <p class="subtitle">Beacon Certified Open Source — embed your trust badge</p>
 
   <div class="card">
-    <label>REPO URL or CERT ID</label>
-    <input type="text" id="input" placeholder="e.g. github.com/user/repo or BCOS-abc123" />
+    <label for="certInput">REPOSITORY URL or CERTIFICATE ID</label>
+    <input type="text" id="certInput" autocomplete="off" spellcheck="false"
+           placeholder="https://github.com/owner/repo or BCOS-abc123" />
+    <p class="hint">Accepts a GitHub repository URL, owner/repo, a BCOS certificate ID, or a rustchain.org verification URL.</p>
 
-    <label>BADGE STYLE</label>
-    <select id="style">
+    <label for="styleSelect">BADGE STYLE</label>
+    <select id="styleSelect">
       <option value="flat">flat</option>
       <option value="flat-square">flat-square</option>
       <option value="for-the-badge">for-the-badge</option>
     </select>
 
-    <button onclick="generate()">GENERATE</button>
-    <p id="error" class="error" style="margin-top:0.5rem"></p>
+    <button type="button" id="generateBtn">GENERATE BADGE</button>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
   </div>
 
-  <div class="card" id="result" style="display:none">
+  <div class="card" id="result" hidden>
     <label>PREVIEW</label>
     <div class="preview-area" id="preview"></div>
+    <p class="cert-meta" id="certMeta"></p>
 
-    <div class="tabs">
-      <span class="tab active" data-tab="md" onclick="switchTab(this)">Markdown</span>
-      <span class="tab" data-tab="html" onclick="switchTab(this)">HTML</span>
-      <span class="tab" data-tab="url" onclick="switchTab(this)">URL</span>
+    <div class="tabs" role="tablist" aria-label="Embed format">
+      <button type="button" class="tab active" id="tab-markdown" data-tab="markdown" role="tab" aria-selected="true">Markdown</button>
+      <button type="button" class="tab" id="tab-html" data-tab="html" role="tab" aria-selected="false">HTML</button>
+      <button type="button" class="tab" id="tab-url" data-tab="url" role="tab" aria-selected="false">URL</button>
     </div>
 
-    <div class="code-block" id="code-md"></div>
-    <div class="code-block" id="code-html" style="display:none"></div>
-    <div class="code-block" id="code-url" style="display:none"></div>
+    <div class="code-block" id="panel-markdown" role="tabpanel">
+      <code id="code-markdown"></code>
+      <button type="button" class="copy-btn" data-copy="code-markdown">copy markdown</button>
+    </div>
+    <div class="code-block" id="panel-html" role="tabpanel" hidden>
+      <code id="code-html"></code>
+      <button type="button" class="copy-btn" data-copy="code-html">copy html</button>
+    </div>
+    <div class="code-block" id="panel-url" role="tabpanel" hidden>
+      <code id="code-url"></code>
+      <button type="button" class="copy-btn" data-copy="code-url">copy url</button>
+    </div>
   </div>
 
-  <p class="muted" style="margin-top:2rem">
-    Powered by <a href="https://rustchain.org/bcos/">RustChain BCOS</a> •
-    Verify at <a href="https://rustchain.org/bcos/">rustchain.org/bcos</a>
+  <p class="muted">
+    Uses the same-origin <a href="/bcos/verify/BCOS-example">/bcos/verify</a> API and
+    /bcos/badge/{cert_id}.svg endpoint. Embed URLs point to the public RustChain node.
   </p>
 
-  <script>
-    const API = 'https://50.28.86.131/bcos';
-    const VERIFY = 'https://rustchain.org/bcos/verify';
+  <script id="badge-generator-helpers">
+    'use strict';
+
+    // Same-origin API requests only. No user-controlled hosts or private IPs.
+    const API_BASE = '';
+    const PUBLIC_BASE = 'https://rustchain.org';
+    const BADGE_STYLES = ['flat', 'flat-square', 'for-the-badge'];
+    const CERT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+    const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]+$/;
+
+    function isValidCertId(value) {
+      return typeof value === 'string' && CERT_ID_PATTERN.test(value);
+    }
+
+    function parseHttpUrl(value) {
+      if (typeof value !== 'string' || !value) return null;
+      try {
+        const url = new URL(value);
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+        if (url.username || url.password) return null;
+        return url;
+      } catch (err) {
+        return null;
+      }
+    }
 
     function extractCertId(input) {
-      input = input.trim();
-      // Direct cert ID
+      input = String(input == null ? '' : input).trim();
       if (/^BCOS-[a-zA-Z0-9]+$/i.test(input)) return input;
-      // URL with cert id
-      const m = input.match(/BCOS-[a-zA-Z0-9]+/i);
-      if (m) return m[0];
+      if (isValidCertId(input)) return input;
+
+      const url = parseHttpUrl(input);
+      if (!url) return null;
+      const host = url.hostname.toLowerCase();
+      if (host !== 'rustchain.org' && host !== 'www.rustchain.org') return null;
+
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (parts.length === 3 && parts[0] === 'bcos' && parts[1] === 'verify') {
+        return isValidCertId(parts[2]) ? parts[2] : null;
+      }
+      if (parts.length === 3 && parts[0] === 'bcos' && parts[1] === 'badge') {
+        const filename = parts[2];
+        if (!filename.endsWith('.svg')) return null;
+        const certId = filename.slice(0, -4);
+        return isValidCertId(certId) ? certId : null;
+      }
       return null;
     }
 
-    async function lookupRepo(repoUrl) {
-      // Normalize to owner/repo
-      let repo = repoUrl.replace(/^https?:\/\/(www\.)?github\.com\/?/, '').replace(/\/$/, '');
-      if (!repo.includes('/')) return null;
-      try {
-        const res = await fetch(`${API}/verify?repo=${encodeURIComponent(repo)}`);
-        if (!res.ok) return null;
-        const data = await res.json();
-        return data.cert_id || null;
-      } catch { return null; }
+    function normalizeRepoInput(value) {
+      const input = String(value == null ? '' : value).trim();
+      if (!input) return null;
+
+      let owner;
+      let repo;
+
+      if (input.includes('://')) {
+        const url = parseHttpUrl(input);
+        if (!url) return null;
+        const host = url.hostname.toLowerCase();
+        if (host !== 'github.com' && host !== 'www.github.com') return null;
+        if (url.search || url.hash) return null;
+        const parts = url.pathname.split('/').filter(Boolean);
+        if (parts.length !== 2) return null;
+        owner = parts[0];
+        repo = parts[1];
+      } else {
+        const match = input.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)\/?$/);
+        if (!match) return null;
+        owner = match[1];
+        repo = match[2];
+      }
+
+      repo = repo.replace(/\.git$/i, '');
+      if (!REPO_PART_PATTERN.test(owner) || !REPO_PART_PATTERN.test(repo)) return null;
+      if (!owner || !repo) return null;
+
+      return {
+        owner: owner,
+        repo: repo,
+        slug: owner + '/' + repo,
+        url: 'https://github.com/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo),
+      };
     }
 
-    async function generate() {
-      const input = document.getElementById('input').value.trim();
-      const style = document.getElementById('style').value;
-      const errEl = document.getElementById('error');
-      const resultEl = document.getElementById('result');
-      errEl.textContent = '';
-      resultEl.style.display = 'none';
+    function normalizeTier(value) {
+      const tier = String(value == null ? '' : value).trim().toUpperCase();
+      return /^L[0-2]$/.test(tier) ? tier : '';
+    }
 
-      if (!input) { errEl.textContent = 'Enter a repo URL or cert ID'; return; }
+    function normalizeTrustScore(value) {
+      if (typeof value === 'boolean' || value === null || value === '') return null;
+      const score = Number(value);
+      if (!Number.isFinite(score)) return null;
+      return Math.max(0, Math.min(100, Math.round(score)));
+    }
 
-      let certId = extractCertId(input);
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
-      if (!certId) {
-        // Try repo lookup
-        errEl.textContent = 'Looking up repo...';
-        certId = await lookupRepo(input);
-        errEl.textContent = '';
-        if (!certId) {
-          errEl.textContent = 'No BCOS certification found. Verify your repo is certified at rustchain.org/bcos/';
-          return;
+    function escapeMarkdown(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/([\\\[\]])/g, '\\$1');
+    }
+
+    function checkedBaseUrl(base) {
+      if (base === '') return '';
+      if (base !== PUBLIC_BASE) throw new Error('Untrusted API base');
+      return PUBLIC_BASE;
+    }
+
+    function buildBadgeUrl(certId, style, base) {
+      if (!isValidCertId(certId)) throw new Error('Invalid certificate ID');
+      if (BADGE_STYLES.indexOf(style) === -1) throw new Error('Invalid badge style');
+      const root = checkedBaseUrl(base === undefined ? PUBLIC_BASE : base);
+      return root + '/bcos/badge/' + encodeURIComponent(certId) + '.svg?style=' + encodeURIComponent(style);
+    }
+
+    function buildVerifyUrl(certId, base) {
+      if (!isValidCertId(certId)) throw new Error('Invalid certificate ID');
+      const root = checkedBaseUrl(base === undefined ? PUBLIC_BASE : base);
+      return root + '/bcos/verify/' + encodeURIComponent(certId);
+    }
+
+    function buildEmbeds(certId, style, tier, base) {
+      const root = checkedBaseUrl(base === undefined ? PUBLIC_BASE : base);
+      const badgeUrl = buildBadgeUrl(certId, style, root);
+      const verifyUrl = buildVerifyUrl(certId, root);
+      const normalizedTier = normalizeTier(tier);
+      const alt = 'BCOS' + (normalizedTier ? ' ' + normalizedTier : '') + ' Certified';
+      const markdown = '[![' + escapeMarkdown(alt) + '](' + badgeUrl + ')](' + verifyUrl + ')';
+      const html = '<a href="' + escapeHtml(verifyUrl) + '">\n' +
+        '  <img src="' + escapeHtml(badgeUrl) + '" alt="' + escapeHtml(alt) + '">\n' +
+        '</a>';
+      return { markdown: markdown, html: html, url: badgeUrl };
+    }
+
+    function mapVerifyResponse(data) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { ok: false, error: 'The verify API returned an invalid response.' };
+      }
+      if (data.ok !== true) {
+        return {
+          ok: false,
+          error: typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Certificate not found.',
+        };
+      }
+      if (!isValidCertId(data.cert_id)) {
+        return { ok: false, error: 'The verify API returned an invalid certificate ID.' };
+      }
+      return {
+        ok: true,
+        certId: data.cert_id,
+        repo: typeof data.repo === 'string' ? data.repo : '',
+        tier: normalizeTier(data.tier) || 'UNKNOWN',
+        trustScore: normalizeTrustScore(data.trust_score),
+        verified: data.verified === true,
+        commitmentValid: data.commitment_valid === true,
+      };
+    }
+
+    function findRepoCertificate(directory, repoInput) {
+      const normalized = normalizeRepoInput(repoInput);
+      if (!normalized || !directory || !Array.isArray(directory.certificates)) return null;
+      const wanted = normalized.slug.toLowerCase();
+
+      for (const entry of directory.certificates) {
+        if (!entry || !isValidCertId(entry.cert_id)) continue;
+        const entryRepo = normalizeRepoInput(entry.repo);
+        if (entryRepo && entryRepo.slug.toLowerCase() === wanted) return entry;
+      }
+      return null;
+    }
+
+    async function fetchJson(path, fetchImpl) {
+      if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
+        throw new Error('API path must be same-origin.');
+      }
+      const fetcher = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+      if (!fetcher) throw new Error('This browser cannot reach the verify API.');
+
+      let response;
+      try {
+        response = await fetcher(path, { headers: { Accept: 'application/json' } });
+      } catch (err) {
+        const error = new Error('The verification service is unreachable. Try again shortly.');
+        error.code = 'unreachable';
+        throw error;
+      }
+
+      if (response.status === 404) {
+        const error = new Error('Certificate not found in the BCOS registry.');
+        error.code = 'not_found';
+        throw error;
+      }
+      if (!response.ok) {
+        const error = new Error('The verification service returned HTTP ' + response.status + '.');
+        error.code = 'http_error';
+        throw error;
+      }
+
+      try {
+        return await response.json();
+      } catch (err) {
+        const error = new Error('The verification service returned invalid JSON.');
+        error.code = 'invalid_json';
+        throw error;
+      }
+    }
+
+    async function verifyCertificate(certId, fetchImpl) {
+      if (!isValidCertId(certId)) throw new Error('Invalid certificate ID.');
+      const data = await fetchJson('/bcos/verify/' + encodeURIComponent(certId), fetchImpl);
+      const mapped = mapVerifyResponse(data);
+      if (!mapped.ok) {
+        const error = new Error(mapped.error);
+        error.code = 'not_found';
+        throw error;
+      }
+      return mapped;
+    }
+
+    async function resolveCertificate(input, fetchImpl) {
+      const value = String(input == null ? '' : input).trim();
+      if (!value) throw new Error('Enter a repository URL or certificate ID.');
+
+      const directCertId = extractCertId(value);
+      if (directCertId) return verifyCertificate(directCertId, fetchImpl);
+
+      const repo = normalizeRepoInput(value);
+      if (!repo) {
+        throw new Error('Use a valid certificate ID or GitHub repository URL.');
+      }
+
+      const directory = await fetchJson('/bcos/directory?limit=500', fetchImpl);
+      const entry = findRepoCertificate(directory, repo.slug);
+      if (!entry) {
+        const error = new Error('No BCOS certificate found for ' + repo.slug + '.');
+        error.code = 'not_found';
+        throw error;
+      }
+      return verifyCertificate(entry.cert_id, fetchImpl);
+    }
+
+    if (typeof module !== 'undefined' && module.exports) {
+      module.exports = {
+        BADGE_STYLES: BADGE_STYLES,
+        isValidCertId: isValidCertId,
+        extractCertId: extractCertId,
+        normalizeRepoInput: normalizeRepoInput,
+        normalizeTier: normalizeTier,
+        normalizeTrustScore: normalizeTrustScore,
+        escapeHtml: escapeHtml,
+        escapeMarkdown: escapeMarkdown,
+        buildBadgeUrl: buildBadgeUrl,
+        buildVerifyUrl: buildVerifyUrl,
+        buildEmbeds: buildEmbeds,
+        mapVerifyResponse: mapVerifyResponse,
+        findRepoCertificate: findRepoCertificate,
+        verifyCertificate: verifyCertificate,
+        resolveCertificate: resolveCertificate,
+      };
+    }
+  </script>
+
+  <script id="badge-generator-app">
+    (function () {
+      'use strict';
+
+      let currentCertificate = null;
+      let currentStyle = 'flat';
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function setStatus(message, kind) {
+        const status = byId('status');
+        status.textContent = message || '';
+        status.className = 'status' + (kind ? ' ' + kind : '');
+      }
+
+      function renderCertificate(cert) {
+        const style = byId('styleSelect').value;
+        currentStyle = style;
+        const badgeUrl = buildBadgeUrl(cert.certId, style);
+        const verifyUrl = buildVerifyUrl(cert.certId);
+        const embeds = buildEmbeds(cert.certId, style, cert.tier);
+
+        const preview = byId('preview');
+        preview.textContent = '';
+
+        const previewLink = document.createElement('a');
+        previewLink.href = verifyUrl;
+        previewLink.target = '_blank';
+        previewLink.rel = 'noopener';
+
+        const previewImage = document.createElement('img');
+        previewImage.src = badgeUrl;
+        previewImage.alt = 'BCOS badge for ' + cert.certId;
+        previewImage.onerror = function () {
+          previewImage.alt = '[badge unavailable — verify API may be offline]';
+          setStatus('Badge image could not be loaded. The verify service may be offline.', 'warn');
+        };
+
+        previewLink.appendChild(previewImage);
+        preview.appendChild(previewLink);
+
+        byId('certMeta').textContent = cert.certId +
+          (cert.repo ? ' · ' + cert.repo : '') +
+          ' · tier ' + cert.tier +
+          (cert.trustScore === null ? '' : ' · trust ' + cert.trustScore + '/100') +
+          (cert.verified ? ' · verified' : ' · not fully verified');
+        byId('code-markdown').textContent = embeds.markdown;
+        byId('code-html').textContent = embeds.html;
+        byId('code-url').textContent = embeds.url;
+        byId('result').hidden = false;
+      }
+
+      async function generate() {
+        const button = byId('generateBtn');
+        button.disabled = true;
+        setStatus('Resolving certificate…', '');
+        byId('result').hidden = true;
+
+        try {
+          const cert = await resolveCertificate(byId('certInput').value);
+          currentCertificate = cert;
+          renderCertificate(cert);
+          if (cert.verified) {
+            setStatus('Certificate verified. Badge and embed codes are ready.', '');
+          } else {
+            setStatus('Certificate found, but its commitment or signature is not fully verified.', 'warn');
+          }
+        } catch (err) {
+          currentCertificate = null;
+          setStatus(err && err.message ? err.message : 'Could not generate badge.', 'error');
+        } finally {
+          button.disabled = false;
         }
       }
 
-      const badgeUrl = `${API}/badge/${certId}.svg?style=${style}`;
-      const verifyUrl = `${VERIFY}/${certId}`;
-
-      // Markdown
-      const md = `[![BCOS Certified](${badgeUrl})](${verifyUrl})`;
-      // HTML
-      const html = `<a href="${verifyUrl}"><img src="${badgeUrl}" alt="BCOS Certified" /></a>`;
-
-      const preview = document.getElementById('preview');
-      preview.textContent = '';
-
-      const previewLink = document.createElement('a');
-      previewLink.href = verifyUrl;
-      previewLink.target = '_blank';
-      previewLink.rel = 'noopener';
-
-      const previewImage = document.createElement('img');
-      previewImage.src = badgeUrl;
-      previewImage.alt = 'BCOS Badge';
-      previewImage.onerror = () => {
-        previewImage.alt = '[badge loading - verify API may be offline]';
-      };
-
-      previewLink.appendChild(previewImage);
-      preview.appendChild(previewLink);
-
-      setCode('code-md', md);
-      setCode('code-html', html);
-      setCode('code-url', badgeUrl);
-
-      resultEl.style.display = 'block';
-    }
-
-    function setCode(id, text) {
-      const el = document.getElementById(id);
-      el.textContent = text;
-      const btn = document.createElement('button');
-      btn.className = 'copy-btn';
-      btn.textContent = 'copy';
-      btn.onclick = () => {
-        navigator.clipboard.writeText(text).then(() => {
-          btn.textContent = 'copied!';
-          btn.classList.add('copied');
-          setTimeout(() => { btn.textContent = 'copy'; btn.classList.remove('copied'); }, 1500);
+      function switchTab(name) {
+        ['markdown', 'html', 'url'].forEach(function (tab) {
+          const selected = tab === name;
+          byId('tab-' + tab).classList.toggle('active', selected);
+          byId('tab-' + tab).setAttribute('aria-selected', selected ? 'true' : 'false');
+          byId('panel-' + tab).hidden = !selected;
         });
-      };
-      el.appendChild(btn);
-    }
+      }
 
-    function switchTab(el) {
-      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-      el.classList.add('active');
-      ['md', 'html', 'url'].forEach(t => {
-        document.getElementById('code-' + t).style.display = (t === el.dataset.tab) ? 'block' : 'none';
-      });
-    }
+      async function copyCode(targetId, button) {
+        const text = byId(targetId).textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          button.textContent = 'copied!';
+          setTimeout(function () { button.textContent = 'copy ' + targetId.replace('code-', ''); }, 1500);
+        } catch (err) {
+          setStatus('Copy failed. Select the code and copy it manually.', 'warn');
+        }
+      }
+
+      function init() {
+        byId('generateBtn').addEventListener('click', generate);
+        byId('certInput').addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') generate();
+        });
+        byId('styleSelect').addEventListener('change', function () {
+          if (currentCertificate) renderCertificate(currentCertificate);
+          currentStyle = byId('styleSelect').value;
+        });
+        document.querySelectorAll('[data-tab]').forEach(function (tab) {
+          tab.addEventListener('click', function () { switchTab(tab.dataset.tab); });
+        });
+        document.querySelectorAll('[data-copy]').forEach(function (button) {
+          button.addEventListener('click', function () { copyCode(button.dataset.copy, button); });
+        });
+        currentStyle = byId('styleSelect').value;
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+      } else {
+        init();
+      }
+    }());
   </script>
 </body>
 </html>
