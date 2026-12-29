@@ -972,10 +972,12 @@ class RustChainMiner:
         """
         if slot is None:
             slot = payload.get("header", {}).get("slot")
+        if not hasattr(self, "_rejected_header_hashes"):
+            self._rejected_header_hashes = self._load_rejected_headers()
         self.last_header_skipped = False
         self.last_header_retryable = False
         self.header_retry_in_seconds = 0
-        identity = self._header_identity(payload)
+        identity = self._header_identity(payload, slot)
 
         if identity and identity in self._rejected_header_hashes:
             # The node already refused this exact header with a non-retryable
@@ -1017,7 +1019,7 @@ class RustChainMiner:
             )
             if success:
                 self.last_header_error = ""
-                self._forget_rejected_header(payload)
+                self._forget_rejected_header(payload, slot)
                 if slot is not None:
                     self._last_submitted_slot = slot
                 self._reset_header_retry()
@@ -1045,7 +1047,7 @@ class RustChainMiner:
             # A malformed header, bad signature, or other terminal response
             # cannot improve if the same header is sent again: remember its
             # content hash so later polls skip it instead of hammering.
-            self._remember_rejected_header(payload)
+            self._remember_rejected_header(payload, slot)
             if slot is not None:
                 self._last_submitted_slot = slot
             self._reset_header_retry()
@@ -1099,21 +1101,31 @@ class RustChainMiner:
         self._header_retry_attempts = 0
         self._next_header_retry_at = 0.0
 
-    def _header_identity(self, payload):
+    def _header_identity(self, payload, slot=None):
         """Content hash that is stable across rebuilds of the same header.
 
         Issue #7368: the miner rebuilds (and re-signs) a header every poll,
         so its raw bytes change even when the underlying work is unchanged.
         Identity therefore covers only the stable fields (slot, miner and
         whether a pow_proof is attached), which is exactly "the same header"
-        from the node's point of view.
+        from the node's point of view. The caller passes the lottery slot
+        separately when the header body does not carry it.
         """
         inner = payload.get("header") if isinstance(payload.get("header"), dict) else payload
         if not isinstance(inner, dict):
             inner = {}
+        slot = inner.get("slot") if slot is None else slot
+        miner_identity = (
+            inner.get("miner") or inner.get("miner_id") or inner.get("wallet")
+        )
+        if slot is None or not miner_identity:
+            # Incomplete payloads cannot be safely deduplicated: remembering
+            # a slot-only or miner-only identity would suppress unrelated
+            # submissions.
+            return None
         identity = {
-            "slot": inner.get("slot"),
-            "miner": inner.get("miner") or inner.get("miner_id") or inner.get("wallet"),
+            "slot": slot,
+            "miner": miner_identity,
             "pow": bool(inner.get("pow_proof")),
         }
         canon = json.dumps(identity, sort_keys=True, separators=(",", ":"))
@@ -1140,9 +1152,9 @@ class RustChainMiner:
         except Exception:
             pass
 
-    def _remember_rejected_header(self, payload):
+    def _remember_rejected_header(self, payload, slot=None):
         """Record a non-retryable rejection so the header is never resent."""
-        identity = self._header_identity(payload)
+        identity = self._header_identity(payload, slot)
         if identity:
             self._rejected_header_hashes.add(identity)
             if len(self._rejected_header_hashes) > REJECTED_HEADERS_MAX_ENTRIES:
@@ -1151,9 +1163,9 @@ class RustChainMiner:
                 )
             self._save_rejected_headers()
 
-    def _forget_rejected_header(self, payload):
+    def _forget_rejected_header(self, payload, slot=None):
         """Drop a header from the rejected set after the node accepts it."""
-        identity = self._header_identity(payload)
+        identity = self._header_identity(payload, slot)
         if identity and identity in self._rejected_header_hashes:
             self._rejected_header_hashes.discard(identity)
             self._save_rejected_headers()
@@ -1262,14 +1274,20 @@ def _format_headless_event(evt):
         # without attaching a debugger.
         if not evt.get("success") and evt.get("error"):
             if evt.get("skipped"):
-                line = f"[rejected] {line} error={evt['error']} no_resubmit"
+                line = (
+                    f"[rejected] {line} error={evt['error']} "
+                    "class=terminal no_retry no_resubmit"
+                )
             elif evt.get("retryable"):
                 line = (
                     f"[retryable] {line} error={evt['error']} "
-                    f"retry_in={evt.get('retry_in_seconds')}s"
+                    f"class=retryable retry_in={evt.get('retry_in_seconds')}s"
                 )
             else:
-                line = f"[rejected] {line} error={evt['error']} no_retry"
+                line = (
+                    f"[rejected] {line} error={evt['error']} "
+                    "class=terminal no_retry"
+                )
         return line
     if t == "attest":
         return (
