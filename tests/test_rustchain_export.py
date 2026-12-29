@@ -313,6 +313,7 @@ def test_db_mode_json_and_jsonl(tmp_path):
 
 
 def test_parquet_flag_writes_parquet_files(tmp_path, api_client):
+    pytest.importorskip("pyarrow")
     out = tmp_path / "out"
     rc = _run(["--mode", "api", "--format", "csv", "--output", str(out), "--parquet"], client=api_client)
 
