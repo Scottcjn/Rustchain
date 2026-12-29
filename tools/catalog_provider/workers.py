@@ -16,7 +16,7 @@ import hashlib
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Protocol, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 # Marker tokens counted in source files. Deliberately a small fixed set so the
 # output is deterministic.
@@ -62,20 +62,34 @@ def _iter_files(root: Path) -> List[Path]:
     return sorted(files)
 
 
-def _line_count(path: Path) -> int:
+def _line_count(path: Path) -> Optional[int]:
+    """Return the line count for *path*, or ``None`` if it is unreadable.
+
+    ``None`` is deliberately distinct from ``0``: a real empty file returns
+    ``0`` while an ``OSError`` (missing file, permission denied, ...) returns
+    ``None`` so the caller cannot mistake a failed read for an empty file.
+    """
     try:
         with open(path, "rb") as fh:
-            return sum(1 for _ in fh)
+            count = sum(1 for _ in fh)
     except OSError:
-        return 0
+        count = None
+    return count
 
 
-def _marker_count(path: Path) -> int:
+def _marker_count(path: Path) -> Optional[int]:
+    """Return the marker count for *path*, or ``None`` if it is unreadable.
+
+    ``None`` is deliberately distinct from ``0``: a real empty file returns
+    ``0`` while an ``OSError`` (missing file, permission denied, ...) returns
+    ``None`` so the caller cannot mistake a failed read for an empty file.
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
+        markers = len(_MARKER_RE.findall(text))
     except OSError:
-        return 0
-    return len(_MARKER_RE.findall(text))
+        markers = None
+    return markers
 
 
 def _extension(path: Path) -> str:
@@ -84,29 +98,40 @@ def _extension(path: Path) -> str:
 
 
 def build_review(repo: Path) -> str:
-    """Build the deterministic markdown review for *repo* (a directory)."""
+    """Build the deterministic markdown review for *repo* (a directory).
+
+    Files that cannot be read are listed as ``unreadable`` and excluded from
+    the line/marker totals; they are never counted as empty files.
+    """
     files = _iter_files(repo)
     total_lines = 0
     marker_total = 0
+    unreadable_files: List[str] = []
     ext_files: Dict[str, int] = {}
     ext_lines: Dict[str, int] = {}
     rows: List[str] = []
     for f in files:
         rel = str(f.relative_to(repo)).replace(os.sep, "/")
         lines = _line_count(f)
-        total_lines += lines
         markers = _marker_count(f)
-        marker_total += markers
+        if lines is None or markers is None:
+            unreadable_files.append(rel)
+            rows.append(f"| {rel} | unreadable | unreadable | unreadable |")
+            continue
+        total_lines += lines
         ext = _extension(f)
-        ext_files[ext] = ext_files.get(ext, 0) + 1
-        ext_lines[ext] = ext_lines.get(ext, 0) + lines
         digest = hashlib.sha256()
         try:
             with open(f, "rb") as fh:
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     digest.update(chunk)
         except OSError:
-            digest = hashlib.sha256(b"unreadable")
+            unreadable_files.append(rel)
+            rows.append(f"| {rel} | {lines} | {markers} | unreadable |")
+            continue
+        marker_total += markers
+        ext_files[ext] = ext_files.get(ext, 0) + 1
+        ext_lines[ext] = ext_lines.get(ext, 0) + lines
         rows.append(f"| {rel} | {lines} | {markers} | {digest.hexdigest()} |")
 
     summary_rows = [
@@ -136,6 +161,11 @@ def build_review(repo: Path) -> str:
             "| extension | files | lines |",
             "| --- | --- | --- |",
             *summary_rows,
+            "",
+            f"- unreadable_files: {len(unreadable_files)}",
+            "",
+            "Files that could not be read are marked ``unreadable`` above and "
+            "excluded from line/marker totals.",
             "",
         ]
     )
