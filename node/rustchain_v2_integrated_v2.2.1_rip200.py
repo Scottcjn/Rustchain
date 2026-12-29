@@ -40,7 +40,10 @@ except ImportError:
 
 # Bounty #18: attestation nonce binding & replay prevention. Optional import:
 # if the attestation package is unavailable the node keeps running on the
-# existing sqlite used_nonces path (fail-open), never fail-closed on import.
+# existing sqlite used_nonces path, but the degradation is announced on stderr
+# so it cannot pass as a successful security setup. Unexpected import-time
+# failures are NOT swallowed: they propagate and stop startup (fail closed),
+# matching the hard-import convention used for sybil_guard/integrity_baseline.
 try:
     _ATTEST_NONCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _ATTEST_NONCE_ROOT not in sys.path:
@@ -56,9 +59,13 @@ try:
         nonce_store_prune,
     )
     _ATTEST_NONCE_STORE_OK = True
-except Exception as _attest_nonce_err:
+except ImportError as _attest_nonce_err:
     _ATTEST_NONCE_STORE_OK = False
-    print(f"[ATTEST/NONCE] bounty #18 nonce store unavailable: {_attest_nonce_err}")
+    print(
+        f"[ATTEST/NONCE] WARNING: bounty #18 nonce store unavailable; "
+        f"falling back to sqlite used_nonces replay protection: {_attest_nonce_err}",
+        file=sys.stderr,
+    )
 
 # Hardware Binding v2.0 - Anti-Spoof with Entropy Validation
 try:

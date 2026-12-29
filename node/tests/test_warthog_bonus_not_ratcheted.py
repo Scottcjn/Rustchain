@@ -66,6 +66,12 @@ def _load_integrated_node(db_path: Path, warthog_verified: bool):
     module.wallet_review_gate_response = lambda miner: None
     module.record_macs = lambda *args, **kwargs: None
     module._check_welcome_bonus = lambda *args, **kwargs: None
+    # Bounty #18 nonce replay protection is a process-wide singleton in
+    # attestation.nonce_store. Each test loads a fresh node module and a fresh
+    # sqlite DB, so reset the in-memory store too: otherwise a fixed test nonce
+    # recorded by an earlier test is rejected as NONCE_ALREADY_USED here.
+    from attestation.nonce_store import nonce_store_reset
+    nonce_store_reset()
     module.current_slot = lambda: 12345
     module.slot_to_epoch = lambda slot: EPOCH
     module.validate_fingerprint_data = lambda fingerprint, claimed_device=None: (True, "ok")
