@@ -263,13 +263,15 @@ def node_group(ctx, node: str, as_json: bool):
     """Check node health status."""
     if ctx.invoked_subcommand is None:
         asyncio.run(_node_status(node, as_json))
+    else:
+        ctx.obj = {"node": node, "as_json": as_json}
 
 
 @node_group.command(name="status")
 @click.option(
     "--node",
-    default=DEFAULT_NODE_URL,
-    help="RustChain node URL.",
+    default=None,
+    help="RustChain node URL. Defaults to the group --node or https://rustchain.org.",
 )
 @click.option(
     "--json",
@@ -277,9 +279,12 @@ def node_group(ctx, node: str, as_json: bool):
     is_flag=True,
     help="Output as JSON.",
 )
-def node_status_cmd(node: str, as_json: bool):
+@click.pass_context
+def node_status_cmd(ctx, node: str, as_json: bool):
     """Check node health status."""
-    asyncio.run(_node_status(node, as_json))
+    resolved_node = node or (ctx.obj or {}).get("node") or DEFAULT_NODE_URL
+    resolved_json = as_json or bool((ctx.obj or {}).get("as_json"))
+    asyncio.run(_node_status(resolved_node, resolved_json))
 
 
 async def _node_status(node: str, as_json: bool):
@@ -320,13 +325,15 @@ def epoch_group(ctx, node: str, as_json: bool):
     """Get current epoch information."""
     if ctx.invoked_subcommand is None:
         asyncio.run(_epoch_info(node, as_json))
+    else:
+        ctx.obj = {"node": node, "as_json": as_json}
 
 
 @epoch_group.command(name="info")
 @click.option(
     "--node",
-    default=DEFAULT_NODE_URL,
-    help="RustChain node URL.",
+    default=None,
+    help="RustChain node URL. Defaults to the group --node or https://rustchain.org.",
 )
 @click.option(
     "--json",
@@ -334,9 +341,12 @@ def epoch_group(ctx, node: str, as_json: bool):
     is_flag=True,
     help="Output as JSON.",
 )
-def epoch_info_cmd(node: str, as_json: bool):
+@click.pass_context
+def epoch_info_cmd(ctx, node: str, as_json: bool):
     """Get current epoch information."""
-    asyncio.run(_epoch_info(node, as_json))
+    resolved_node = node or (ctx.obj or {}).get("node") or DEFAULT_NODE_URL
+    resolved_json = as_json or bool((ctx.obj or {}).get("as_json"))
+    asyncio.run(_epoch_info(resolved_node, resolved_json))
 
 
 async def _epoch_info(node: str, as_json: bool):
