@@ -87,6 +87,23 @@ def test_unparseable_file_fails_closed(tmp_path):
     assert "1 finding(s) (1 HIGH, 0 MED)" in out
 
 
+def test_bom_file_is_still_linted(tmp_path):
+    """A leading UTF-8 BOM is valid Python; the real finding must still show."""
+    f = tmp_path / "m.py"
+    f.write_bytes(b"\xef\xbb\xbf" + textwrap.dedent("""
+        def verify_payment():
+            try:
+                return api_check()
+            except Exception:
+                return True
+    """).encode("utf-8"))
+    r = subprocess.run([sys.executable, str(LINT), str(f)],
+                       capture_output=True, text=True)
+    assert r.returncode == 1, r.stdout
+    assert "FG001" in r.stdout
+    assert "FG000" not in r.stdout
+
+
 # ---- precision: legitimate patterns MUST NOT be flagged -----------------------
 
 def test_import_error_is_not_flagged(tmp_path):
@@ -189,3 +206,12 @@ def test_diff_mode_unparseable_file_fails_closed(tmp_path):
     assert r.returncode == 1, r.stdout
     assert "FG000" in r.stdout
     assert "0 finding(s)" not in r.stdout
+
+
+def test_bom_on_clean_file_is_not_unparseable(tmp_path):
+    f = tmp_path / "m.py"
+    f.write_bytes(b"\xef\xbb\xbfimport json\n\nx = json.dumps({})\n")
+    r = subprocess.run([sys.executable, str(LINT), str(f), "--min-sev", "HIGH"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
+    assert "FG000" not in r.stdout
