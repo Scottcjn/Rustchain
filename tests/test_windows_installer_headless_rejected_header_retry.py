@@ -22,6 +22,8 @@ These tests prove, for the packaged copy:
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGED_MINER_PATH = (
@@ -29,6 +31,12 @@ PACKAGED_MINER_PATH = (
 )
 
 WALLET = "RTC02811ff5e2bb4bb4b95eee44c5429cd9525496e7"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_wallet_state(tmp_path, monkeypatch):
+    """Keep the persisted rejection cache out of the real home directory."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
 
 def _load_packaged_miner():
