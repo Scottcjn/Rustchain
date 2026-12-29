@@ -160,7 +160,7 @@ def derive_position(agent_id, metadata=None, seed=SEED):
         return fnv1a(s + "::" + a + "::" + suffix)
 
     pos = ((mix("x") % 2001) - 1000, (mix("y") % 2001) - 1000, (mix("z") % 2001) - 1000)
-    meta = metadata or {}
+    meta = metadata if isinstance(metadata, dict) else {}
     xyz = [meta.get(k) for k in ("x", "y", "z")]
     has_xyz = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xyz)
     has_score = isinstance(meta.get("score"), (int, float)) and not isinstance(meta.get("score"), bool)
@@ -202,7 +202,9 @@ def check_determinism(rows):
     positions = {}
     for i, r in enumerate(rows):
         aid = r.get("agent_id") or ""
-        meta = r.get("metadata") or {}
+        meta = r.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {}
         p1 = derive_position(aid, meta)
         p2 = derive_position(aid, meta)
         p3 = derive_position(aid, meta, SEED)

@@ -70,7 +70,9 @@ def test_two_identical_fixtures_render_identically():
 def test_metadata_and_hash_position_rules():
     rows = _rows()
     for i, r in enumerate(rows):
-        meta = r["metadata"] or {}
+        meta = r["metadata"]
+        if not isinstance(meta, dict):
+            meta = {}
         p = atlas3d_render.derive_position(r.get("agent_id"), meta)
         xyz = [meta.get(k) for k in ("x", "y", "z")]
         has_xyz = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xyz)
