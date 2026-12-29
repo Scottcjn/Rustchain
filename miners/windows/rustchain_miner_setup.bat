@@ -6,7 +6,7 @@ set "PYTHON_URL=https://www.python.org/ftp/python/3.11.5/python-3.11.5-amd64.exe
 set "PYTHON_INSTALLER=%SCRIPT_DIR%python-3.11.5-amd64.exe"
 set "MINER_URL=https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/windows/rustchain_windows_miner.py"
 set "MINER_SCRIPT=%SCRIPT_DIR%rustchain_windows_miner.py"
-set "MINER_SHA256=0c081012fc38683f1ba73b4f110eea726375b765ad433e9006e86cbec9405d62"
+set "MINER_SHA256=97676c4304a35736780d3ad65fb13746b0e9cd5ee024a4ee4e1cd927f6ebe308"
 set "CRYPTO_URL=https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/windows/miner_crypto.py"
 set "CRYPTO_SCRIPT=%SCRIPT_DIR%miner_crypto.py"
 set "CRYPTO_SHA256=a7fcaa473312604e82d6d0cdf95ce5642dab2204e7da65e739e83c1dad4f2cfe"
@@ -44,6 +44,13 @@ if errorlevel 1 (
 python -m pip install --upgrade pip
 echo Installing miner dependencies...
 python -m pip install -r "%REQUIREMENTS%"
+if errorlevel 1 (
+    echo.
+    echo ERROR: Installing the miner dependencies failed. Setup is NOT complete.
+    echo        The miner needs "requests" to run and "PyNaCl" to sign its
+    echo        attestations. Fix the pip error above and re-run this script.
+    exit /b 1
+)
 
 if exist "%MINER_SCRIPT%" (
     echo Keeping existing miner script: "%MINER_SCRIPT%"
@@ -55,30 +62,46 @@ call :verify_miner
 if errorlevel 1 exit /b 1
 
 REM Download miner_crypto.py (Ed25519 signing module — protects against
-REM wallet hijack via MITM). Server-side PR #6426 accepts the signed flow;
-REM without this file the miner falls back to legacy sha512 pseudo-sig.
+REM wallet hijack via MITM). Without this file (or without PyNaCl) the miner
+REM can only send UNSIGNED attestations, so a failed download is a setup
+REM failure, not a warning.
 if exist "%CRYPTO_SCRIPT%" (
     echo Keeping existing crypto module: "%CRYPTO_SCRIPT%"
 ) else (
-    echo Downloading miner_crypto.py (Ed25519 signing module)...
+    echo Downloading miner_crypto.py, the Ed25519 signing module...
     powershell -Command "Invoke-WebRequest -UseBasicParsing -Uri '%CRYPTO_URL%' -OutFile '%CRYPTO_SCRIPT%'"
 )
 if not exist "%CRYPTO_SCRIPT%" (
-    echo WARNING: miner_crypto.py was not downloaded — miner will run in
-    echo          legacy unsigned mode. Re-run setup with network access
-    echo          to enable Ed25519 signing.
-    goto :crypto_ready
+    echo.
+    echo ERROR: miner_crypto.py could not be downloaded from:
+    echo        %CRYPTO_URL%
+    echo        Setup is NOT complete. Without it the miner cannot sign its
+    echo        attestations with Ed25519. Check your network connection and
+    echo        re-run this setup script.
+    exit /b 1
 )
 call :verify_crypto
 if errorlevel 1 exit /b 1
 
-:crypto_ready
 echo.
 echo Miner is ready. Run:
 echo    python "%MINER_SCRIPT%"
 echo If you still get a tkinter error, run headless:
 echo    python "%MINER_SCRIPT%" --headless --wallet YOUR_WALLET_ID --node https://rustchain.org
 echo You can create a scheduled task or shortcut to keep it running.
+
+REM Verify the bundled exe starts. A nonzero exit code here means the
+REM bundle is broken (e.g. missing tkinter) and setup must fail loudly.
+if exist "%SCRIPT_DIR%rustchain_windows_miner.exe" (
+    echo Verifying bundled miner executable...
+    "%SCRIPT_DIR%rustchain_windows_miner.exe" --help >nul 2>&1
+    if errorlevel 1 (
+        echo.
+        echo ERROR: rustchain_windows_miner.exe failed to start.
+        echo        The bundle may be missing runtime dependencies.
+        exit /b 1
+    )
+)
 goto :eof
 
 :verify_miner
@@ -100,7 +123,8 @@ exit /b 0
 
 :verify_crypto
 if not exist "%CRYPTO_SCRIPT%" (
-    exit /b 0
+    echo ERROR: Crypto module was not downloaded.
+    exit /b 1
 )
 set "ACTUAL_CRYPTO_SHA256="
 for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -Path '%CRYPTO_SCRIPT%').Hash.ToLowerInvariant()"`) do set "ACTUAL_CRYPTO_SHA256=%%H"

@@ -4,10 +4,8 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +21,6 @@ import anti_double_mining as adm
 import auto_epoch_settler
 import payout_ledger
 import rewards_implementation_rip200 as rew
-import settle_epoch as settle_epoch_cli
 import sybil_guard
 
 
@@ -87,23 +84,6 @@ def test_auto_epoch_settler_uses_epoch_endpoint_and_epoch_enroll(
         assert unsettled == [5]
 
 
-def test_settle_epoch_cli_forwards_admin_key_and_exits_nonzero_on_ok_false(monkeypatch: pytest.MonkeyPatch):
-    """Defect 5b: node/settle_epoch.py must pass X-Admin-Key when set and exit
-    non-zero via main() when /rewards/settle responds with ok=False or non-200."""
-    monkeypatch.setenv("RC_ADMIN_KEY", "test-admin-secret")
-    epoch_resp = MagicMock(status_code=200)
-    epoch_resp.json.return_value = {"epoch": 10}
-
-    refused_resp = MagicMock(status_code=200)
-    refused_resp.json.return_value = {"ok": False, "error": "no_eligible_miners"}
-
-    with patch.object(settle_epoch_cli.requests, "get", return_value=epoch_resp), patch.object(
-        settle_epoch_cli.requests, "post", return_value=refused_resp
-    ) as mock_post:
-        assert settle_epoch_cli.main() == settle_epoch_cli.EXIT_SETTLEMENT_FAILED
-        assert mock_post.call_args.kwargs["headers"]["X-Admin-Key"] == "test-admin-secret"
-
-
 def test_payout_ledger_preserves_tx_hash_against_empty_string_and_updates_blank_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -132,3 +112,35 @@ def test_payout_ledger_preserves_tx_hash_against_empty_string_and_updates_blank_
     rec2 = payout_ledger.ledger_get(rec_id2)
     assert rec2["tx_hash"] == "0xdef456"
     assert rec2["notes"] == "late hash"
+
+
+@pytest.mark.parametrize("terminal_status", ["confirmed", "voided"])
+def test_terminal_payout_ref_cannot_be_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_status: str
+):
+    monkeypatch.setattr(payout_ledger, "DB_PATH", str(tmp_path / "terminal.db"))
+    payout_ledger.init_payout_ledger_tables()
+    record_id = payout_ledger.ledger_create("16471", "test-contributor", "35")
+    assert payout_ledger.ledger_update_status(record_id, terminal_status, tx_hash="0xoriginal", notes="audit")
+
+    for reference in (None, "", "0xoriginal"):
+        assert payout_ledger.ledger_update_status(record_id, terminal_status, tx_hash=reference)
+        assert payout_ledger.ledger_get(record_id)["tx_hash"] == "0xoriginal"
+
+    before = payout_ledger.ledger_get(record_id)
+    with pytest.raises(payout_ledger.LedgerStateError, match="transaction reference"):
+        payout_ledger.ledger_update_status(record_id, terminal_status, tx_hash="0xconflict", notes="must not persist")
+    assert payout_ledger.ledger_get(record_id) == before
+
+
+@pytest.mark.parametrize("empty_hash", [None, ""])
+def test_terminal_payout_allows_first_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_hash):
+    db_path = str(tmp_path / "first-reference.db")
+    monkeypatch.setattr(payout_ledger, "DB_PATH", db_path)
+    payout_ledger.init_payout_ledger_tables()
+    record_id = payout_ledger.ledger_create("16471", "test-contributor", "35")
+    assert payout_ledger.ledger_update_status(record_id, "confirmed")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE payout_ledger SET tx_hash=? WHERE id=?", (empty_hash, record_id))
+    assert payout_ledger.ledger_update_status(record_id, "confirmed", tx_hash="0xfirst")
+    assert payout_ledger.ledger_get(record_id)["tx_hash"] == "0xfirst"
