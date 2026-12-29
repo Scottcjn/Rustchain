@@ -59,7 +59,9 @@ def _run_import_block(monkeypatch, exc):
     namespace = {"os": os, "sys": sys, "__file__": str(NODE_PATH)}
     stderr, stdout = io.StringIO(), io.StringIO()
     with redirect_stderr(stderr), redirect_stdout(stdout):
-        exec(_nonce_import_block(), namespace)
+        # Execute only the AST-extracted import statement from a fixed repo
+        # file; this is the unit under test, not user-controlled code.
+        exec(_nonce_import_block(), namespace)  # nosec B102
     return namespace, stderr.getvalue(), stdout.getvalue()
 
 
