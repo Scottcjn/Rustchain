@@ -1,0 +1,6 @@
+# RustChain security contact. Policy and safe harbor: see the Policy link.
+Contact: https://github.com/Scottcjn/Rustchain/security/advisories/new
+Policy: https://github.com/Scottcjn/Rustchain/security/policy
+Preferred-Languages: en
+Canonical: https://rustchain.org/.well-known/security.txt
+Expires: 2027-12-30T00:00:00Z
