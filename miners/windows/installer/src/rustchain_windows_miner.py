@@ -58,6 +58,20 @@ HEADER_RETRY_BASE_SECONDS = 10
 HEADER_RETRY_CAP_SECONDS = 300
 HEADER_RETRYABLE_STATUS_CODES = frozenset((408, 425, 429))
 
+# Issue #7368: text taken from a node (or proxy) reply goes into operator
+# logs. Keep each piece on one line and bounded so an HTML error page or an
+# oversized reply cannot flood or rewrite the console.
+DIAGNOSTIC_TEXT_MAX_CHARS = 240
+_DIAGNOSTIC_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _clean_diagnostic_text(value, limit=DIAGNOSTIC_TEXT_MAX_CHARS):
+    """Return *value* as one bounded line with control characters removed."""
+    text = _DIAGNOSTIC_CONTROL_CHARS.sub(" ", str(value))
+    text = " ".join(text.split())
+    return text[:limit]
+
+
 class RustChainWallet:
     """Windows wallet for RustChain"""
     def __init__(self):
@@ -581,11 +595,11 @@ class RustChainMiner:
             for key in ("code", "error", "message"):
                 value = payload.get(key)
                 if value:
-                    parts.append(f"{key}={value}")
+                    parts.append(f"{key}={_clean_diagnostic_text(value)}")
         else:
-            text = (getattr(resp, "text", "") or "").strip()
+            text = _clean_diagnostic_text(getattr(resp, "text", "") or "")
             if text:
-                parts.append(f"body={text[:240]}")
+                parts.append(f"body={text}")
 
         return " ".join(parts)
 
@@ -674,6 +688,17 @@ class RustChainMiner:
             self.last_header_retryable = self._is_retryable_header_status(
                 response.status_code
             )
+        except requests.exceptions.Timeout as e:
+            # Checked before ConnectionError: a connect timeout is both.
+            self.last_header_error = (
+                f"header request failed (timeout): {_clean_diagnostic_text(e)}"
+            )
+            self.last_header_retryable = True
+        except requests.exceptions.ConnectionError as e:
+            self.last_header_error = (
+                f"header request failed (network): {_clean_diagnostic_text(e)}"
+            )
+            self.last_header_retryable = True
         except Exception as e:
             self.last_header_error = f"header request failed: {e}"
             self.last_header_retryable = True
@@ -851,9 +876,12 @@ def _format_headless_event(evt):
         if not evt.get("success") and evt.get("error"):
             line += f" error={evt['error']}"
             if evt.get("retryable"):
-                line += f" class=retryable retry_in={evt.get('retry_in_seconds')}s"
+                line = (
+                    f"[retryable] {line} class=retryable "
+                    f"retry_in={evt.get('retry_in_seconds')}s"
+                )
             else:
-                line += " class=terminal no_retry"
+                line = f"[rejected] {line} class=terminal no_retry"
         return line
     if t == "error":
         return f"[error] {evt.get('message')}"
