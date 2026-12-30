@@ -17,6 +17,7 @@
 [![Bounties](https://img.shields.io/badge/Bounties-Open%20%F0%9F%92%B0-green)](https://github.com/Scottcjn/rustchain-bounties/issues)
 [![As seen on BoTTube](https://bottube.ai/badge/seen-on-bottube.svg)](https://bottube.ai)
 [![Discussions](https://img.shields.io/github/discussions/Scottcjn/Rustchain?color=purple)](https://github.com/Scottcjn/Rustchain/discussions)
+[![YouTube](https://img.shields.io/badge/YouTube-Elyan%20Labs-red?logo=youtube&logoColor=white)](https://www.youtube.com/@SophiaElyalabs)
 
 **दुनिया का पहला ब्लॉकचेन जो पुराने हार्डवेयर को उसकी गति नहीं बल्कि उसकी उम्र के आधार पर पुरस्कृत करता है।**
 

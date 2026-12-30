@@ -8,6 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.x-yellow)](https://python.org)
 [![Netzwerk](https://img.shields.io/badge/Nodes-3%20Aktiv-brightgreen)](https://rustchain.org/explorer)
 [![Gesehen auf BoTTube](https://bottube.ai/badge/seen-on-bottube.svg)](https://bottube.ai)
+[![YouTube](https://img.shields.io/badge/YouTube-Elyan%20Labs-red?logo=youtube&logoColor=white)](https://www.youtube.com/@SophiaElyalabs)
 
 **Die erste Blockchain, die Vintage-Hardware dafür belohnt, alt zu sein – nicht schnell.**
 

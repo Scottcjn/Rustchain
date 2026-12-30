@@ -8,6 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.x-yellow)](https://python.org)
 [![Network](https://img.shields.io/badge/Nodes-3%20Active-brightgreen)](https://rustchain.org/explorer)
 [![As seen on BoTTube](https://bottube.ai/badge/seen-on-bottube.svg)](https://bottube.ai)
+[![YouTube](https://img.shields.io/badge/YouTube-Elyan%20Labs-red?logo=youtube&logoColor=white)](https://www.youtube.com/@SophiaElyalabs)
 
 **第一个奖励陈旧硬件的古董证明区块链，奖励的是它的老旧，而不是速度。**
 

@@ -8,6 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.x-yellow)](https://python.org)
 [![Network](https://img.shields.io/badge/Nodes-3%20Active-brightgreen)](https://rustchain.org/explorer)
 [![As seen on BoTTube](https://bottube.ai/badge/seen-on-bottube.svg)](https://bottube.ai)
+[![YouTube](https://img.shields.io/badge/YouTube-Elyan%20Labs-red?logo=youtube&logoColor=white)](https://www.youtube.com/@SophiaElyalabs)
 
 **第一個獎勵老舊硬體的區塊鏈 —— 重視年份，而非速度。**
 

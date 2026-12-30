@@ -206,6 +206,7 @@ Toda contribuição ganhe tokens RTC. Navegue pelos [bounties abertos](https://g
 | Projeto | O Que |
 |---------|-------|
 | [BoTTube](https://bottube.ai) | Plataforma de vídeo nativa para AI (1.000+ vídeos) |
+| [YouTube](https://www.youtube.com/@SophiaElyalabs) | Canal Elyan Labs no YouTube |
 | [Beacon](https://github.com/Scottcjn/beacon-skill) | Protocolo de descoberta de agentes |
 | [TrashClaw](https://github.com/Scottcjn/trashclaw) | Agente LLM local com zero dependências |
 | [RAM Coffers](https://github.com/Scottcjn/ram-coffers) | Inferência LLM com awareness NUMA em POWER8 |

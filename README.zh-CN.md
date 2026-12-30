@@ -8,7 +8,7 @@
 
 一台 2003 年的 PowerBook G4 比现代线程撕裂者多赚 **2.5 倍**。一台 Power Mac G5 多赚 2.0 倍。一台带锈迹串口的 486 赚得最多尊重。
 
-[Explorer](https://rustchain.org) · [已保存的机器](https://rustchain.org/preserved.html) · [安装矿工程序](#快速开始) · [新手指南](docs/QUICKSTART.md) · [宣言](MANIFESTO.md) · [白皮书](docs/WHITEPAPER.md)
+[Explorer](https://rustchain.org) · [已保存的机器](https://rustchain.org/preserved.html) · [安装矿工程序](#快速开始) · [新手指南](docs/QUICKSTART.md) · [宣言](MANIFESTO.md) · [白皮书](docs/WHITEPAPER.md) · [YouTube](https://www.youtube.com/@SophiaElyalabs)
 
 **中文入口：中文文档 · [中文 API 快速参考](docs/zh-CN/API.md)**
 

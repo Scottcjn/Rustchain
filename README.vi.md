@@ -16,6 +16,7 @@
 [![DePIN](https://img.shields.io/badge/DePIN-Vintage%20Hardware-8B4513)](https://rustchain.org)
 [![Proof of Antiquity](https://img.shields.io/badge/Consensus-Proof%20of%20Antiquity-DAA520)](docs/RustChain_Whitepaper_Flameholder_v0.97.pdf)
 [![DOI](https://zenodo.org/badge/doi/10.5281/zenodo.19442753.svg)](https://doi.org/10.5281/zenodo.19442753)
+[![YouTube](https://img.shields.io/badge/YouTube-Elyan%20Labs-red?logo=youtube&logoColor=white)](https://www.youtube.com/@SophiaElyalabs)
 
 Một chiếc PowerBook G4 từ năm 2003 kiếm được nhiều hơn **2,5 lần** so với một Threadripper hiện đại.
 Một chiếc Power Mac G5 kiếm được **2,0 lần**. Còn một máy 486 với cổng serial rỉ sét thì nhận được sự kính trọng lớn nhất.
