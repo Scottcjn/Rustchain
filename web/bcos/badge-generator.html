@@ -405,6 +405,9 @@
         throw new Error('Use a valid certificate ID or GitHub repository URL.');
       }
 
+      // The directory route caps limit at 500 and this lookup reads one page only,
+      // so a repository beyond the first 500 entries is not found by URL. Use the
+      // certificate ID in that case.
       const directory = await fetchJson('/bcos/directory?limit=500', fetchImpl);
       const entry = findRepoCertificate(directory, repo.slug);
       if (!entry) {

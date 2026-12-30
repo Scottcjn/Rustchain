@@ -124,20 +124,34 @@ def _parse_bounded_int_arg(name: str, default: int, maximum: int):
     return min(value, maximum), None, None
 
 
+def _badge_generator_dir(base_dir: str = None) -> str:
+    """Return the directory that holds the static badge-generator page.
+
+    Same rule as REPO_ROOT in rustchain_v2_integrated_v2.2.1_rip200.py: in the
+    repository this module lives in ``node/`` and ``web/`` is one level up; on
+    a deployed node the Python files sit flat in one directory and ``web/`` is
+    beside them.
+    """
+    if base_dir is None:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(base_dir) == "node":
+        root = os.path.abspath(os.path.join(base_dir, ".."))
+    else:
+        root = base_dir
+    return os.path.join(root, "web", "bcos")
+
+
+# Static badge-generator UI. The file is served from a fixed directory, never
+# from a caller-supplied path.
+BADGE_GENERATOR_DIR = _badge_generator_dir()
+BADGE_GENERATOR_FILE = "badge-generator.html"
+
+
 # ── BCOS Attestation Length Limits ─────────────────────────────────
 
 # Maximum field lengths to prevent SQLite/DOS via unbounded TEXT fields
 MAX_CERT_ID_LENGTH = 128       # cert_id (UUID-like)
 MAX_REPO_LENGTH = 256          # org/repo name
-
-# Static badge-generator UI. The file is served from a fixed directory, never
-# from a caller-supplied path.
-BADGE_GENERATOR_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "web",
-    "bcos",
-)
-BADGE_GENERATOR_FILE = "badge-generator.html"
 MAX_COMMIT_SHA_LENGTH = 64     # SHA-256 hex (40) → 64 is generous
 MAX_REVIEWER_LENGTH = 128      # reviewer username/identifier
 MAX_COMMITMENT_LENGTH = 256    # BLAKE2b hex commitment

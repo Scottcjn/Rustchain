@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Tests for the static BCOS badge generator and its serving route."""
 
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,7 @@ PAGE = ROOT / "web" / "bcos" / "badge-generator.html"
 
 sys.path.insert(0, str(ROOT / "node"))
 
+import bcos_routes  # noqa: E402
 from bcos_routes import register_bcos_routes  # noqa: E402
 
 
@@ -321,3 +324,40 @@ def test_badge_generator_route_does_not_accept_user_paths(tmp_path):
 
     assert response.status_code == 404
     assert b"def bcos_badge_generator" not in response.data
+
+
+def test_badge_generator_dir_repo_layout():
+    # In the repository the module lives in <repo>/node and web/ is one level up.
+    base = os.path.join(os.sep, "srv", "Rustchain", "node")
+    expected = os.path.join(os.sep, "srv", "Rustchain", "web", "bcos")
+    assert bcos_routes._badge_generator_dir(base) == expected
+    assert Path(bcos_routes.BADGE_GENERATOR_DIR) == ROOT / "web" / "bcos"
+
+
+def test_badge_generator_dir_flat_layout():
+    # On a deployed node the Python files sit flat; web/ is beside them.
+    base = os.path.join(os.sep, "root", "rustchain")
+    expected = os.path.join(os.sep, "root", "rustchain", "web", "bcos")
+    assert bcos_routes._badge_generator_dir(base) == expected
+
+
+def test_badge_generator_route_serves_page_from_flat_layout(tmp_path):
+    """Copy the module into a flat directory (no node/ parent) and serve from there."""
+    flat = tmp_path / "rustchain"
+    (flat / "web" / "bcos").mkdir(parents=True)
+    shutil.copy(ROOT / "node" / "bcos_routes.py", flat / "bcos_routes.py")
+    shutil.copy(PAGE, flat / "web" / "bcos" / "badge-generator.html")
+
+    spec = importlib.util.spec_from_file_location("bcos_routes_flat", flat / "bcos_routes.py")
+    flat_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(flat_module)
+
+    assert Path(flat_module.BADGE_GENERATOR_DIR) == flat / "web" / "bcos"
+
+    app = Flask("flat_layout")
+    flat_module.register_bcos_routes(app, str(tmp_path / "bcos.db"))
+    app.config["TESTING"] = True
+    response = app.test_client().get("/bcos/badge-generator")
+
+    assert response.status_code == 200
+    assert "BCOS Badge Generator" in response.get_data(as_text=True)
