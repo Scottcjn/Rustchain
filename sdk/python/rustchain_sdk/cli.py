@@ -859,7 +859,9 @@ async def _governance_list(limit, offset, node, as_json):
         if as_json:
             click.echo(json.dumps(page, indent=2))
             return
-        proposals = page.get("proposals") or []
+        proposals = page.get("proposals")
+        if not isinstance(proposals, list):
+            raise ValueError("node response has no 'proposals' list")
         click.echo(f"Proposals: showing {len(proposals)} of {page.get('total', len(proposals))}")
         for p in proposals:
             click.echo(f"   #{p.get('id', '?')}  [{p.get('status', 'unknown')}]  {p.get('title', '')}")
@@ -885,8 +887,10 @@ async def _governance_show(proposal_id, node, as_json):
         if as_json:
             click.echo(json.dumps(result, indent=2))
             return
-        p = result.get("proposal") or {}
-        votes = result.get("votes") or []
+        p = result.get("proposal")
+        votes = result.get("votes")
+        if not isinstance(p, dict) or not isinstance(votes, list):
+            raise ValueError("node response has no 'proposal' object or 'votes' list")
         click.echo(f"Proposal #{p.get('id', proposal_id)}: {p.get('title', '')}")
         click.echo(f"   Status:   {p.get('status', 'unknown')} (result: {p.get('result', 'pending')})")
         click.echo(f"   By:       {p.get('proposer_wallet', '?')}")
