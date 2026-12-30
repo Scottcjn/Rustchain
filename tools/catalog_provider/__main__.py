@@ -4,7 +4,7 @@
 Run from the repo root with ``tools`` on ``PYTHONPATH``::
 
     set PYTHONPATH=tools
-    python -m catalog_provider --category review --poll-interval 30 --once
+    python -m catalog_provider --category docs --poll-interval 30 --once
 
 The module also repairs ``sys.path`` so the ``__main__.py`` script runs from the
 repo root as ``python tools/catalog_provider/__main__.py``.
@@ -32,7 +32,6 @@ from catalog_provider.provider import (  # noqa: E402
     DEFAULT_WORK_DIR,
     CatalogProvider,
 )
-from catalog_provider.workers import CodeReviewWorker  # noqa: E402
 
 
 def _default_identity() -> str:
@@ -63,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--node", default=None, help=f"catalog node URL (default $RUSTCHAIN_NODE or {DEFAULT_NODE})")
     parser.add_argument("--identity", default=None, help="Beacon agent key file (default $BEACON_IDENTITY_PATH or ~/.beacon/identity/agent.key)")
     parser.add_argument("--listing-key", default=None, help="only take orders for this listing id")
-    parser.add_argument("--category", default="review", choices=CATEGORIES, help="listing category the worker serves")
+    parser.add_argument("--category", default="docs", choices=CATEGORIES, help="listing category the worker serves (default docs)")
+    parser.add_argument("--deliverable-base-url", default=None, help="https URL where YOU serve <work-dir>/orders; sent to the node with each hash so buyers can fetch the report. The daemon does not publish anything itself.")
     parser.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR), help="directory for deliverables, state.json, status.json (default catalog_provider_work)")
     parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help="minimum seconds between polls (default 30)")
     parser.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT, help="max in-flight orders (default 3)")
@@ -83,7 +83,7 @@ def main(argv: list = None) -> int:
     node = args.node or config.get("node") or os.environ.get("RUSTCHAIN_NODE") or DEFAULT_NODE
     identity = args.identity or config.get("identity") or _default_identity()
     listing_key = args.listing_key or config.get("listing_key")
-    category = args.category or config.get("category") or "review"
+    category = args.category or config.get("category") or "docs"
     work_dir = Path(args.work_dir or config.get("work_dir", str(DEFAULT_WORK_DIR)))
     poll_interval = args.poll_interval if args.poll_interval is not None else config.get("poll_interval", DEFAULT_POLL_INTERVAL)
     max_concurrent = args.max_concurrent if args.max_concurrent is not None else config.get("max_concurrent", DEFAULT_MAX_CONCURRENT)
@@ -111,6 +111,7 @@ def main(argv: list = None) -> int:
         kill_switch=kill_switch,
         transport=transport,
         once=once,
+        deliverable_base_url=args.deliverable_base_url or config.get("deliverable_base_url") or None,
     )
     return provider.run()
 

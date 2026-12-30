@@ -22,12 +22,13 @@ from typing import Any, Callable, Dict, Optional, Set
 
 from catalog_cli import AgentKey, CatalogClient, CatalogError, sha256_file  # noqa: E402
 
-from .workers import CodeReviewWorker, Worker
+from .workers import DocsLintWorker, OrderRejected, Worker
 
 CATEGORIES = ("review", "docs", "testing")
 DEFAULT_POLL_INTERVAL = 30.0
 DEFAULT_MAX_CONCURRENT = 3
 DEFAULT_WORK_DIR = Path("catalog_provider_work")
+DEFAULT_MAX_ATTEMPTS = 3
 
 
 def _iso_now() -> str:
@@ -42,7 +43,7 @@ class CatalogProvider:
         node: Optional[str] = None,
         identity: Optional[str] = None,
         listing_key: Optional[str] = None,
-        category: str = "review",
+        category: str = "docs",
         work_dir: Path = DEFAULT_WORK_DIR,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
@@ -51,6 +52,8 @@ class CatalogProvider:
         once: bool = False,
         worker_factory: Optional[Callable[[str], Worker]] = None,
         log_stream: Any = None,
+        deliverable_base_url: Optional[str] = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ) -> None:
         if category not in CATEGORIES:
             raise ValueError(f"--category must be one of: {', '.join(CATEGORIES)}")
@@ -58,6 +61,12 @@ class CatalogProvider:
             raise ValueError("--poll-interval must be positive")
         if max_concurrent < 1:
             raise ValueError("--max-concurrent must be at least 1")
+        if deliverable_base_url is not None:
+            deliverable_base_url = str(deliverable_base_url).strip().rstrip("/")
+            if not deliverable_base_url.startswith("https://"):
+                raise ValueError("--deliverable-base-url must be an https URL")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
         self.node = node or os.environ.get("RUSTCHAIN_NODE") or "https://rustchain.org"
         self.identity_arg = identity
         self.listing_key = listing_key
@@ -68,7 +77,9 @@ class CatalogProvider:
         self.kill_switch = Path(kill_switch) if kill_switch else None
         self._transport = transport
         self.once = once
-        self.worker_factory = worker_factory or (lambda cat: CodeReviewWorker())
+        self.worker_factory = worker_factory or (lambda cat: DocsLintWorker())
+        self.deliverable_base_url = deliverable_base_url
+        self.max_attempts = int(max_attempts)
         self.log_stream = log_stream or sys.stdout
         self.log_lines: list = []
         self.state_file = self.work_dir / "state.json"
@@ -225,14 +236,25 @@ class CatalogProvider:
             self._log(f"dispatch order {oid}")
             worker = self.worker_factory(order.get("category", self.category))
             deliverable = worker.do(order, self.work_dir)
+        except OrderRejected as exc:
+            # The order cannot be served as written (for example the note is a
+            # local path). Tell the buyer why and stop; retrying cannot help.
+            self._refuse(order, str(exc))
+            return
         except Exception as exc:  # noqa: BLE001 - a failing worker must not kill the loop
-            self._log(f"worker failed for order {oid}: {exc}")
+            rec = self._state.setdefault("orders", {}).setdefault(oid, {})
+            rec["attempts"] = int(rec.get("attempts", 0)) + 1
+            self._log(f"worker failed for order {oid} (attempt {rec['attempts']}/{self.max_attempts}): {exc}")
+            if rec["attempts"] >= self.max_attempts:
+                self._refuse(order, f"could not produce the deliverable after {rec['attempts']} attempts")
+            else:
+                self._save_state()
             return
         finally:
             self._inflight.discard(oid)
         digest = sha256_file(str(deliverable))
         try:
-            self.client.deliver(oid, digest)
+            self.client.deliver(oid, digest, self._deliverable_uri(deliverable))
             self._log(f"delivered order {oid} sha256 {digest}")
         except CatalogError as exc:
             lowered = str(exc).lower()
@@ -250,6 +272,43 @@ class CatalogProvider:
                 "deliverable_path": str(deliverable),
                 "sha256": digest,
                 "delivered_at": now_iso,
+            }
+        )
+        self._save_state()
+        self._write_status()
+
+    def _deliverable_uri(self, deliverable: Path) -> Optional[str]:
+        """Public URL of a deliverable, when the operator publishes ``orders/``.
+
+        The daemon does not publish anything itself. With
+        ``--deliverable-base-url https://host/base`` the operator promises to
+        serve ``<work_dir>/orders`` at that address, and the URL is sent to the
+        node with the hash so the buyer can fetch the file and check it.
+        """
+        if not self.deliverable_base_url:
+            return None
+        try:
+            rel = Path(deliverable).resolve().relative_to((self.work_dir / "orders").resolve())
+        except ValueError:
+            return None
+        return f"{self.deliverable_base_url}/{rel.as_posix()}"
+
+    def _refuse(self, order: Dict[str, Any], reason: str) -> None:
+        """Cancel an order the worker will not serve, with the reason, once."""
+        oid = str(order["id"])
+        reason = " ".join(str(reason).split())[:480]
+        self._log(f"refused order {oid}: {reason}")
+        try:
+            self.client.cancel(oid, f"provider refused: {reason}")
+        except CatalogError as exc:
+            self._log(f"cancel of refused order {oid} failed: {exc}")
+        rec = self._state.setdefault("orders", {}).setdefault(oid, {})
+        rec.update(
+            {
+                "order_id": oid,
+                "listing_id": order.get("listing_id"),
+                "refused_reason": reason,
+                "closed_at": _iso_now(),
             }
         )
         self._save_state()
