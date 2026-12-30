@@ -195,8 +195,10 @@ error is `{"error": "..."}` on stderr (never a traceback).
 | `attest_challenge(miner_public_key)` | Request attestation challenge |
 | `attest_submit(...)` | Submit attestation |
 | `beacon_submit(envelope)` | Submit beacon envelope |
-| `governance_propose(...)` | Submit governance proposal |
-| `governance_vote(...)` | Cast governance vote |
+| `governance_propose(...)` | Submit a signed governance proposal |
+| `governance_vote(...)` | Submit a signed governance vote |
+| `governance_proposals_page(...)` | One page of proposals |
+| `get_governance_proposal(id)` | One proposal with its votes |
 | `GovernanceManager(client, wallet)` | Sign and submit governance votes/proposals with a wallet |
 | `explorer_blocks(limit)` | Recent blocks |
 | `explorer_transactions(address, limit)` | Transactions |
@@ -233,23 +235,40 @@ from rustchain_sdk import GovernanceManager
 
 governance = GovernanceManager(client, wallet)
 
-# Dry-run/audit the exact signed payload.
-payload = governance.sign_vote(proposal_id=42, vote="abstain")
+# Read (no wallet needed: GovernanceManager(client) also works).
+page = await governance.list_proposals(limit=20)
+detail = await governance.get_proposal(1)
 
-# Submit a signed vote through RustChainClient.governance_vote().
-result = await governance.vote(proposal_id=42, vote="yes")
+# Build the exact signed request without sending it.
+body = governance.sign_vote(proposal_id=1, vote="yes")
 
-# Submit proposals using the wallet address as proposer.
-proposal = await governance.propose(
-    proposal_type="param_change",
-    description="Lower testnet quorum",
-    payload={"key": "quorum", "value": 0.4},
-)
+# Sign and submit.
+proposal = await governance.propose("Title", "What this proposal changes and why")
+result = await governance.vote(proposal_id=proposal["id"], vote="yes")
+print(result["vote_weight"])
 ```
 
-Vote signatures are generated over canonical JSON with the domain
-`rustchain.governance.vote.v1`, so governance signatures are not reusable as
-transfer or attestation signatures.
+These call the node's `/governance/propose`, `/governance/proposals`,
+`/governance/proposal/<id>` and `/governance/vote` routes. Requests are signed
+with the wallet's Ed25519 key over canonical JSON (sorted keys, compact
+separators); each uses a fresh single-use nonce. Votes are `yes` or `no`.
+
+The node applies the rules: a proposer needs a balance above the node's
+minimum, a voter needs a recent miner attestation and a balance, and the node
+sets each vote's weight. A rejected request raises `GovernanceError` with the
+node's error code (for example `inactive_miner` or `already_voted`).
+
+From the command line:
+
+```
+rustchain governance list
+rustchain governance show 1
+rustchain governance propose "Title" "Description" --seed "..."
+rustchain governance vote 1 yes --seed "..."
+```
+
+`--sign-only` prints the signed request instead of sending it. The seed can be
+given in `RUSTCHAIN_SEED_PHRASE` instead of `--seed`.
 
 ## Exceptions
 

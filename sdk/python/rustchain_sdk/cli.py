@@ -22,17 +22,7 @@ import click
 
 from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
-from .governance import (
-    ANTIQUITY_WEIGHTS,
-    GovernanceManager,
-    LIFECYCLE_DAYS,
-    MIN_STAKE_MICRO_RTC,
-    PROPOSAL_TYPES,
-    VALID_VOTES,
-    VOTE_TO_SERVER,
-)
-from .amounts import micro_rtc_to_str, to_micro_rtc
-from .exceptions import ValidationError, WalletError
+from .governance import GovernanceManager, describe_error
 from . import __version__
 from .exceptions import RustChainError, TransferResultUnknownError
 from .vanity import (
@@ -780,237 +770,167 @@ def vanity_mine(agent_name: str, prefix: str, limit: int, out_path: Optional[str
         click.echo(f"Wallet file:    {out_path}  (unencrypted seed phrase; keep it secret)")
 
 
-# Allow running as `python -m rustchain_sdk.cli`
-if __name__ == "__main__":
-    main()
+# ─────────────────────────────────────────────────────────────────
+# Governance Commands
+# ─────────────────────────────────────────────────────────────────
+
+_GOV_SEED_HELP = (
+    "Seed phrase of the signing wallet (space-separated words). "
+    "Can also be set in RUSTCHAIN_SEED_PHRASE to keep it out of shell history."
+)
+_GOV_SIGN_ONLY_HELP = (
+    "Print the signed request as JSON and do not send it. "
+    "The JSON can be pasted into the node's /governance/ui page."
+)
 
 
-# ─────────────────────────────────────────────────────────────────
-# Governance Commands (bounty #50)
-# ─────────────────────────────────────────────────────────────────
+def _governance_error(exc, as_json: bool) -> None:
+    """Report a governance failure with the node's error code and exit 1."""
+    message = describe_error(exc)
+    if as_json:
+        details = getattr(exc, "details", None) or {}
+        click.echo(json.dumps({"ok": False, "error": message, **details}), err=True)
+    else:
+        click.echo(f"❌  Error: {message}", err=True)
+    sys.exit(1)
+
+
+def _governance_wallet(seed_phrase: str) -> RustChainWallet:
+    return RustChainWallet.from_seed_phrase(seed_phrase.split())
 
 
 @main.group(name="governance")
 def governance_group():
-    """On-chain governance: propose, list, vote, show (bounty #50)."""
+    """Governance proposals and votes (node routes under /governance/).
+
+    Proposing needs a wallet balance above the node's minimum. Voting needs
+    a wallet with a recent miner attestation and a balance. The node decides
+    both, and sets the weight of each vote.
+    """
     pass
 
 
 @governance_group.command(name="propose")
 @click.argument("title")
-@click.argument("body")
-@click.argument("category")
-@click.option(
-    "--stake",
-    "stake_rtc",
-    type=str,
-    required=True,
-    help="Proposal stake in RTC. Must be at least 10 RTC (10_000_000 micro-RTC).",
-)
-@click.option("--param-key", "param_key", default=None, help="Parameter key (for parameter_change).")
-@click.option("--param-value", "param_value", default=None, help="Parameter value (optional).")
-@click.option(
-    "--seed",
-    "seed_phrase",
-    required=True,
-    help="Seed phrase of the proposer wallet (space-separated words).",
-)
-@click.option("--address", "address", default=None, help="Proposer address (defaults to the seed-derived wallet).")
+@click.argument("description")
+@click.option("--seed", "seed_phrase", required=True, envvar="RUSTCHAIN_SEED_PHRASE", help=_GOV_SEED_HELP)
+@click.option("--sign-only", is_flag=True, help=_GOV_SIGN_ONLY_HELP)
 @click.option("--node", default=DEFAULT_NODE_URL, help="RustChain node URL.")
-@click.option("--admin-key", "admin_key", default=None, help="Optional X-Admin-Key header value.")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
-def governance_propose(
-    title, body, category, stake_rtc, param_key, param_value, seed_phrase, address, node, admin_key, as_json
-):
-    """Create a governance proposal (stake >= 10 RTC enforced client-side)."""
-    asyncio.run(_governance_propose(title, body, category, stake_rtc, param_key, param_value,
-                                    seed_phrase, address, node, admin_key, as_json))
+def governance_propose(title, description, seed_phrase, sign_only, node, as_json):
+    """Create a governance proposal signed by the wallet."""
+    asyncio.run(_governance_propose(title, description, seed_phrase, sign_only, node, as_json))
 
 
-async def _governance_propose(title, body, category, stake_rtc, param_key, param_value,
-                              seed_phrase, address, node, admin_key, as_json):
+async def _governance_propose(title, description, seed_phrase, sign_only, node, as_json):
     try:
-        micro_stake = to_micro_rtc(stake_rtc, "stake")
-        if micro_stake < MIN_STAKE_MICRO_RTC:
-            raise ValidationError(
-                f"proposal stake must be at least 10 RTC "
-                f"({MIN_STAKE_MICRO_RTC:_} micro-RTC), got {micro_stake:_} micro-RTC"
-            )
-        words = seed_phrase.split()
-        if len(words) not in (12, 24):
-            raise ValueError("Seed phrase must be 12 or 24 words")
-        try:
-            wallet = RustChainWallet.from_seed_phrase(words)
-        except ValueError as e:
-            click.echo(f"❌  Error: Seed phrase: {e}", err=True)
-            sys.exit(1)
-        if address and wallet.address != address:
-            click.echo(
-                f"❌  Error: Address mismatch: seed phrase produces {wallet.address}, "
-                f"but expected {address}",
-                err=True,
-            )
-            sys.exit(1)
-
+        wallet = _governance_wallet(seed_phrase)
         async with RustChainClient(base_url=node) as client:
             manager = GovernanceManager(client, wallet)
-            result = await manager.propose(
-                stake_rtc, title, body, category,
-                parameter_key=param_key, parameter_value=param_value, admin_key=admin_key,
-            )
-            if as_json:
-                click.echo(json.dumps(result, indent=2))
-            else:
-                pid = result.get("proposal_id", "unknown")
-                click.echo(f"✅  Proposal #{pid} submitted: {title}")
-                click.echo(f"   Stake:    {micro_rtc_to_str(micro_stake)} RTC (>= 10 RTC enforced)")
-                click.echo(f"   Status:   {result.get('status', 'active')}")
-                click.echo(f"   Expires:  {result.get('expires_at', 'unknown')}")
-    except RustChainError as e:
+            if sign_only:
+                click.echo(json.dumps(manager.sign_proposal(title, description), indent=2))
+                return
+            proposal = await manager.propose(title, description)
         if as_json:
-            click.echo(json.dumps({"status": "error", "error": str(e)}), err=True)
+            click.echo(json.dumps(proposal, indent=2))
         else:
-            click.echo(f"❌  Error: {e}", err=True)
-        sys.exit(1)
+            click.echo(f"✅  Proposal #{proposal.get('id', '?')} created: {proposal.get('title', title)}")
+            click.echo(f"   Wallet:   {proposal.get('wallet', wallet.address)}")
+            click.echo(f"   Status:   {proposal.get('status', 'unknown')}")
+            click.echo(f"   Ends at:  {proposal.get('ends_at', 'unknown')} (unix time)")
+    except (RustChainError, ValueError) as e:
+        _governance_error(e, as_json)
 
 
 @governance_group.command(name="list")
-@click.option("--status", "status", default=None, help="Filter: active, passed, failed, expired, vetoed.")
+@click.option("--limit", type=click.IntRange(min=1), default=None, help="Proposals per page (node default 50, max 200).")
+@click.option("--offset", type=click.IntRange(min=0), default=None, help="Number of proposals to skip.")
 @click.option("--node", default=DEFAULT_NODE_URL, help="RustChain node URL.")
-@click.option("--admin-key", "admin_key", default=None, help="Optional X-Admin-Key header value.")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
-def governance_list(status, node, admin_key, as_json):
-    """List governance proposals."""
-    asyncio.run(_governance_list(status, node, admin_key, as_json))
+def governance_list(limit, offset, node, as_json):
+    """List governance proposals, newest first."""
+    asyncio.run(_governance_list(limit, offset, node, as_json))
 
 
-async def _governance_list(status, node, admin_key, as_json):
+async def _governance_list(limit, offset, node, as_json):
     try:
         async with RustChainClient(base_url=node) as client:
-            manager = GovernanceManager(client, _no_wallet())
-            result = await manager.list_proposals(status=status, admin_key=admin_key)
-            proposals = result.get("proposals", []) if isinstance(result, dict) else []
-            if as_json:
-                click.echo(json.dumps(result, indent=2))
-            else:
-                click.echo(f"Proposals ({result.get('count', len(proposals))}):")
-                for p in proposals:
-                    pid = p.get("id", "?")
-                    click.echo(f"   #{pid}  {p.get('title', '')}  [{p.get('status', 'unknown')}]")
-                    click.echo(f"       {p.get('description', '')[:120]}")
-                    click.echo(f"       by {p.get('proposed_by', p.get('proposer_wallet', '?'))} "
-                               f"• votes_for={p.get('votes_for', 0)} votes_against={p.get('votes_against', 0)} "
-                               f"votes_abstain={p.get('votes_abstain', 0)}")
-    except RustChainError as e:
+            page = await GovernanceManager(client).list_proposals(limit=limit, offset=offset)
         if as_json:
-            click.echo(json.dumps({"status": "error", "error": str(e)}), err=True)
-        else:
-            click.echo(f"❌  Error: {e}", err=True)
-        sys.exit(1)
-
-
-@governance_group.command(name="vote")
-@click.argument("proposal_id", type=int)
-@click.argument("support")
-@click.option("--seed", "seed_phrase", required=True, help="Seed phrase of the voting wallet.")
-@click.option("--address", "address", default=None, help="Voter address (defaults to the seed-derived wallet).")
-@click.option("--node", default=DEFAULT_NODE_URL, help="RustChain node URL.")
-@click.option("--admin-key", "admin_key", default=None, help="Optional X-Admin-Key header value.")
-@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
-def governance_vote(proposal_id, support, seed_phrase, address, node, admin_key, as_json):
-    """Cast a signed vote (yes/no/abstain) on a proposal."""
-    asyncio.run(_governance_vote(proposal_id, support, seed_phrase, address, node, admin_key, as_json))
-
-
-async def _governance_vote(proposal_id, support, seed_phrase, address, node, admin_key, as_json):
-    try:
-        vote_value = support.strip().lower() if isinstance(support, str) else ""
-        if vote_value not in VALID_VOTES:
-            choices = ", ".join(sorted(VALID_VOTES))
-            raise ValidationError(f"vote must be one of: {choices}")
-        words = seed_phrase.split()
-        if len(words) not in (12, 24):
-            raise ValueError("Seed phrase must be 12 or 24 words")
-        try:
-            wallet = RustChainWallet.from_seed_phrase(words)
-        except ValueError as e:
-            click.echo(f"❌  Error: Seed phrase: {e}", err=True)
-            sys.exit(1)
-        if address and wallet.address != address:
-            click.echo(
-                f"❌  Error: Address mismatch: seed phrase produces {wallet.address}, "
-                f"but expected {address}",
-                err=True,
-            )
-            sys.exit(1)
-
-        async with RustChainClient(base_url=node) as client:
-            manager = GovernanceManager(client, wallet)
-            result = await manager.vote(proposal_id, vote_value, admin_key=admin_key)
-            if as_json:
-                click.echo(json.dumps(result, indent=2))
-            else:
-                click.echo(f"✅  Vote cast on proposal #{proposal_id}: {VOTE_TO_SERVER.get(vote_value, vote_value)}")
-                click.echo(f"   Weight: {result.get('weight', 'unknown')} (antiquity-weighted, 1 RTC = 1 vote)")
-    except RustChainError as e:
-        if as_json:
-            click.echo(json.dumps({"status": "error", "error": str(e)}), err=True)
-        else:
-            click.echo(f"❌  Error: {e}", err=True)
-        sys.exit(1)
+            click.echo(json.dumps(page, indent=2))
+            return
+        proposals = page.get("proposals") or []
+        click.echo(f"Proposals: showing {len(proposals)} of {page.get('total', len(proposals))}")
+        for p in proposals:
+            click.echo(f"   #{p.get('id', '?')}  [{p.get('status', 'unknown')}]  {p.get('title', '')}")
+            click.echo(f"       by {p.get('proposer_wallet', '?')}  "
+                       f"yes={p.get('yes_weight', 0)} no={p.get('no_weight', 0)}")
+    except (RustChainError, ValueError) as e:
+        _governance_error(e, as_json)
 
 
 @governance_group.command(name="show")
-@click.argument("proposal_id", type=int)
+@click.argument("proposal_id", type=click.IntRange(min=1))
 @click.option("--node", default=DEFAULT_NODE_URL, help="RustChain node URL.")
-@click.option("--admin-key", "admin_key", default=None, help="Optional X-Admin-Key header value.")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
-def governance_show(proposal_id, node, admin_key, as_json):
-    """Show proposal details and the antiquity-weighted vote tally."""
-    asyncio.run(_governance_show(proposal_id, node, admin_key, as_json))
+def governance_show(proposal_id, node, as_json):
+    """Show one proposal with its tally and votes."""
+    asyncio.run(_governance_show(proposal_id, node, as_json))
 
 
-async def _governance_show(proposal_id, node, admin_key, as_json):
+async def _governance_show(proposal_id, node, as_json):
     try:
         async with RustChainClient(base_url=node) as client:
-            # ``show`` only reads public proposal data; no wallet signing needed.
-            manager = GovernanceManager(client, _no_wallet())
-            result = await manager.get_proposal(proposal_id, admin_key=admin_key)
-            if as_json:
-                click.echo(json.dumps(result, indent=2))
-            else:
-                votes = result.get("votes", [])
-                click.echo(f"Proposal #{result.get('id', proposal_id)}: {result.get('title', '')}")
-                click.echo(f"   Status: {result.get('status', 'unknown')}  "
-                           f"by {result.get('proposed_by', result.get('proposer_wallet', '?'))}")
-                click.echo(f"   Tally: votes_for={result.get('votes_for', 0)} "
-                           f"votes_against={result.get('votes_against', 0)} "
-                           f"votes_abstain={result.get('votes_abstain', 0)} "
-                           f"(1 RTC = 1 vote, antiquity-weighted)")
-                for v in votes:
-                    click.echo(f"   vote: {v.get('vote')}  weight={v.get('weight')}  "
-                               f"miner={v.get('miner_id', v.get('voter', '?'))}")
-    except RustChainError as e:
+            result = await GovernanceManager(client).get_proposal(proposal_id)
         if as_json:
-            click.echo(json.dumps({"status": "error", "error": str(e)}), err=True)
+            click.echo(json.dumps(result, indent=2))
+            return
+        p = result.get("proposal") or {}
+        votes = result.get("votes") or []
+        click.echo(f"Proposal #{p.get('id', proposal_id)}: {p.get('title', '')}")
+        click.echo(f"   Status:   {p.get('status', 'unknown')} (result: {p.get('result', 'pending')})")
+        click.echo(f"   By:       {p.get('proposer_wallet', '?')}")
+        click.echo(f"   Ends at:  {p.get('ends_at', 'unknown')} (unix time)")
+        click.echo(f"   Tally:    yes={p.get('yes_weight', 0)} no={p.get('no_weight', 0)}")
+        click.echo(f"   {p.get('description', '')}")
+        click.echo(f"   Votes: showing {len(votes)} of {result.get('votes_total', len(votes))}")
+        for v in votes:
+            click.echo(f"      {v.get('vote')}  weight={v.get('weight')}  {v.get('voter_wallet', '?')}")
+    except (RustChainError, ValueError) as e:
+        _governance_error(e, as_json)
+
+
+@governance_group.command(name="vote")
+@click.argument("proposal_id", type=click.IntRange(min=1))
+@click.argument("choice", type=click.Choice(["yes", "no"], case_sensitive=False))
+@click.option("--seed", "seed_phrase", required=True, envvar="RUSTCHAIN_SEED_PHRASE", help=_GOV_SEED_HELP)
+@click.option("--sign-only", is_flag=True, help=_GOV_SIGN_ONLY_HELP)
+@click.option("--node", default=DEFAULT_NODE_URL, help="RustChain node URL.")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def governance_vote(proposal_id, choice, seed_phrase, sign_only, node, as_json):
+    """Vote yes or no on a proposal, signed by the wallet."""
+    asyncio.run(_governance_vote(proposal_id, choice, seed_phrase, sign_only, node, as_json))
+
+
+async def _governance_vote(proposal_id, choice, seed_phrase, sign_only, node, as_json):
+    try:
+        wallet = _governance_wallet(seed_phrase)
+        async with RustChainClient(base_url=node) as client:
+            manager = GovernanceManager(client, wallet)
+            if sign_only:
+                click.echo(json.dumps(manager.sign_vote(proposal_id, choice), indent=2))
+                return
+            result = await manager.vote(proposal_id, choice)
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
         else:
-            click.echo(f"❌  Error: {e}", err=True)
-        sys.exit(1)
+            click.echo(f"✅  Voted {result.get('vote', choice)} on proposal #{proposal_id}")
+            click.echo(f"   Weight applied by the node: {result.get('vote_weight', 'unknown')}")
+            click.echo(f"   Tally:    yes={result.get('yes_weight', 0)} no={result.get('no_weight', 0)}")
+    except (RustChainError, ValueError) as e:
+        _governance_error(e, as_json)
 
 
-def _no_wallet():
-    """Placeholder wallet for read-only governance commands (list/show).
-
-    Read-only commands never sign, but GovernanceManager requires an object
-    with an ``address`` attribute and a ``sign`` callable; this stand-in keeps
-    the constructor contract satisfied without a seed phrase.
-    """
-
-    class NoWallet:
-        address = "no-wallet"
-
-        @staticmethod
-        def sign(message):
-            raise WalletError("no wallet: read-only governance commands do not sign")
-
-    return NoWallet()
+# Allow running as `python -m rustchain_sdk.cli`
+if __name__ == "__main__":
+    main()

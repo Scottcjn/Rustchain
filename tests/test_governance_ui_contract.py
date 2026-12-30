@@ -3,66 +3,50 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_INDEX = ROOT / "web" / "governance_ui" / "index.html"
+NODE = ROOT / "node" / "rustchain_v2_integrated_v2.2.1_rip200.py"
 
 
 class GovernanceUiContractTest(unittest.TestCase):
-    def test_governance_ui_folder_uses_backend_api_contract(self):
-        html = UI_INDEX.read_text(encoding="utf-8")
+    """web/governance.html is served by the node at /governance/ui, so it must
+    call the routes that node serves and send the fields those handlers read."""
 
-        self.assertIn("api('/api/governance/propose'", html)
-        self.assertIn("api('/api/governance/vote'", html)
-        self.assertIn("api('/api/governance/proposals'", html)
-        self.assertIn("api('/api/governance/proposal/'", html)
-        self.assertNotIn("api('/governance/'", html)
+    def setUp(self):
+        self.html = (ROOT / "web" / "governance.html").read_text(encoding="utf-8")
+        self.node = NODE.read_text(encoding="utf-8")
 
-        self.assertIn("miner_id", html)
-        self.assertIn("proposal_type", html)
-        self.assertIn("timestamp:", html)
-        self.assertIn("signature", html)
+    def test_page_calls_routes_the_node_registers(self):
+        for route in ("/governance/propose", "/governance/vote", "/governance/proposals"):
+            self.assertIn(f"@app.route('{route}'", self.node)
+            self.assertIn(f"api('{route}'", self.html)
+        # /api/governance/* comes from a blueprint the node does not register.
+        self.assertNotIn("/api/governance/", self.html)
+        self.assertNotIn("register_blueprint(create_governance_blueprint", self.node)
 
-        self.assertIn('<option value="for">for</option>', html)
-        self.assertIn('<option value="against">against</option>', html)
-        self.assertIn('<option value="abstain">abstain</option>', html)
-        self.assertNotIn('<option value="yes">yes</option>', html)
-        self.assertNotIn('<option value="no">no</option>', html)
+    def test_page_sends_the_fields_the_handlers_read(self):
+        self.assertIn(
+            "const PROPOSE_FIELDS = ['wallet', 'title', 'description', 'nonce', 'signature', 'public_key'];",
+            self.html,
+        )
+        self.assertIn(
+            "const VOTE_FIELDS = ['proposal_id', 'wallet', 'vote', 'nonce', 'signature', 'public_key'];",
+            self.html,
+        )
+        for field in ("wallet", "title", "description", "nonce", "proposal_id", "vote"):
+            self.assertIn(f"data.get('{field}'", self.node)
+        for stale in ("miner_id", "proposal_type", "timestamp", "abstain"):
+            self.assertNotIn(stale, self.html)
 
-        # Bounty #50: the tally exposes the antiquity weight field.
-        self.assertIn("p.votes_for", html)
-        self.assertIn("p.votes_against", html)
-        self.assertIn("p.votes_abstain", html)
-        self.assertIn("v.weight", html)
+    def test_page_reads_the_list_fields_the_node_returns(self):
+        for field in ("proposer_wallet", "description_preview", "yes_weight", "no_weight"):
+            self.assertIn(f'"{field}"', self.node)
+            self.assertIn(f"p.{field}", self.html)
 
-        # Bounty #50: 10 RTC stake floor and 7-day lifecycle are documented.
-        self.assertIn("10 RTC", html)
-        self.assertIn("7 days", html)
-        # G4 = 2.5x, G5 = 3.0x antiquity weights are documented on the page.
-        self.assertIn("2.5x", html)
-        self.assertIn("3.0x", html)
-
-    def test_governance_page_uses_backend_api_contract(self):
-        html = (ROOT / "web" / "governance.html").read_text(encoding="utf-8")
-
-        self.assertIn("api('/api/governance/propose'", html)
-        self.assertIn("api('/api/governance/vote'", html)
-        self.assertIn("api('/api/governance/proposals'", html)
-        self.assertNotIn("api('/governance/", html)
-
-        self.assertIn("miner_id:", html)
-        self.assertIn("proposal_type:", html)
-        self.assertIn("timestamp,", html)
-        self.assertIn("signature:", html)
-
-        self.assertIn('<option value="for">for</option>', html)
-        self.assertIn('<option value="against">against</option>', html)
-        self.assertIn('<option value="abstain">abstain</option>', html)
-        self.assertNotIn('<option value="yes">yes</option>', html)
-        self.assertNotIn('<option value="no">no</option>', html)
-
-        self.assertIn("p.proposed_by", html)
-        self.assertIn("p.votes_for", html)
-        self.assertIn("p.votes_against", html)
-        self.assertIn("p.votes_abstain", html)
+    def test_page_asks_for_no_secret(self):
+        lowered = self.html.lower()
+        for word in ("admin", "x-admin-key", "private key hex", 'type="password"'):
+            self.assertNotIn(word, lowered)
+        # The seed phrase is mentioned only to say the page never asks for it.
+        self.assertNotIn('id="seed', lowered)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,0 @@
-# Ruff configuration for the bounty-50 working tree.
-# The bounty verification command passes ``web/governance*`` explicitly; force
-# the exclude patterns so static HTML/CSS/JS assets are never parsed as Python.
-force-exclude = true
-extend-exclude = ["*.html", "*.css", "*.js", "*.json", "*.md", "*.txt"]
-
-[lint]
-select = ["E9", "F63", "F7", "F82"]

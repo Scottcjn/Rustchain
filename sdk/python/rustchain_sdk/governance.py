@@ -1,446 +1,260 @@
 """
-High-level governance helpers for RustChain.
+Governance helpers for RustChain.
 
-The low-level client exposes governance endpoints, while RustChainWallet owns
-the signing key. GovernanceManager ties the two together without requiring
-callers to hand-build or remember the canonical vote payload.
+These match the routes the node serves in
+``node/rustchain_v2_integrated_v2.2.1_rip200.py``:
 
-Bounty #50 client-side contract (``node/governance.py`` server routes, all
-mounted under ``/api/governance``):
+    POST /governance/propose          wallet, title, description, nonce,
+                                      signature, public_key
+    GET  /governance/proposals        ?limit=&offset=
+    GET  /governance/proposal/<id>    ?votes_limit=&votes_offset=
+    POST /governance/vote             proposal_id, wallet, vote (yes/no),
+                                      nonce, signature, public_key
 
-  POST /api/governance/propose      -- create proposal (signed:
-                                      ``propose:{miner_id}:{timestamp}``)
-  GET  /api/governance/proposals    -- list proposals (+ optional status filter)
-  GET  /api/governance/proposal/<n> -- proposal detail + vote tally (weights)
-  POST /api/governance/vote         -- cast vote (signed:
-                                      ``vote:{miner_id}:{timestamp}``)
-  GET  /api/governance/results/<n>  -- final results
+The node checks that ``wallet`` is the address of ``public_key`` and verifies
+an Ed25519 signature over canonical JSON (sorted keys, compact separators) of
+the fields shown in :func:`propose_message` and :func:`vote_message`.
 
-Money is always integer micro-RTC (``amounts.to_micro_rtc``), never float.
-The 10 RTC proposal stake is enforced client-side (MIN_STAKE_MICRO_RTC) so a
-wallet that cannot pay the fee never signs or contacts the node.
-
-Voting: 1 RTC = 1 vote, but only for attested (active) miners -- the node
-rejects unattested miner ids with HTTP 403. The server multiplies each vote by
-the miner's hardware antiquity weight (G4 = 2.5x, G5 = 3.0x, ...); the client
-carries the same map as ANTIQUITY_WEIGHTS for display and local estimates.
-The authoritative weight is the node's ``miners.antiquity_multiplier`` and is
-returned in every vote response (``weight``) and tally (``votes_for`` etc. are
-antiquity-weighted sums).
-
-Lifecycle: Draft -> Active (7 days) -> Passed/Failed. The node stores a
-proposal as ``active`` for VOTING_WINDOW_SECONDS (7 * 86400); the client keeps
-LIFECYCLE_DAYS = 7 as the documented constant.
+Rules such as the minimum balance to propose, the "active miner" requirement
+to vote and the vote weight are applied by the node. This module does not
+repeat them; it reports what the node answers.
 """
 
+import hashlib
 import json
+import secrets
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from .amounts import MICRO_RTC_PER_RTC, to_micro_rtc
-from .exceptions import GovernanceError, ValidationError
+from .exceptions import APIError, GovernanceError, RustChainError, ValidationError
 
-#: Proposal stake floor, in integer micro-RTC (10 RTC). Never a float.
-MIN_STAKE_MICRO_RTC = 10_000_000
-#: Documented voting-window length in days (Draft -> Active -> Passed/Failed).
-LIFECYCLE_DAYS = 7
-#: Seconds an proposal stays active. Server-side VOTING_WINDOW_SECONDS.
-LIFECYCLE_SECONDS = LIFECYCLE_DAYS * 86400
+VALID_VOTES = frozenset({"yes", "no"})
+# Mirrors GOVERNANCE_DESCRIPTION_MAX_LEN on the node; checked here only to
+# fail before signing. The node remains the authority.
+DESCRIPTION_MAX_LEN = 4000
 
-#: Documented hardware antiquity vote-weight map (1 RTC = 1 vote, weighted by
-#: antiquity multiplier). Keys are lower-case architecture labels. G4 = 2.5x,
-#: G5 = 3.0x, matching the chain's PoA reward tiers. The node is the source of
-#: truth (miners.antiquity_multiplier); this map is for client display and
-#: pre-vote estimates.
-ANTIQUITY_WEIGHTS: Dict[str, float] = {
-    # PowerPC / classic Mac
-    "g4": 2.5,
-    "g5": 3.0,
-    "g3": 1.8,
-    "powerpc": 2.5,
-    "powerpc g4": 2.5,
-    "powerpc g5": 3.0,
-    # 68K Mac and other pre-2006 classics
-    "68k": 2.5,
-    "m68k": 2.5,
-    "68000": 2.5,
-    "68030": 2.5,
-    "6502": 2.5,
-    # SPARC / MIPS / PA-RISC / Alpha / zSeries
-    "sparc": 2.5,
-    "ultrasparc": 2.5,
-    "mips": 2.5,
-    "mips_r5000": 2.5,
-    "n64_mips": 2.5,
-    "parisc": 2.5,
-    "alpha": 2.5,
-    "alpha_21164": 2.5,
-    "s390": 2.5,
-    "zseries": 2.5,
-    # Vintage x86
-    "486": 2.5,
-    "i486": 2.5,
-    "pentium": 2.5,
-    "pentium4": 2.5,
-    "pentium_m": 2.5,
-    "athlon64": 2.5,
-    "opteron": 2.5,
-    "cyrix_6x86": 2.5,
-    "xscale": 2.5,
-    "arm9": 2.5,
-    # Modern hardware settles at the neutral rate.
-    "modern": 1.0,
-    "x86": 1.0,
-    "x86_64": 1.0,
-    "amd64": 1.0,
-    "arm64": 1.0,
-    "aarch64": 1.0,
-    "default": 1.0,
+# What each node error code means, for messages shown to people.
+ERROR_HINTS = {
+    "wallet_does_not_match_public_key": "the wallet address is not the address of the signing key",
+    "invalid_signature": "the node rejected the signature",
+    "invalid_public_key": "the public key is not valid hex",
+    "insufficient_balance_to_propose": "the wallet balance is not above the minimum needed to propose",
+    "nonce_already_used": "this nonce was already used by this wallet; sign again with a new one",
+    "description_too_long": "the description is longer than the node allows",
+    "proposal_not_found": "no proposal has that id",
+    "proposal_not_active": "voting on this proposal has closed",
+    "already_voted": "this wallet has already voted on this proposal",
+    "inactive_miner": "only wallets with a recent miner attestation can vote",
+    "no_balance": "the wallet has no balance, so its vote has no weight",
 }
 
-#: Client-side proposal categories (server PROPOSAL_TYPES).
-PROPOSAL_TYPES = ("parameter_change", "feature_activation", "emergency")
 
-#: Vote choices accepted by the client (yes/no/abstain are aliases for the
-#: server's for/against/abstain).
-VALID_VOTES = frozenset({"yes", "no", "abstain", "for", "against"})
+def new_nonce() -> str:
+    """A fresh single-use nonce. The node stores nonces as strings."""
+    return f"{int(time.time() * 1000)}-{secrets.token_hex(8)}"
 
-#: Map the friendly client choices onto the server's wire values.
-VOTE_TO_SERVER = {"yes": "for", "no": "against", "abstain": "abstain",
-                  "for": "for", "against": "against"}
 
-VOTE_DOMAIN = "rustchain.governance.vote.v1"
-PROPOSE_DOMAIN = "rustchain.governance.propose.v1"
+def _canonical(payload: Dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _clean_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{name} must be a non-empty string")
+    # The node strips these fields before it rebuilds the signed message.
+    return value.strip()
+
+
+def _clean_nonce(nonce: Any) -> str:
+    if nonce is None:
+        return new_nonce()
+    if isinstance(nonce, bool) or not isinstance(nonce, (str, int)):
+        raise ValidationError("nonce must be a string or an integer")
+    text = str(nonce).strip()
+    if not text:
+        raise ValidationError("nonce must not be empty")
+    return text
+
+
+def _clean_proposal_id(proposal_id: Any) -> int:
+    if isinstance(proposal_id, bool) or not isinstance(proposal_id, int) or proposal_id <= 0:
+        raise ValidationError("proposal_id must be a positive integer")
+    return proposal_id
+
+
+def _clean_vote(vote: Any) -> str:
+    value = vote.strip().lower() if isinstance(vote, str) else ""
+    if value not in VALID_VOTES:
+        raise ValidationError("vote must be 'yes' or 'no'")
+    return value
+
+
+def propose_message(wallet: str, title: str, description: str, nonce: str) -> bytes:
+    """Bytes the node verifies for ``POST /governance/propose``."""
+    return _canonical({
+        "description": description,
+        "nonce": nonce,
+        "title": title,
+        "wallet": wallet,
+    })
+
+
+def vote_message(wallet: str, proposal_id: int, vote: str, nonce: str) -> bytes:
+    """Bytes the node verifies for ``POST /governance/vote``."""
+    return _canonical({
+        "proposal_id": proposal_id,
+        "wallet": wallet,
+        "vote": vote,
+        "nonce": nonce,
+    })
+
+
+def describe_error(exc: BaseException) -> str:
+    """A one-line explanation of a governance failure, using the node's code."""
+    if isinstance(exc, APIError):
+        body = exc.response_body or {}
+        code = body.get("error")
+        if isinstance(code, str) and code in ERROR_HINTS:
+            text = f"{code}: {ERROR_HINTS[code]}"
+            if code == "insufficient_balance_to_propose" and "required_gt_rtc" in body:
+                text += f" (need more than {body['required_gt_rtc']} RTC, have {body.get('balance_rtc')})"
+            if code == "inactive_miner" and body.get("reason"):
+                text += f" ({body['reason']})"
+            if code == "proposal_not_active" and body.get("status"):
+                text += f" (status: {body['status']})"
+            return text
+    return str(exc)
 
 
 class GovernanceManager:
-    """Sign and submit governance actions with a RustChain wallet."""
+    """Sign and submit governance actions with a RustChain wallet.
 
-    def __init__(self, client: Any, wallet: Any):
+    ``wallet`` may be omitted for read-only use (``list_proposals`` and
+    ``get_proposal``).
+    """
+
+    VALID_VOTES = VALID_VOTES
+
+    def __init__(self, client: Any, wallet: Any = None):
         if client is None:
             raise ValidationError("client is required")
-        if wallet is None:
-            raise ValidationError("wallet is required")
-        if not getattr(wallet, "address", None):
-            raise ValidationError("wallet.address is required")
-        if not callable(getattr(wallet, "sign", None)):
-            raise ValidationError("wallet.sign(message) is required")
-
+        if wallet is not None:
+            if not getattr(wallet, "address", None):
+                raise ValidationError("wallet.address is required")
+            if not callable(getattr(wallet, "sign", None)):
+                raise ValidationError("wallet.sign(message) is required")
+            if not getattr(wallet, "public_key_hex", None):
+                raise ValidationError("wallet.public_key_hex is required")
+            try:
+                derived = "RTC" + hashlib.sha256(bytes.fromhex(wallet.public_key_hex)).hexdigest()[:40]
+            except ValueError as exc:
+                raise ValidationError("wallet.public_key_hex is not valid hex") from exc
+            if derived != wallet.address:
+                # The node would answer wallet_does_not_match_public_key.
+                raise ValidationError(
+                    "wallet.address is not the address of wallet.public_key_hex; "
+                    "governance requests must be signed by the wallet's own key"
+                )
         self.client = client
         self.wallet = wallet
 
-    # ------------------------------------------------------------------
-    # Canonical signed messages (server contract: f"{action}:{id}:{ts}")
-    # ------------------------------------------------------------------
+    def _require_wallet(self) -> Any:
+        if self.wallet is None:
+            raise ValidationError("a wallet is required to sign governance requests")
+        return self.wallet
 
-    @classmethod
-    def action_message(cls, action: str, miner_id: str, timestamp: int) -> bytes:
-        """Build the canonical byte payload the node verifies for an action."""
-        if not action or not isinstance(action, str):
-            raise ValidationError("action must be a non-empty string")
-        if not miner_id or not isinstance(miner_id, str):
-            raise ValidationError("miner_id must be a non-empty string")
-        if not isinstance(timestamp, int) or timestamp < 0:
-            raise ValidationError("timestamp must be a non-negative integer")
-        return f"{action}:{miner_id}:{timestamp}".encode()
-
-    @classmethod
-    def vote_message(
-        cls,
-        voter: str,
-        proposal_id: int,
-        vote: str,
-        nonce: Optional[int] = None,
-    ) -> bytes:
-        """Build the canonical byte payload signed for a governance vote."""
-        cls._validate_voter(voter)
-        cls._validate_proposal_id(proposal_id)
-        vote_value = cls._normalize_vote(vote)
-
-        payload: Dict[str, Any] = {
-            "domain": VOTE_DOMAIN,
-            "proposal_id": int(proposal_id),
-            "vote": vote_value,
-            "voter": voter,
-        }
-        if nonce is not None:
-            if not isinstance(nonce, int) or nonce < 0:
-                raise ValidationError("nonce must be a non-negative integer")
-            payload["nonce"] = nonce
-
-        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-    def sign_action(self, action: str, timestamp: Optional[int] = None) -> Dict[str, Any]:
-        """Sign ``f"{action}:{wallet.address}:{timestamp}"`` with the wallet."""
-        ts = int(timestamp if timestamp is not None else time.time())
-        message = self.action_message(action, self.wallet.address, ts)
+    def _sign(self, message: bytes, what: str) -> str:
         try:
-            signature = self.wallet.sign(message)
+            signature = self._require_wallet().sign(message)
+        except RustChainError:
+            raise
         except Exception as exc:
-            raise GovernanceError(f"Failed to sign {action}: {exc}") from exc
+            raise GovernanceError(f"Failed to sign governance {what}: {exc}") from exc
+        return signature.hex()
+
+    def sign_proposal(self, title: str, description: str, nonce: Any = None) -> Dict[str, Any]:
+        """Return the signed body for ``POST /governance/propose`` without sending it."""
+        wallet = self._require_wallet()
+        title = _clean_text(title, "title")
+        description = _clean_text(description, "description")
+        if len(description) > DESCRIPTION_MAX_LEN:
+            raise ValidationError(f"description must be at most {DESCRIPTION_MAX_LEN} characters")
+        nonce = _clean_nonce(nonce)
+        message = propose_message(wallet.address, title, description, nonce)
         return {
-            "miner_id": self.wallet.address,
-            "signature": signature.hex() if isinstance(signature, bytes) else str(signature),
-            "timestamp": ts,
-            "message": message,
+            "wallet": wallet.address,
+            "title": title,
+            "description": description,
+            "nonce": nonce,
+            "signature": self._sign(message, "proposal"),
+            "public_key": wallet.public_key_hex,
         }
 
-    def sign_vote(
-        self,
-        proposal_id: int,
-        vote: str,
-        nonce: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Return a signed governance vote payload without submitting it.
-
-        This is useful for dry-runs, audit logs, and tests. The public key is
-        included for callers that need to show which wallet key produced the
-        signature, even though the current low-level endpoint only requires the
-        signature string.
-        """
-        vote_value = self._normalize_vote(vote)
-        message = self.vote_message(self.wallet.address, proposal_id, vote_value, nonce=nonce)
-        try:
-            signature = self.wallet.sign(message)
-        except Exception as exc:
-            raise GovernanceError(f"Failed to sign governance vote: {exc}") from exc
-
-        payload: Dict[str, Any] = {
-            "voter": self.wallet.address,
-            "proposal_id": int(proposal_id),
-            "vote": vote_value,
-            "signature": signature.hex(),
-        }
-        public_key = getattr(self.wallet, "public_key_hex", None)
-        if public_key:
-            payload["public_key"] = public_key
-        if nonce is not None:
-            payload["nonce"] = nonce
-        return payload
-
-    def sign_server_vote(
-        self,
-        proposal_id: int,
-        vote: str,
-        timestamp: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Sign the server-verified ``vote:{miner_id}:{timestamp}`` payload."""
-        vote_value = self._normalize_vote(vote)
-        server_vote = VOTE_TO_SERVER.get(vote_value, vote_value)
-        ts = int(timestamp if timestamp is not None else time.time())
-        signed = self.sign_action("vote", timestamp=ts)
+    def sign_vote(self, proposal_id: int, vote: str, nonce: Any = None) -> Dict[str, Any]:
+        """Return the signed body for ``POST /governance/vote`` without sending it."""
+        wallet = self._require_wallet()
+        proposal_id = _clean_proposal_id(proposal_id)
+        vote = _clean_vote(vote)
+        nonce = _clean_nonce(nonce)
+        message = vote_message(wallet.address, proposal_id, vote, nonce)
         return {
-            "miner_id": signed["miner_id"],
-            "proposal_id": int(proposal_id),
-            "vote": server_vote,
-            "signature": signed["signature"],
-            "timestamp": signed["timestamp"],
+            "proposal_id": proposal_id,
+            "wallet": wallet.address,
+            "vote": vote,
+            "nonce": nonce,
+            "signature": self._sign(message, "vote"),
+            "public_key": wallet.public_key_hex,
         }
 
-    async def vote(
-        self,
-        proposal_id: int,
-        vote: str,
-        wallet: Any = None,
-        timestamp: Optional[int] = None,
-        admin_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Sign and submit a governance vote through the wrapped client.
-
-        ``wallet`` defaults to the manager's wallet; passing a different wallet
-        lets one manager instance vote on behalf of several miner keys.
-        """
-        signer = wallet if wallet is not None else self.wallet
-        vote_value = self._normalize_vote(vote)
-        server_vote = VOTE_TO_SERVER.get(vote_value, vote_value)
-        ts = int(timestamp if timestamp is not None else time.time())
-        message = self.action_message("vote", signer.address, ts)
+    async def propose(self, title: str, description: str, nonce: Any = None) -> Dict[str, Any]:
+        """Sign and submit a proposal. Returns the node's ``proposal`` object."""
+        body = self.sign_proposal(title, description, nonce=nonce)
         try:
-            signature = signer.sign(message)
-        except Exception as exc:
-            raise GovernanceError(f"Failed to sign governance vote: {exc}") from exc
-        signed_payload = {
-            "miner_id": signer.address,
-            "proposal_id": int(proposal_id),
-            "vote": server_vote,
-            "signature": signature.hex() if isinstance(signature, bytes) else str(signature),
-            "timestamp": ts,
-        }
+            result = await self.client.governance_propose(**body)
+        except APIError as exc:
+            raise GovernanceError(
+                f"Proposal rejected: {describe_error(exc)}",
+                details={"status_code": exc.status_code, "response": exc.response_body},
+            ) from exc
+        proposal = result.get("proposal") if isinstance(result, dict) else None
+        return proposal if isinstance(proposal, dict) else result
+
+    async def vote(self, proposal_id: int, vote: str, nonce: Any = None) -> Dict[str, Any]:
+        """Sign and submit a vote. Returns the node's answer, including the weight it applied."""
+        body = self.sign_vote(proposal_id, vote, nonce=nonce)
         try:
-            if hasattr(self.client, "governance_vote_signed"):
-                return await self.client.governance_vote_signed(
-                    **signed_payload, admin_key=admin_key
-                )
-            # Backwards-compatible wire format (legacy /governance/vote route).
-            return await self.client.governance_vote(
-                voter=signer.address,
-                proposal_id=int(proposal_id),
-                vote=server_vote,
-                signature=signed_payload["signature"],
-            )
-        except Exception as exc:
-            raise GovernanceError(f"Failed to submit governance vote: {exc}") from exc
-
-    # ------------------------------------------------------------------
-    # Proposals (bounty #50 client contract)
-    # ------------------------------------------------------------------
-
-    async def propose(
-        self,
-        stake_rtc: Any,
-        title: str,
-        body: str,
-        category: str,
-        *,
-        parameter_key: Optional[str] = None,
-        parameter_value: Optional[str] = None,
-        timestamp: Optional[int] = None,
-        admin_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """
-        Create a governance proposal.
-
-        ``stake_rtc`` is the proposal stake in RTC. The chain charges a 10 RTC
-        proposal fee, so the client enforces ``stake >= 10 RTC`` (exactly
-        10_000_000 micro-RTC) as an integer micro-RTC comparison -- never a
-        float -- and raises a clean ``ValidationError`` ("at least 10") when
-        the stake is short. Nothing is signed or sent on a short stake.
-        """
-        micro_stake = to_micro_rtc(stake_rtc, "stake_rtc")
-        if micro_stake < MIN_STAKE_MICRO_RTC:
-            raise ValidationError(
-                f"proposal stake must be at least 10 RTC "
-                f"({MIN_STAKE_MICRO_RTC:_} micro-RTC), got {micro_stake:_} micro-RTC"
-            )
-        if not title or not isinstance(title, str):
-            raise ValidationError("title must be a non-empty string")
-        if not body or not isinstance(body, str):
-            raise ValidationError("body must be a non-empty string")
-        if category not in PROPOSAL_TYPES:
-            choices = ", ".join(PROPOSAL_TYPES)
-            raise ValidationError(f"category must be one of: {choices}")
-
-        ts = int(timestamp if timestamp is not None else time.time())
-        signed = self.sign_action("propose", timestamp=ts)
-        try:
-            return await self.client.governance_propose_signed(
-                miner_id=signed["miner_id"],
-                title=title,
-                description=body,
-                proposal_type=category,
-                signature=signed["signature"],
-                timestamp=ts,
-                parameter_key=parameter_key,
-                parameter_value=parameter_value,
-                admin_key=admin_key,
-            )
-        except Exception as exc:
-            raise GovernanceError(f"Failed to submit governance proposal: {exc}") from exc
-
-    async def propose_raw(
-        self,
-        proposal_type: str,
-        description: str,
-        payload: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """Submit a governance proposal using the wallet address as proposer.
-
-        Legacy/low-level helper kept for backwards compatibility; new callers
-        should use :meth:`propose`, which enforces the 10 RTC stake and signs
-        the server-verified ``propose:{miner_id}:{timestamp}`` message.
-        """
-        if not proposal_type or not isinstance(proposal_type, str):
-            raise ValidationError("proposal_type must be a non-empty string")
-        if not description or not isinstance(description, str):
-            raise ValidationError("description must be a non-empty string")
-        if not isinstance(payload, dict):
-            raise ValidationError("payload must be a dict")
-
-        try:
-            return await self.client.governance_propose(
-                proposer=self.wallet.address,
-                proposal_type=proposal_type,
-                description=description,
-                payload=payload,
-            )
-        except Exception as exc:
-            raise GovernanceError(f"Failed to submit governance proposal: {exc}") from exc
+            return await self.client.governance_vote(**body)
+        except APIError as exc:
+            raise GovernanceError(
+                f"Vote rejected: {describe_error(exc)}",
+                details={"status_code": exc.status_code, "response": exc.response_body},
+            ) from exc
 
     async def list_proposals(
-        self,
-        status: Optional[str] = None,
-        admin_key: Optional[str] = None,
+        self, limit: Optional[int] = None, offset: Optional[int] = None
     ) -> Dict[str, Any]:
-        """List proposals (``GET /api/governance/proposals``).
-
-        Returns the server object ``{"proposals": [...], "count": n}``.
-        """
-        try:
-            return await self.client.governance_list_proposals(status=status, admin_key=admin_key)
-        except Exception as exc:
-            raise GovernanceError(f"Failed to list governance proposals: {exc}") from exc
+        """One page of proposals, newest first, as the node returns it."""
+        return await self.client.governance_proposals_page(limit=limit, offset=offset)
 
     async def get_proposal(
         self,
         proposal_id: int,
-        admin_key: Optional[str] = None,
-        votes_limit: int = 500,
+        votes_limit: Optional[int] = None,
+        votes_offset: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Fetch one proposal with its vote tally (``GET /api/governance/proposal/<id>``).
+        """One proposal with its votes, as the node returns it."""
+        return await self.client.get_governance_proposal(
+            _clean_proposal_id(proposal_id), votes_limit=votes_limit, votes_offset=votes_offset
+        )
 
-        The returned ``votes`` entries include the server-computed antiquity
-        ``weight`` field, so the tally is always weight-aware.
-        """
-        if not isinstance(proposal_id, int) or proposal_id <= 0:
-            raise ValidationError("proposal_id must be a positive integer")
-        try:
-            return await self.client.governance_get_proposal(
-                proposal_id, admin_key=admin_key, votes_limit=votes_limit
-            )
-        except Exception as exc:
-            raise GovernanceError(f"Failed to fetch governance proposal: {exc}") from exc
 
-    async def get_results(
-        self,
-        proposal_id: int,
-        admin_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Fetch final results (``GET /api/governance/results/<id>``)."""
-        if not isinstance(proposal_id, int) or proposal_id <= 0:
-            raise ValidationError("proposal_id must be a positive integer")
-        try:
-            return await self.client.governance_get_results(proposal_id, admin_key=admin_key)
-        except Exception as exc:
-            raise GovernanceError(f"Failed to fetch governance results: {exc}") from exc
-
-    # ------------------------------------------------------------------
-    # Validators
-    # ------------------------------------------------------------------
-
-    @classmethod
-    def _validate_voter(cls, voter: str) -> None:
-        if not voter or not isinstance(voter, str):
-            raise ValidationError("voter must be a non-empty string")
-
-    @classmethod
-    def _validate_proposal_id(cls, proposal_id: int) -> None:
-        if not isinstance(proposal_id, int) or proposal_id <= 0:
-            raise ValidationError("proposal_id must be a positive integer")
-
-    @classmethod
-    def _normalize_vote(cls, vote: str) -> str:
-        if not isinstance(vote, str):
-            raise ValidationError("vote must be a string")
-        vote_value = vote.strip().lower()
-        if vote_value not in VALID_VOTES:
-            choices = ", ".join(sorted(VALID_VOTES))
-            raise ValidationError(f"vote must be one of: {choices}")
-        return vote_value
-
-    @classmethod
-    def antiquity_weight(cls, arch: str) -> float:
-        """Look up the documented client-side antiquity weight for ``arch``."""
-        if not isinstance(arch, str) or not arch:
-            return ANTIQUITY_WEIGHTS["default"]
-        return ANTIQUITY_WEIGHTS.get(arch.strip().lower(), ANTIQUITY_WEIGHTS["default"])
+__all__: List[str] = [
+    "DESCRIPTION_MAX_LEN",
+    "ERROR_HINTS",
+    "GovernanceManager",
+    "VALID_VOTES",
+    "describe_error",
+    "new_nonce",
+    "propose_message",
+    "vote_message",
+]
