@@ -482,10 +482,16 @@ def test_cli_vanity_mine_refuses_without_out(runner):
 
 def test_cli_vanity_mine_writes_private_0600_file_and_prints_no_secret(runner, tmp_path):
     out = tmp_path / "alpha.wallet.json"
-    result = runner.invoke(
-        cli.main,
-        ["vanity", "mine", "--name", "alpha", "--prefix", "a", "--limit", "5000", "--out", str(out), "--json"],
-    )
+    # Open umask, so the 0600 below is proven to come from the code and not
+    # from a strict umask on the machine running the tests.
+    previous_umask = os.umask(0)
+    try:
+        result = runner.invoke(
+            cli.main,
+            ["vanity", "mine", "--name", "alpha", "--prefix", "a", "--limit", "5000", "--out", str(out), "--json"],
+        )
+    finally:
+        os.umask(previous_umask)
     assert_ok(result)
     payload = json.loads(result.output.strip())
     assert payload["command"] == "vanity_mine"
