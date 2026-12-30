@@ -16,6 +16,8 @@ Usage:
 """
 
 import asyncio
+import os
+import stat
 import sys
 import json
 from typing import Optional
@@ -164,13 +166,17 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
     "--keystore",
     "keystore_path",
     default=None,
-    help="Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}).",
+    help=(
+        "Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}). "
+        "The file is NOT encrypted: it holds the seed phrase in plain text. "
+        "Keep it private (chmod 600)."
+    ),
 )
 @click.option(
     "--from",
-    "keystore_path",
+    "keystore_from",
     default=None,
-    help="Alias for --keystore: path to a keystore file.",
+    help="Alias for --keystore (same unencrypted file). Do not pass both.",
 )
 @click.option(
     "--node",
@@ -190,6 +196,7 @@ def wallet_send(
     fee: str,
     seed_phrase: str,
     keystore_path: str,
+    keystore_from: str,
     node: str,
     as_json: bool,
 ):
@@ -198,21 +205,63 @@ def wallet_send(
     Seed form (legacy, still supported):
         rustchain wallet send <from> <to> <amount> --seed "word1 word2 ..."
     Keystore form (bounty #39):
-        rustchain wallet send <to> <amount> --from keystore.json
+        rustchain wallet send <to> <amount> --keystore keystore.json
+
+    The keystore file is NOT encrypted: it stores the seed phrase in plain
+    text. Anyone who can read the file can spend the wallet.
 
     Exit codes: 0 = submitted, 1 = failed/rejected (safe to fix and
     retry), 3 = result unknown -- the transfer may have been accepted,
     so check the sender balance before retrying; never auto-retry on 3.
     """
+    keystore_path = _single_keystore_option(keystore_path, keystore_from)
     _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
+
+
+def _single_keystore_option(keystore_path, keystore_from):
+    """Return the one keystore path given, refusing --keystore plus --from.
+
+    Both flags name the same thing. Before this check the second one silently
+    replaced the first, so a typo could sign with a different wallet.
+    """
+    if keystore_path and keystore_from:
+        click.echo(
+            "❌  Error: pass either --keystore or --from, not both "
+            "(--from is an alias for --keystore)",
+            err=True,
+        )
+        sys.exit(1)
+    return keystore_path or keystore_from
+
+
+def _warn_if_keystore_exposed(keystore_path):
+    """Warn on stderr when a plaintext keystore is readable by group or others.
+
+    The keystore holds the seed phrase unencrypted, so on POSIX it should be
+    mode 600. Windows has no comparable mode bits, so nothing is checked there.
+    """
+    if os.name != "posix":
+        return
+    try:
+        mode = os.stat(keystore_path).st_mode
+    except OSError:
+        return
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        click.echo(
+            f"⚠️  Warning: keystore file {keystore_path} is not encrypted and is "
+            f"accessible by other users (mode {stat.S_IMODE(mode):03o}). "
+            f"Run: chmod 600 {keystore_path}",
+            err=True,
+        )
 
 
 def _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json):
     """Resolve the sender identity (seed phrase or keystore file) and send.
 
     A keystore file has the same shape as ``rustchain wallet create --json``:
-    ``{"seed_phrase": ["word1", ...], "address": "RTC..."}``. Missing or
-    unreadable keystore files and invalid keystore JSON exit 1 cleanly.
+    ``{"seed_phrase": ["word1", ...], "address": "RTC..."}``. It is plain
+    text, not an encrypted keystore. Missing or unreadable keystore files and
+    invalid keystore JSON exit 1 cleanly.
     """
     if amount is None:
         if to_address is None:
@@ -225,6 +274,7 @@ def _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path,
         from_address, to_address, amount = None, from_address, to_address
 
     if keystore_path:
+        _warn_if_keystore_exposed(keystore_path)
         try:
             with open(keystore_path, "r", encoding="utf-8") as keystore_file:
                 keystore_data = json.load(keystore_file)
@@ -236,6 +286,13 @@ def _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path,
             sys.exit(1)
         except ValueError:
             click.echo(f"❌  Error: keystore file is not valid JSON: {keystore_path}", err=True)
+            sys.exit(1)
+
+        if not isinstance(keystore_data, dict):
+            click.echo(
+                f"❌  Error: keystore file is not a JSON object: {keystore_path}",
+                err=True,
+            )
             sys.exit(1)
 
         seed_words = keystore_data.get("seed_phrase")
@@ -410,13 +467,17 @@ def wallet_balance_alias(address: str, node: str, as_json: bool):
     "--keystore",
     "keystore_path",
     default=None,
-    help="Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}).",
+    help=(
+        "Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}). "
+        "The file is NOT encrypted: it holds the seed phrase in plain text. "
+        "Keep it private (chmod 600)."
+    ),
 )
 @click.option(
     "--from",
-    "keystore_path",
+    "keystore_from",
     default=None,
-    help="Alias for --keystore: path to a keystore file.",
+    help="Alias for --keystore (same unencrypted file). Do not pass both.",
 )
 @click.option(
     "--node",
@@ -436,10 +497,12 @@ def wallet_send_alias(
     fee: str,
     seed_phrase: str,
     keystore_path: str,
+    keystore_from: str,
     node: str,
     as_json: bool,
 ):
     """Send RTC from one wallet to another (rustchain-wallet send <to> <amount> --from keystore.json)."""
+    keystore_path = _single_keystore_option(keystore_path, keystore_from)
     _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
 
 

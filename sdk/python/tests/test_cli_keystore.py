@@ -18,6 +18,8 @@ Transport is mocked with ``httpx.MockTransport`` behind the real
 """
 
 import json
+import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -387,3 +389,91 @@ class TestSeedRegressionAndAliases:
         assert "--keystore" in help_text
         assert "--from" in help_text
         assert "exit 3" in help_text.lower() or "3 = result unknown" in help_text
+
+
+# ---------------------------------------------------------------------------
+# Plaintext keystore safety (review of #8821)
+# ---------------------------------------------------------------------------
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX file modes only")
+
+
+class TestKeystorePlaintextSafety:
+    def test_keystore_and_from_together_is_rejected(
+        self, runner, monkeypatch, fake_wallet, tmp_path
+    ):
+        log = install_transport(monkeypatch, ok_routes())
+        keystore = write_keystore(tmp_path, keystore_payload())
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps(keystore_payload()), encoding="utf-8")
+        result = runner.invoke(
+            cli.main,
+            send_args(TO_ADDR, "1", "--keystore", keystore, "--from", str(other), "--node", NODE),
+        )
+        assert_clean_error(result, exit_code=1, needle="not both")
+        assert ("POST", "/wallet/transfer/signed") not in log.paths()
+
+    def test_top_level_alias_rejects_both_flags(
+        self, runner, monkeypatch, fake_wallet, tmp_path
+    ):
+        log = install_transport(monkeypatch, ok_routes())
+        keystore = write_keystore(tmp_path, keystore_payload())
+        result = runner.invoke(
+            cli.main,
+            ["send", TO_ADDR, "1", "--from", keystore, "--keystore", keystore, "--node", NODE],
+        )
+        assert_clean_error(result, exit_code=1, needle="not both")
+        assert ("POST", "/wallet/transfer/signed") not in log.paths()
+
+    @posix_only
+    def test_group_or_other_readable_keystore_warns_on_stderr(
+        self, runner, monkeypatch, fake_wallet, tmp_path
+    ):
+        install_transport(monkeypatch, ok_routes())
+        keystore = write_keystore(tmp_path, keystore_payload())
+        os.chmod(keystore, 0o644)
+        result = runner.invoke(
+            cli.main, send_args(TO_ADDR, "1", "--keystore", keystore, "--node", NODE)
+        )
+        assert_ok(result)
+        err = stderr_of(result)
+        assert "not encrypted" in err
+        assert "chmod 600" in err
+        assert "644" in err
+
+    @posix_only
+    def test_private_keystore_does_not_warn(
+        self, runner, monkeypatch, fake_wallet, tmp_path
+    ):
+        install_transport(monkeypatch, ok_routes())
+        keystore = write_keystore(tmp_path, keystore_payload())
+        os.chmod(keystore, 0o600)
+        result = runner.invoke(
+            cli.main, send_args(TO_ADDR, "1", "--keystore", keystore, "--node", NODE)
+        )
+        assert_ok(result)
+        assert "not encrypted" not in (getattr(result, "stderr", "") or "")
+        assert "not encrypted" not in result.output
+
+    def test_help_says_keystore_is_not_encrypted(self, runner):
+        for argv in (["wallet", "send", "--help"], ["send", "--help"]):
+            result = runner.invoke(cli.main, argv)
+            assert_ok(result)
+            help_text = " ".join(result.output.split())
+            assert "NOT encrypted" in help_text
+            assert "plain text" in help_text
+
+    def test_readme_says_keystore_is_not_encrypted(self):
+        readme = Path(__file__).resolve().parents[1] / "README.md"
+        text = " ".join(readme.read_text(encoding="utf-8").split())
+        assert "keystore file is not encrypted" in text
+        assert "chmod 600" in text
+
+    def test_keystore_json_that_is_not_an_object_exits_1(
+        self, runner, monkeypatch, fake_wallet, tmp_path
+    ):
+        install_transport(monkeypatch, ok_routes())
+        keystore = write_keystore(tmp_path, ["not", "an", "object"])
+        result = runner.invoke(
+            cli.main, send_args(TO_ADDR, "1", "--keystore", keystore, "--node", NODE)
+        )
+        assert_clean_error(result, exit_code=1, needle="keystore")

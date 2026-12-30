@@ -105,6 +105,13 @@ rustchain-wallet wallet send <to> <amount> --keystore <keystore.json>
 rustchain-wallet wallet send <from> <to> <amount> --seed "word1 word2 ..."
 ```
 
+> **The keystore file is not encrypted.** It is the seed phrase in plain JSON,
+> the same thing `rustchain wallet create --json` prints. Anyone who can read
+> the file can spend the wallet. Keep it mode 600 (`chmod 600 keystore.json`);
+> on POSIX the CLI prints a warning on stderr when the file is readable by
+> group or others. `--from` is an alias for `--keystore`; passing both is an
+> error.
+
 Keystore file shape — identical to `rustchain wallet create --json` output
 (the keystore `address` is checked against the sender; a mismatch exits 1
 with `Address mismatch`):
