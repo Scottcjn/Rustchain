@@ -35,7 +35,7 @@ predictably). Fake/emulated fingerprints are either perfectly identical
 |---|---|---|
 | `HISTORY_PER_MINER` | 10 | keep only the last 10 attestation fingerprints per miner; bounded window keeps the hot path cheap |
 | `MIN_SNAPSHOTS_FOR_VERDICT` | 4 | below 4 snapshots we log `insufficient_data` only — too few points to prove drift or noise |
-| `TOO_STABLE_MAX_STD` | 0.0 | a drift metric with std==0 across >=4 snapshots is a frozen deterministic emulator; real hardware must drift |
+| `TOO_STABLE_MAX_STD` | 0.0 | all drift metrics bit-identical (std==0) across >=4 snapshots means a replayed or hard-coded fingerprint; catches nothing that adds noise |
 | `VARIABLE_CV_MAX` | 0.8 | relative spread (std/\|mean\|) above this means the entropy swings far wider than its own mean — randomizer tell |
 | `VARIABLE_SWING_FACTOR` | 2.0 | a single consecutive entropy swing >2x the running mean is too large for real hardware |
 | `THERMAL_SIGN_FLIP_RATIO` | 0.75 | thermal entropy flipping sign on >=75% of consecutive samples is erratic randomizer output; real thermal entropy is signed-stable |
@@ -44,13 +44,37 @@ SIMD identity / arch / cpu-model keys are treated as *constant-by-design* (real
 hardware doesn't change them between attestations) and never count toward
 `too_stable`.
 
-### Wiring
+### Scope: offline analysis only, not wired into anything
 
-Called from `node/fingerprint_checks.py:validate_all_checks` (after the per-miner
-fingerprint dict is built): it records the fingerprint and attaches
-`temporal_verdict` to the attestation payload dict, logging
-`[temporal] miner <id>: <verdict> <reasons>`. Best-effort — a failure there never
-breaks attestation.
+This tool is **not** called by the miner or the node, and its verdict changes no
+attestation and no reward. Run it by hand on captured fingerprints.
+
+The node already scores temporal consistency itself, in
+`node/rustchain_v2_integrated_v2.2.1_rip200.py`: `append_fingerprint_snapshot`
+/ `fetch_miner_fingerprint_sequence` keep the last 10 profiles per miner in the
+node database, `validate_temporal_consistency` checks four metrics against
+`TEMPORAL_DRIFT_BANDS`, and `apply_temporal_consistency_to_weight` uses the
+result when it sets the miner's reward weight. That code is the authority. This
+file shares a function name and a table name (`miner_fingerprint_history`) with
+it but has a different table layout, so:
+
+- give it its own database file. It refuses a database that already holds the
+  node's table, and it never changes a database's journal mode;
+- do not import it into the node.
+
+Separately, `node/hardware_binding_v2.py` stores one entropy profile per bound
+machine and compares each new attestation with it (30% tolerance on stable
+fields, wider on volatile ones) to stop a machine being re-bound to another
+wallet. That is an identity check against a single baseline; it does not look
+at how values move over time.
+
+### What `too_stable` does and does not catch
+
+`too_stable` fires only when **every** drift metric is bit-identical across at
+least 4 snapshots, i.e. the same fingerprint was replayed or hard-coded. One
+unchanged field is ignored, because several real fields are integers or
+rounded and repeat on honest hardware. An emulator that adds any noise at all
+is not caught by this rule.
 
 ### Tests
 

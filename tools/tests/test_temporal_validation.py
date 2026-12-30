@@ -140,3 +140,65 @@ def test_cli_help_works(tmp_path):
         temporal_main(["--help"])
     except SystemExit as e:
         assert e.code == 0
+
+
+def _attestation_fp(cv, drift_ratio, l2_l1):
+    """Shape a miner really submits: checks.<name>.{passed,data{...}}."""
+    return {
+        "all_passed": True,
+        "checks": {
+            "clock_drift": {"passed": True, "data": {"mean_ns": 41000 + int(cv * 1e5), "stdev_ns": 3800,
+                                                     "cv": cv, "drift_stdev": 900, "samples": 1000}},
+            "cache_timing": {"passed": True, "data": {"l1_ns": 1.9, "l2_ns": 4.1, "l3_ns": 11.0,
+                                                      "l2_l1_ratio": l2_l1, "l3_l2_ratio": 2.7}},
+            "thermal_drift": {"passed": True, "data": {"cold_avg_ns": 51000, "hot_avg_ns": 53000,
+                                                       "drift_ratio": drift_ratio}},
+            "simd_identity": {"passed": True, "data": {"has_sse": True, "has_avx": True}},
+            "anti_emulation": {"passed": True, "data": {"vm_indicators": []}},
+        },
+    }
+
+
+def test_real_attestation_shape_constant_sample_count_is_not_frozen(tmp_path):
+    history, _db = _history(tmp_path)
+    series = [(0.0921, 1.031, 2.14), (0.0887, 1.036, 2.17), (0.0954, 1.029, 2.12),
+              (0.0902, 1.040, 2.16), (0.0931, 1.034, 2.15)]
+    for i, (cv, dr, ratio) in enumerate(series):
+        history.record(_attestation_fp(cv, dr, ratio), ts=1000 + i)
+    verdict = validate_temporal_consistency(_attestation_fp(*series[-1]), history)
+    assert verdict["verdict"] == "real", verdict["reasons"]
+
+
+def test_real_attestation_shape_replayed_payload_is_too_stable(tmp_path):
+    history, _db = _history(tmp_path)
+    for i in range(5):
+        history.record(_attestation_fp(0.0921, 1.031, 2.14), ts=1000 + i)
+    verdict = validate_temporal_consistency(_attestation_fp(0.0921, 1.031, 2.14), history)
+    assert verdict["verdict"] == "too_stable"
+
+
+def test_refuses_node_database_and_leaves_its_journal_mode_alone(tmp_path):
+    db = str(tmp_path / "rustchain_v2.db")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE miner_fingerprint_history (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "miner TEXT NOT NULL, ts INTEGER NOT NULL, profile_json TEXT NOT NULL)"
+    )
+    conn.execute("INSERT INTO miner_fingerprint_history (miner, ts, profile_json) VALUES ('m', 1, '{}')")
+    conn.commit()
+    before = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    conn.close()
+    with pytest.raises(ValueError, match="node"):
+        FingerprintHistory(miner_id="m", db_path=db)
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == before
+    assert conn.execute("SELECT COUNT(*) FROM miner_fingerprint_history").fetchone()[0] == 1
+    conn.close()
+
+
+def test_own_database_keeps_default_journal_mode(tmp_path):
+    history, db = _history(tmp_path)
+    history.record(_fp())
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    conn.close()

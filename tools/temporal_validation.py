@@ -10,8 +10,9 @@ shifts slowly with temperature/aging; cache timing stable with seasonal thermal
 variation; thermal entropy varies with ambient conditions but predictably).
 
 Fake/emulated behaviour this module flags:
-  * too_stable    - variance ~0 across >=4 snapshots (deterministic emulator;
-                    real hardware MUST drift on clock/thermal/cache metrics).
+  * too_stable    - a drift metric BIT-IDENTICAL across >=4 snapshots (std
+                    exactly 0). This only catches a replayed or hard-coded
+                    fingerprint; an emulator that adds any noise passes it.
   * too_variable  - variance far beyond expected drift (randomizer spoofing):
                     relative std > 2x the running mean, or thermal entropy
                     flipping sign on nearly every sample.
@@ -70,7 +71,13 @@ DRIFT_METRIC_MARKERS: tuple = ("drift", "entropy", "cv", "thermal", "cache", "ti
 #: Metric-name substrings that mark a metric as *constant-by-design* (SIMD
 #: identity, arch, cpu model). Hardware does not change these between
 #: attestations, so a zero variance here is NOT a too_stable signal.
-CONSTANT_METRIC_MARKERS: tuple = ("simd", "identity", "arch", "cpu_model", "model", "flags", "stepping")
+CONSTANT_METRIC_MARKERS: tuple = (
+    "simd", "identity", "arch", "cpu_model", "model", "flags", "stepping",
+    # Run parameters, not measurements: a real miner reports the same sample
+    # count every time ("checks.clock_drift.data.samples"), and without these
+    # every honest miner would read as a frozen emulator.
+    "samples", "iterations", "count",
+)
 
 
 def _is_drift_metric(name: str) -> bool:
@@ -148,13 +155,24 @@ class FingerprintHistory:
         self._ensure_table()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        # No journal_mode / synchronous pragmas: journal_mode is a persistent,
+        # database-wide setting, and this offline tool must never change how
+        # somebody else's database file is journalled.
+        return sqlite3.connect(self.db_path, timeout=5.0)
 
     def _ensure_table(self) -> None:
         with self._connect() as conn:
+            existing = [row[1] for row in conn.execute("PRAGMA table_info(miner_fingerprint_history)")]
+            if existing and "miner_id" not in existing:
+                # The node keeps its own, differently shaped
+                # miner_fingerprint_history table (miner, ts, profile_json) in
+                # rustchain_v2.db. CREATE TABLE IF NOT EXISTS would silently
+                # keep that one and every insert here would then fail.
+                raise ValueError(
+                    f"{self.db_path} already has a miner_fingerprint_history table with a different "
+                    "layout (the node's own temporal history). This offline tool needs its own "
+                    "database file; do not point --db at the node database."
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS miner_fingerprint_history (
@@ -290,15 +308,22 @@ def validate_temporal_consistency(fingerprint: Any, history: FingerprintHistory)
             "metrics": _summarize(stats_map),
         }
 
-    for name, s in stats_map.items():
-        if not _is_drift_metric(name):
-            continue
-        if s["count"] >= MIN_SNAPSHOTS_FOR_VERDICT and s["std"] == TOO_STABLE_MAX_STD:
-            too_stable = True
-            reasons.append(
-                f"'{name}' frozen (std==0) across {s['count']} snapshots: "
-                f"deterministic emulator, real hardware drifts"
-            )
+    # Frozen means the WHOLE profile repeats, not one field. Several real
+    # fields are integers or rounded (stdev_ns, l1_ns to 2 places) and can
+    # legitimately read the same four times running, so a single unchanged
+    # metric proves nothing; every drift metric unchanged is a replayed or
+    # hard-coded fingerprint.
+    judged = [
+        (name, s) for name, s in stats_map.items()
+        if _is_drift_metric(name) and s["count"] >= MIN_SNAPSHOTS_FOR_VERDICT
+    ]
+    if judged and all(s["std"] == TOO_STABLE_MAX_STD for _name, s in judged):
+        too_stable = True
+        reasons.append(
+            f"all {len(judged)} drift metric(s) bit-identical (std==0) across "
+            f"{judged[0][1]['count']} snapshots: replayed or hard-coded fingerprint "
+            f"({', '.join(sorted(name for name, _s in judged))})"
+        )
 
     for name, s in stats_map.items():
         if not _is_drift_metric(name):
