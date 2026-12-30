@@ -271,7 +271,10 @@ def main():
     by_sev = {"HIGH": 0, "MED": 0}
     for fp in sorted(set(files)):
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            # utf-8-sig drops a leading byte-order mark. Python itself accepts a
+            # BOM at the start of a source file, so it must not make the file
+            # count as unparseable (FG000).
+            text = fp.read_text(encoding="utf-8-sig", errors="replace")
         except Exception:
             continue
         found = (check_py(fp, text) if fp.suffix == ".py"
