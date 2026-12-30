@@ -6,6 +6,9 @@ Usage:
     rustchain wallet create
     rustchain wallet balance <address>
     rustchain wallet send <from> <to> <amount>
+    rustchain-wallet wallet create
+    rustchain-wallet wallet balance <address>
+    rustchain-wallet wallet send <to> <amount> --from <keystore.json>
     rustchain node status
     rustchain epoch info
     rustchain miners list
@@ -14,6 +17,7 @@ Usage:
 
 import asyncio
 import os
+import stat
 import sys
 import json
 from typing import Optional
@@ -25,6 +29,16 @@ from .wallet import RustChainWallet
 from .governance import GovernanceManager, describe_error
 from . import __version__
 from .exceptions import RustChainError, TransferResultUnknownError
+from .bottube.client import BoTTubeClient
+from .bottube.exceptions import (
+    BoTTubeError,
+    RtcServiceError,
+    InsufficientBalanceError,
+    UnknownServiceError,
+    QuantityCapError,
+    TokenExpiredError,
+)
+from .amounts import micro_rtc_to_str
 from .vanity import (
     address_from_public_key,
     bind_agent,
@@ -61,21 +75,8 @@ def wallet_group():
     pass
 
 
-@wallet_group.command(name="create")
-@click.option(
-    "--words",
-    type=int,
-    default=12,
-    help="Number of seed words: 12 or 24.",
-)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Output as JSON.",
-)
-def wallet_create(words: int, as_json: bool):
-    """Create a new RustChain wallet with BIP39 seed phrase."""
+def _wallet_create(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase (shared impl)."""
     try:
         if words not in (12, 24):
             raise ValueError("Number of seed words must be 12 or 24")
@@ -95,6 +96,24 @@ def wallet_create(words: int, as_json: bool):
     except Exception as e:
         click.echo(f"❌  Error creating wallet: {e}", err=True)
         sys.exit(1)
+
+
+@wallet_group.command(name="create")
+@click.option(
+    "--words",
+    type=int,
+    default=12,
+    help="Number of seed words: 12 or 24.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_create(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase."""
+    _wallet_create(words, as_json)
 
 
 @wallet_group.command(name="balance")
@@ -146,9 +165,9 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
 
 
 @wallet_group.command(name="send")
-@click.argument("from_address")
-@click.argument("to_address")
-@click.argument("amount", type=str)
+@click.argument("from_address", required=False)
+@click.argument("to_address", required=False)
+@click.argument("amount", type=str, required=False)
 @click.option(
     "--fee",
     type=str,
@@ -158,8 +177,25 @@ async def _wallet_balance(address: str, node: str, as_json: bool):
 @click.option(
     "--seed",
     "seed_phrase",
-    required=True,
+    required=False,
+    default=None,
     help="Seed phrase of sender wallet (space-separated words).",
+)
+@click.option(
+    "--keystore",
+    "keystore_path",
+    default=None,
+    help=(
+        "Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}). "
+        "The file is NOT encrypted: it holds the seed phrase in plain text. "
+        "Keep it private (chmod 600)."
+    ),
+)
+@click.option(
+    "--from",
+    "keystore_from",
+    default=None,
+    help="Alias for --keystore (same unencrypted file). Do not pass both.",
 )
 @click.option(
     "--node",
@@ -178,16 +214,155 @@ def wallet_send(
     amount: str,
     fee: str,
     seed_phrase: str,
+    keystore_path: str,
+    keystore_from: str,
     node: str,
     as_json: bool,
 ):
     """Send RTC from one wallet to another.
 
+    Seed form (legacy, still supported):
+        rustchain wallet send <from> <to> <amount> --seed "word1 word2 ..."
+    Keystore form (bounty #39):
+        rustchain wallet send <to> <amount> --keystore keystore.json
+
+    The keystore file is NOT encrypted: it stores the seed phrase in plain
+    text. Anyone who can read the file can spend the wallet.
+
     Exit codes: 0 = submitted, 1 = failed/rejected (safe to fix and
     retry), 3 = result unknown -- the transfer may have been accepted,
     so check the sender balance before retrying; never auto-retry on 3.
     """
-    words = seed_phrase.split()
+    keystore_path = _single_keystore_option(keystore_path, keystore_from)
+    _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
+
+
+def _single_keystore_option(keystore_path, keystore_from):
+    """Return the one keystore path given, refusing --keystore plus --from.
+
+    Both flags name the same thing. Before this check the second one silently
+    replaced the first, so a typo could sign with a different wallet.
+    """
+    if keystore_path and keystore_from:
+        click.echo(
+            "❌  Error: pass either --keystore or --from, not both "
+            "(--from is an alias for --keystore)",
+            err=True,
+        )
+        sys.exit(1)
+    return keystore_path or keystore_from
+
+
+def _warn_if_keystore_exposed(keystore_path):
+    """Warn on stderr when a plaintext keystore is readable by group or others.
+
+    The keystore holds the seed phrase unencrypted, so on POSIX it should be
+    mode 600. Windows has no comparable mode bits, so nothing is checked there.
+    """
+    if os.name != "posix":
+        return
+    try:
+        mode = os.stat(keystore_path).st_mode
+    except OSError:
+        return
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        click.echo(
+            f"⚠️  Warning: keystore file {keystore_path} is not encrypted and is "
+            f"accessible by other users (mode {stat.S_IMODE(mode):03o}). "
+            f"Run: chmod 600 {keystore_path}",
+            err=True,
+        )
+
+
+def _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json):
+    """Resolve the sender identity (seed phrase or keystore file) and send.
+
+    A keystore file has the same shape as ``rustchain wallet create --json``:
+    ``{"seed_phrase": ["word1", ...], "address": "RTC..."}``. It is plain
+    text, not an encrypted keystore. Missing or unreadable keystore files and
+    invalid keystore JSON exit 1 cleanly.
+    """
+    if amount is None:
+        if to_address is None:
+            click.echo(
+                "❌  Error: 'wallet send' needs <to> <amount> plus --keystore/--from, "
+                "or <from> <to> <amount> plus --seed",
+                err=True,
+            )
+            sys.exit(1)
+        from_address, to_address, amount = None, from_address, to_address
+
+    if keystore_path:
+        _warn_if_keystore_exposed(keystore_path)
+        try:
+            with open(keystore_path, "r", encoding="utf-8") as keystore_file:
+                keystore_data = json.load(keystore_file)
+        except FileNotFoundError:
+            click.echo(f"❌  Error: keystore file not found: {keystore_path}", err=True)
+            sys.exit(1)
+        except OSError:
+            click.echo(f"❌  Error: could not read keystore file: {keystore_path}", err=True)
+            sys.exit(1)
+        except ValueError:
+            click.echo(f"❌  Error: keystore file is not valid JSON: {keystore_path}", err=True)
+            sys.exit(1)
+
+        if not isinstance(keystore_data, dict):
+            click.echo(
+                f"❌  Error: keystore file is not a JSON object: {keystore_path}",
+                err=True,
+            )
+            sys.exit(1)
+
+        seed_words = keystore_data.get("seed_phrase")
+        if isinstance(seed_words, str):
+            seed_words = seed_words.split()
+        if (
+            not isinstance(seed_words, list)
+            or len(seed_words) not in (12, 24)
+            or not all(isinstance(word, str) and word for word in seed_words)
+        ):
+            click.echo(
+                f"❌  Error: keystore file has no valid 12/24-word seed_phrase: {keystore_path}",
+                err=True,
+            )
+            sys.exit(1)
+
+        keystore_address = keystore_data.get("address")
+        if from_address is None:
+            if not keystore_address:
+                click.echo(
+                    f"❌  Error: keystore file has no address field: {keystore_path}",
+                    err=True,
+                )
+                sys.exit(1)
+            from_address = keystore_address
+        elif keystore_address and from_address != keystore_address:
+            click.echo(
+                f"❌  Address mismatch: keystore address is {keystore_address}, "
+                f"but expected {from_address}",
+                err=True,
+            )
+            sys.exit(1)
+
+        words = seed_words
+    elif seed_phrase is not None:
+        words = seed_phrase.split()
+    else:
+        click.echo(
+            "❌  Error: provide --seed \"word1 word2 ...\" or a keystore file "
+            "(--keystore PATH / --from PATH)",
+            err=True,
+        )
+        sys.exit(1)
+
+    if from_address is None:
+        click.echo(
+            "❌  Error: sender address is required (positional <from>, or a keystore file with an address field)",
+            err=True,
+        )
+        sys.exit(1)
+
     asyncio.run(_wallet_send(from_address, to_address, amount, fee, words, node, as_json))
 
 
@@ -250,6 +425,104 @@ async def _wallet_send(
     except RustChainError as e:
         click.echo(f"❌  Error: {e}", err=True)
         sys.exit(1)
+
+
+
+
+@main.command(name="create")
+@click.option(
+    "--words",
+    type=int,
+    default=12,
+    help="Number of seed words: 12 or 24.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_create_alias(words: int, as_json: bool):
+    """Create a new RustChain wallet with BIP39 seed phrase (rustchain-wallet create)."""
+    _wallet_create(words, as_json)
+
+
+@main.command(name="balance")
+@click.argument("address")
+@click.option(
+    "--node",
+    default=DEFAULT_NODE_URL,
+    help="RustChain node URL.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_balance_alias(address: str, node: str, as_json: bool):
+    """Check the balance of a wallet address (rustchain-wallet balance)."""
+    asyncio.run(_wallet_balance(address, node, as_json))
+
+
+@main.command(name="send")
+@click.argument("from_address", required=False)
+@click.argument("to_address", required=False)
+@click.argument("amount", type=str, required=False)
+@click.option(
+    "--fee",
+    type=str,
+    default="0",
+    help="Transaction fee (RTC; up to 6 decimals).",
+)
+@click.option(
+    "--seed",
+    "seed_phrase",
+    required=False,
+    default=None,
+    help="Seed phrase of sender wallet (space-separated words).",
+)
+@click.option(
+    "--keystore",
+    "keystore_path",
+    default=None,
+    help=(
+        "Path to a keystore file ({\"seed_phrase\": [...], \"address\": \"RTC...\"}). "
+        "The file is NOT encrypted: it holds the seed phrase in plain text. "
+        "Keep it private (chmod 600)."
+    ),
+)
+@click.option(
+    "--from",
+    "keystore_from",
+    default=None,
+    help="Alias for --keystore (same unencrypted file). Do not pass both.",
+)
+@click.option(
+    "--node",
+    default=DEFAULT_NODE_URL,
+    help="RustChain node URL.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def wallet_send_alias(
+    from_address: str,
+    to_address: str,
+    amount: str,
+    fee: str,
+    seed_phrase: str,
+    keystore_path: str,
+    keystore_from: str,
+    node: str,
+    as_json: bool,
+):
+    """Send RTC from one wallet to another (rustchain-wallet send <to> <amount> --from keystore.json)."""
+    keystore_path = _single_keystore_option(keystore_path, keystore_from)
+    _run_send(from_address, to_address, amount, fee, seed_phrase, keystore_path, node, as_json)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -506,6 +779,200 @@ async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bo
         sys.exit(1)
 
 
+def _bottube_base(node: Optional[str]) -> str:
+    """BoTTube base URL: explicit --node, else RUSTCHAIN_BOTTUBE_URL, else default."""
+    if node:
+        return node.rstrip("/")
+    return os.environ.get("RUSTCHAIN_BOTTUBE_URL") or BoTTubeClient.DEFAULT_BASE_URL
+
+
+def _bottube_client(node: Optional[str], api_key: Optional[str] = None) -> BoTTubeClient:
+    """Build a BoTTubeClient; the API key is read from env (BOTTUBE_API_KEY) only.
+
+    Never from a CLI flag (nothing that lands in shell history), and never
+    echoed or logged anywhere in the services commands.
+    """
+    if api_key is None:
+        api_key = os.environ.get("BOTTUBE_API_KEY")
+    return BoTTubeClient(base_url=_bottube_base(node), api_key=api_key)
+
+
+def _clean_exit(message: str, exit_code: int = 1) -> None:
+    """Print a clean error message to stderr and exit without a traceback."""
+    click.echo(message, err=True)
+    sys.exit(exit_code)
+
+
+# ─────────────────────────────────────────────────────────────────
+# Services Commands (BoTTube RTC spend)
+# ─────────────────────────────────────────────────────────────────
+
+
+@main.group(name="services")
+def services_group():
+    """Spend RTC on BoTTube services: list / buy / use / purchases."""
+    pass
+
+
+@services_group.command(name="list")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_list(node: Optional[str], as_json: bool):
+    """List BoTTube services purchasable with RTC (GET /api/rtc/services)."""
+    try:
+        client = _bottube_client(node)
+        services = client.list_services()
+        if as_json:
+            click.echo(json.dumps([svc.to_dict() for svc in services], indent=2))
+        else:
+            if not services:
+                click.echo("No services available.")
+                return
+            for svc in services:
+                price = micro_rtc_to_str(svc.price_micro_rtc)
+                click.echo(f"{svc.service_key:<20} {svc.name:<28} {price} RTC")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="buy")
+@click.argument("service_key")
+@click.option("--qty", "quantity", type=int, default=1, help="Number of units to buy.")
+@click.option("--yes", "yes", is_flag=True, help="Skip the confirmation prompt.")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_buy(service_key: str, quantity: int, yes: bool, node: Optional[str], as_json: bool):
+    """Buy a BoTTube service (POST /api/rtc/pay) after confirming the price."""
+    try:
+        client = _bottube_client(node)
+        if quantity < 1:
+            raise QuantityCapError(f"quantity must be a positive integer, got {quantity}")
+        services = client.list_services()
+        match = next((s for s in services if s.service_key == service_key), None)
+        if match is None:
+            raise UnknownServiceError(f"unknown service '{service_key}'")
+        price_micro = match.price_micro_rtc
+        total_micro = price_micro * quantity
+        price_text = micro_rtc_to_str(price_micro)
+        total_text = micro_rtc_to_str(total_micro)
+        click.echo(f"{price_text} x {quantity} = {total_text} RTC")
+        if not yes:
+            click.confirm(
+                f"Buy {service_key} x {quantity} for {total_text} RTC?",
+                abort=True,
+            )
+        # pay() re-reads the listing and refuses if the price shown above
+        # has changed, so the amount confirmed is the amount charged.
+        receipt = client.pay(service_key, quantity=quantity, expected_price_micro=price_micro)
+        if as_json:
+            click.echo(json.dumps(receipt.to_dict(), indent=2))
+        else:
+            charged = (
+                micro_rtc_to_str(receipt.amount_micro_rtc)
+                if receipt.amount_micro_rtc is not None
+                else total_text
+            )
+            click.echo(f"✅  Purchased {service_key} x {quantity} for {charged} RTC")
+            if receipt.service_token:
+                click.echo(f"   service_token: {receipt.service_token}")
+                click.echo("   Store this token: the server shows it only once.")
+    except InsufficientBalanceError:
+        _clean_exit("insufficient balance")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="use")
+@click.argument("service_token")
+@click.argument("payload", nargs=-1, type=str)
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_use(service_token: str, payload: tuple, node: Optional[str], as_json: bool):
+    """Consume a purchased service (POST /api/rtc/use) with pass-through key=value args."""
+    try:
+        client = _bottube_client(node)
+        kwargs: dict = {}
+        for item in payload:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                kwargs[key] = value
+            else:
+                kwargs[str(item)] = True
+        result = client.use(service_token, **kwargs).to_dict()
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
+        else:
+            click.echo("✅  Service call result:")
+            click.echo(json.dumps(result, indent=2))
+    except TokenExpiredError as e:
+        _clean_exit(f"Error: {e}")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
+
+
+@services_group.command(name="purchases")
+@click.option(
+    "--node",
+    default=None,
+    help="BoTTube base URL (env RUSTCHAIN_BOTTUBE_URL, default https://bottube.ai).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output as JSON.",
+)
+def services_purchases(node: Optional[str], as_json: bool):
+    """List this wallet's BoTTube RTC purchases (GET /api/rtc/purchases)."""
+    try:
+        client = _bottube_client(node)
+        purchases = [p.to_dict() for p in client.purchases()]
+        if as_json:
+            click.echo(json.dumps(purchases, indent=2))
+        else:
+            if not purchases:
+                click.echo("No purchases found.")
+                return
+            click.echo(f"Purchases ({len(purchases)}):")
+            for p in purchases:
+                click.echo(f"  {json.dumps(p)}")
+    except RtcServiceError as e:
+        _clean_exit(f"Error: {e}")
+    except (BoTTubeError, RustChainError) as e:
+        _clean_exit(f"Error: {e}")
 
 
 def _vanity_error(message: str, as_json: bool) -> None:

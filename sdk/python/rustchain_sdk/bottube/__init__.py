@@ -9,7 +9,19 @@ License: MIT
 __version__ = "0.1.0"
 
 from .client import BoTTubeClient, create_client
-from .exceptions import BoTTubeError, AuthenticationError, APIError, UploadError
+from .exceptions import (
+    BoTTubeError,
+    AuthenticationError,
+    APIError,
+    UploadError,
+    RtcServiceError,
+    InsufficientBalanceError,
+    UnknownServiceError,
+    QuantityCapError,
+    TokenExpiredError,
+    PriceMismatchError,
+)
+from .services import Service, PurchaseReceipt, UseResult, Purchase
 
 __all__ = [
     "BoTTubeClient",
@@ -18,4 +30,14 @@ __all__ = [
     "AuthenticationError",
     "APIError",
     "UploadError",
+    "RtcServiceError",
+    "InsufficientBalanceError",
+    "UnknownServiceError",
+    "QuantityCapError",
+    "TokenExpiredError",
+    "PriceMismatchError",
+    "Service",
+    "PurchaseReceipt",
+    "UseResult",
+    "Purchase",
 ]
