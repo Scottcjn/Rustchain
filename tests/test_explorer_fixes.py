@@ -8,13 +8,16 @@ Covers:
   * the museum data fixture (web/museum/vintage_architectures.json) parses with
     stdlib json and every row carries arch + year + multiplier keys;
   * regression: no hardcoded http://50.28.86.131 in web/ HTML where a relative
-    path exists (grep fixture), and the BCOS badge generator no longer pins
-    any 50.28.86.131 host;
+    path exists (grep fixture);
   * alt text present on every static <img> in the touched pages;
-  * explorer nav links to the Hardware Museum page;
   * realtime.js no longer defaults to a hardcoded localhost:8080 origin;
   * museum asset hrefs (/museum/assets/* 404s) are gone;
-  * the fixture regenerates from cpu_vintage_architectures.py (stdlib only).
+  * the committed fixture equals what tools/export_vintage_architectures_json.py
+    generates from cpu_vintage_architectures.py (written to a temp dir, so the
+    test never rewrites a tracked file).
+
+The BCOS badge generator page is not touched by this change set (#8831 owns it),
+and the explorer templates carry no /museum links until the museum is served.
 """
 
 from __future__ import annotations
@@ -54,9 +57,6 @@ TOUCHED_PAGES = [
     REPO / "web" / "museum" / "index.html",
     REPO / "web" / "museum" / "museum.html",
     REPO / "web" / "museum" / "museum3d.html",
-    REPO / "web" / "bcos" / "badge-generator.html",
-    REPO / "explorer" / "templates" / "ws_explorer.html",
-    REPO / "explorer" / "templates" / "dashboard.html",
     REPO / "docs" / "hardware-museum-phase1.md",
 ]
 
@@ -147,25 +147,34 @@ def test_museum_fixture_row_keys() -> None:
     assert not missing, "fixture rows missing required keys:\n" + "\n".join(missing)
 
 
-def test_museum_fixture_reproducible_from_python_tables() -> None:
-    exporter = REPO / "tests" / "export_vintage_architectures_json.py"
-    assert exporter.exists(), "missing fixture exporter tests/export_vintage_architectures_json.py"
+def test_museum_fixture_reproducible_from_python_tables(tmp_path) -> None:
+    exporter = REPO / "tools" / "export_vintage_architectures_json.py"
+    assert exporter.exists(), "missing fixture exporter tools/export_vintage_architectures_json.py"
+    fixture = REPO / "web" / "museum" / "vintage_architectures.json"
+    committed_before = fixture.read_bytes()
+    generated = tmp_path / "vintage_architectures.json"
     result = subprocess.run(
-        [sys.executable, str(exporter)],
+        [sys.executable, str(exporter), "--output", str(generated)],
         cwd=str(REPO),
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert result.returncode == 0, f"fixture export failed: {result.stderr or result.stdout}"
-    fixture = REPO / "web" / "museum" / "vintage_architectures.json"
-    assert fixture.exists(), "exporter did not write web/museum/vintage_architectures.json"
+    assert generated.exists(), "exporter did not write the requested output file"
+    # The exporter must not touch the tracked fixture when given another path.
+    assert fixture.read_bytes() == committed_before
+    with generated.open(encoding="utf-8") as f:
+        fresh = json.load(f)
     with fixture.open(encoding="utf-8") as f:
-        data = json.load(f)
-    rows = data.get("architectures", []) if isinstance(data, dict) else data
+        committed = json.load(f)
+    assert fresh == committed, (
+        "web/museum/vintage_architectures.json is stale: regenerate it with "
+        "python tools/export_vintage_architectures_json.py"
+    )
+    rows = fresh["architectures"]
     assert isinstance(rows, list) and len(rows) > 0
-    for row in rows:
-        assert {"arch", "year", "multiplier"} <= set(row.keys())
+    assert fresh["count"] == len(rows)
 
 
 def _web_html_files() -> list[Path]:
@@ -182,14 +191,6 @@ def test_no_hardcoded_ip_where_relative_path_exists() -> None:
     assert not hits, "http://50.28.86.131 still hardcoded in web/ HTML:\n" + "\n".join(hits)
 
 
-def test_badge_generator_no_longer_pins_bcos_ip() -> None:
-    path = REPO / "web" / "bcos" / "badge-generator.html"
-    assert path.exists()
-    text = path.read_text(encoding="utf-8", errors="replace")
-    assert "50.28.86.131" not in text, "badge-generator.html still references host 50.28.86.131"
-    assert "const API = '/bcos';" in text, "badge-generator API base not switched to relative path /bcos"
-
-
 def test_img_alt_present_on_touched_pages() -> None:
     img_tag = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
     bad = []
@@ -202,13 +203,6 @@ def test_img_alt_present_on_touched_pages() -> None:
             if "alt=" not in tag.lower():
                 bad.append(f"{page.name}: <img> without alt: {tag[:120]}")
     assert not bad, "images missing alt text:\n" + "\n".join(bad)
-
-
-def test_explorer_nav_links_to_hardware_museum() -> None:
-    ws = (REPO / "explorer" / "templates" / "ws_explorer.html").read_text(encoding="utf-8", errors="replace")
-    dash = (REPO / "explorer" / "templates" / "dashboard.html").read_text(encoding="utf-8", errors="replace")
-    for name, text in (("ws_explorer.html", ws), ("dashboard.html", dash)):
-        assert "/museum/index.html" in text or "/museum" in text, f"{name} has no museum link in explorer nav"
 
 
 def test_museum_asset_hrefs_fixed() -> None:

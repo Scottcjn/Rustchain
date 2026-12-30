@@ -4,9 +4,11 @@ into a JSON fixture consumed by web/museum/index.html (Hardware Museum, Phase 1)
 
 Data is read directly from the repo module -- no hardware facts are invented.
 Run from the repository root:
-    python tests/export_vintage_architectures_json.py
+    python tools/export_vintage_architectures_json.py            # rewrite the fixture
+    python tools/export_vintage_architectures_json.py -o out.json  # write elsewhere
 """
 
+import argparse
 import json
 import os
 import sys
@@ -29,7 +31,11 @@ def vendor_of(arch_key: str) -> str:
     return arch_key.split("_")[0]
 
 
-def main() -> None:
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_OUTPUT = os.path.join(REPO_ROOT, "web", "museum", "vintage_architectures.json")
+
+
+def build_payload() -> dict:
     rows = []
     for table_name, family in TABLES:
         table = getattr(m, table_name)
@@ -49,17 +55,29 @@ def main() -> None:
 
     rows.sort(key=lambda r: (-r["multiplier"], r["year"], r["arch"]))
 
-    out_path = os.path.join(os.path.dirname(__file__), "..", "web", "museum", "vintage_architectures.json")
-    payload = {
+    return {
         "source": "cpu_vintage_architectures.py (tables: VINTAGE_INTEL_X86, ODDBALL_X86_VENDORS, "
         "VINTAGE_AMD_X86, MOTOROLA_68K, POWERPC_AMIGA, RISC_WORKSTATIONS)",
         "count": len(rows),
         "architectures": rows,
     }
-    with open(out_path, "w", encoding="utf-8") as f:
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help="Where to write the JSON (default: web/museum/vintage_architectures.json)",
+    )
+    args = parser.parse_args(argv)
+
+    payload = build_payload()
+    with open(args.output, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    print(f"wrote {len(rows)} rows to {os.path.relpath(out_path, os.path.dirname(__file__) + '/..')}")
+    print(f"wrote {payload['count']} rows to {args.output}")
 
 
 if __name__ == "__main__":
