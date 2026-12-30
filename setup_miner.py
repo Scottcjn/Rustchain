@@ -28,7 +28,7 @@ MINER_ARTIFACTS = {
     },
     "Windows": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/windows/rustchain_windows_miner.py",
-        "sha256": "6367282bb25f94d549ff637ce27f9c23d068761dcaa327a9b5026d737e813dfb",
+        "sha256": "0570ab74c36525edb0a62ee2e8f9dd164479b6228866ab00a7380d3018ed7d05",
     },
 }
 

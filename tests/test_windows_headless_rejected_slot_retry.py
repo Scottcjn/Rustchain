@@ -21,17 +21,9 @@ These tests prove:
 import importlib.util
 from pathlib import Path
 
-import pytest
-
 
 ROOT = Path(__file__).resolve().parents[1]
 MINER_PATH = ROOT / "miners" / "windows" / "rustchain_windows_miner.py"
-
-
-@pytest.fixture(autouse=True)
-def _isolate_wallet_state(tmp_path, monkeypatch):
-    """Keep the persisted rejection cache out of the real home directory."""
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
 
 def _load_windows_miner():
