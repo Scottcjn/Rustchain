@@ -1,265 +1,221 @@
 # RustChain Epoch Settlement
 
-Epoch settlement is how RustChain distributes the **epoch pot** (1.5 RTC)
-among enrolled miners at the end of each epoch, then anchors the result to
-Ergo. Companion to the [protocol overview](./overview.md) and
-[attestation flow](./attestation-flow.md). Canonical detail lives in
-[epoch-settlement.md](../epoch-settlement.md) (repo root) and the
-[token economics](../token-economics.md).
-
-> Settlement is an epoch-scoped accounting operation. The reward formula is
-> proportional to eligible weight; the exact live response and node
-> implementation remain authoritative.
+Epoch settlement splits the **epoch pot** (1.5 RTC) among the miners enrolled
+for an epoch, in proportion to their weight. This file is written from the
+node code on `main`; every query and function below is quoted from it. The
+older [epoch-settlement.md](../epoch-settlement.md) one directory up covers
+the same subject; where the two disagree, check the code named here.
+Companion files: [protocol overview](./overview.md),
+[attestation flow](./attestation-flow.md).
 
 ## 1. Epoch structure
 
+| Metric | Value | Source |
+| --- | --- | --- |
+| Slot (block) time | 600 s | `BLOCK_TIME` |
+| Slots per epoch | 144 (about 24 h) | `EPOCH_SLOTS`, `blocks_per_epoch` in `GET /epoch` |
+| Epoch pot | 1.5 RTC = 1,500,000 micro-RTC, fixed, no halving | `PER_EPOCH_URTC` in `node/rewards_implementation_rip200.py` |
+| Supply cap | 8,388,608 RTC (2^23) | `TOTAL_SUPPLY_URTC` |
+
+## 2. Who is in the settlement
+
+The miner list for an epoch is the `epoch_enroll` table, which has one row
+per epoch and miner:
+
+```sql
+CREATE TABLE IF NOT EXISTS epoch_enroll (epoch INTEGER, miner_pk TEXT, weight INTEGER, PRIMARY KEY (epoch, miner_pk))
 ```
-Epoch duration: ~24 hours (144 slots x 10 minutes)
 
-Slot 0    Slot 1    Slot 2    ...    Slot 143   Slot 144 (settlement)
-+---------+---------+---------+------+----------+-------------------+
-| Attest  | Attest  | Attest  | ...  | Attest   | Calculate & distribute |
-+---------+---------+---------+------+----------+-------------------+
-          ^                                        ^
-    Miners submit attestations            Rewards credited to wallets
-    every 10 minutes                      Settlement hash -> Ergo
+Rows are written when an attestation is accepted and by
+`POST /epoch/enroll`, both with `INSERT OR IGNORE`, so the first enrollment
+of a miner in an epoch stands. Settlement reads it with:
+
+```sql
+SELECT miner_pk, weight FROM epoch_enroll WHERE epoch = ?
 ```
 
-| Metric | Value |
-| --- | --- |
-| Epoch duration | ~24 h |
-| Slots per epoch | 144 |
-| Slot duration | 10 min (600 s) |
-| Epoch pot | 1.5 RTC (fixed, no halving) |
-| Settlement delay | ~5 min (Ergo anchoring) |
+(`calculate_epoch_rewards_time_aged` in
+`node/rip_200_round_robin_1cpu1vote.py`, and `finalize_epoch` in the
+integrated node.) Only when an epoch has no `epoch_enroll` rows does
+`calculate_epoch_rewards_time_aged` fall back to `miner_attest_recent`,
+taking miners whose last attestation is within `ATTESTATION_TTL = 86400`
+seconds (24 hours) of the epoch window.
 
-## 2. Reward calculation
+An earlier draft of this file described an `enrollments` table and a
+20-minute activity filter. Neither exists in the node.
 
-### Step 1 — Collect enrolled miners
+## 3. Weights
 
-At slot 144 the node queries active enrollments for the epoch, keeping only
-devices that attested within the last 20 minutes (`last_attest > now - 1200`).
+`epoch_enroll.weight` is an integer in fixed-point units
+(`EPOCH_WEIGHT_SCALE = 1_000_000_000` units per 1.0x). It is set at
+enrollment from the miner's antiquity multiplier (see
+[overview](./overview.md#4-antiquity-multipliers--vintage-hardware-is-rewarded)).
+
+At settlement:
+
+- A miner whose fingerprint did not pass gets weight 0
+  (`# STRICT: VMs/emulators with failed fingerprint get ZERO weight`), and is
+  also enrolled with `FAILED_FINGERPRINT_WEIGHT_UNITS = 0`.
+- Otherwise the enrolled weight is used. If there is no enrolled weight (the
+  fallback path), the weight is the time-aged multiplier for the stored
+  architecture.
+- A Warthog dual-mining bonus may then be applied to a nonzero weight.
+
+## 4. Splitting the pot
+
+The split is integer arithmetic in micro-RTC, so there is no floating-point
+residue to correct. From `node/rip_200_round_robin_1cpu1vote.py`:
 
 ```python
-def get_enrolled_miners(epoch):
-    return db.query("""
-        SELECT miner_id, multiplier, last_attest
-        FROM enrollments
-        WHERE epoch = ?
-          AND last_attest > ?
-    """, (epoch, time.time() - 1200))
+def _distribute_reward_by_weight(
+    weighted_miners: List[Tuple[str, int]], total_reward_urtc: int
+) -> Dict[str, int]:
+    eligible_miners = [(m, int(w)) for m, w in weighted_miners if int(w) > 0]
+    if not eligible_miners:
+        return {}
+
+    total_reward = max(int(total_reward_urtc), 0)
+    if total_reward == 0:
+        return {miner_id: 0 for miner_id, _ in eligible_miners}
+
+    total_weight = sum(weight for _, weight in eligible_miners)
+    if total_weight <= 0:
+        return {}
+
+    allocated = 0
+    allocations = []
+    for order, (miner_id, weight) in enumerate(eligible_miners):
+        product = total_reward * weight
+        share, remainder = divmod(product, total_weight)
+        allocated += share
+        allocations.append([miner_id, share, remainder, order])
+
+    leftover = total_reward - allocated
+    if leftover > 0:
+        for allocation in sorted(
+            allocations,
+            key=lambda row: (-row[2], row[3]),
+        )[:leftover]:
+            allocation[1] += 1
+
+    return {miner_id: share for miner_id, share, _remainder, _order in allocations}
 ```
 
-### Step 2 — Total antiquity weight
-
-Each miner's weight is its antiquity multiplier (see
-[overview](./overview.md#4-antiquity-multipliers)).
-
-```python
-def calculate_total_weight(miners):
-    total = 0.0
-    for miner in miners:
-        total += miner["multiplier"]
-    return total
-```
-
-Example: G4=2.5, G5=2.0, two x86=1.0 each, M1=1.2 → total weight **7.7**.
-
-### Step 3 — Individual rewards
-
-Each miner receives a proportional share of the pot:
-
-```python
-def calculate_reward(miner_multiplier, total_weight, epoch_pot=1.5):
-    return epoch_pot * (miner_multiplier / total_weight)
-```
-
-### Step 4 — Normalize
-
-Floating-point sums rarely equal exactly 1.5 RTC, so the largest reward is
-adjusted to absorb the residual:
-
-```python
-def normalize_rewards(rewards, epoch_pot=1.5):
-    total = sum(rewards.values())
-    if abs(total - epoch_pot) < 0.001:
-        largest = max(rewards, key=rewards.get)
-        rewards[largest] += (epoch_pot - total)
-    return rewards
-```
+Each miner gets `floor(pot * weight / total_weight)` micro-RTC, and the few
+micro-RTC left over go one each to the miners with the largest remainders.
+The shares always sum to the pot exactly.
 
 ### Worked example
 
-```
-Epoch pot: 1.5 RTC   Total weight: 7.7
+This is arithmetic on the formula above, not output from a node. Pot
+1,500,000 micro-RTC; weights 2.5, 2.0, 1.2, 0.8, 0.8 (total 7.3):
 
-Miner A (G4, 2.5x):  1.5 x (2.5 / 7.7) = 0.487 RTC
-Miner B (G5, 2.0x):  1.5 x (2.0 / 7.7) = 0.390 RTC
-Miner C (x86, 1.0x): 1.5 x (1.0 / 7.7) = 0.195 RTC
-Miner D (x86, 1.0x): 1.5 x (1.0 / 7.7) = 0.195 RTC
-Miner E (M1, 1.2x):  1.5 x (1.2 / 7.7) = 0.234 RTC
-                     ─────────
-Total distributed:    1.501 RTC  (normalized to 1.5)
+| Miner | Weight | Share (micro-RTC) | RTC |
+| --- | --- | --- | --- |
+| A (G4) | 2.5 | 513,699 | 0.513699 |
+| B (G5) | 2.0 | 410,959 | 0.410959 |
+| C (M1) | 1.2 | 246,575 | 0.246575 |
+| D (modern x86_64) | 0.8 | 164,384 | 0.164384 |
+| E (modern x86_64) | 0.8 | 164,383 | 0.164383 |
+| Total | 7.3 | 1,500,000 | 1.5 |
+
+The floor shares sum to 1,499,997. The three leftover micro-RTC go one each
+to the largest remainders: B, then A, then D (D and E tie, and D is earlier
+in the list).
+
+## 5. What settlement writes
+
+From `settle_epoch_rip200` in `node/rewards_implementation_rip200.py`, in one
+transaction:
+
+1. Return early if `epoch_state.settled` is already 1 for the epoch.
+2. Clamp the pot to the remaining supply:
+   `min(PER_EPOCH_URTC, max(0, TOTAL_SUPPLY_URTC - total_balances(db)))`.
+3. Compute the shares. If no miner is eligible, roll back and return
+   `{"ok": false, "error": "no_eligible_miners"}`; nothing is carried into
+   the next epoch's pot.
+4. For each miner:
+
+```sql
+INSERT INTO balances (miner_id, amount_i64) VALUES (?, ?)
+  ON CONFLICT(miner_id) DO UPDATE SET amount_i64 = amount_i64 + ?;
+INSERT INTO ledger (ts, epoch, miner_id, delta_i64, reason) VALUES (?, ?, ?, ?, ?);
+INSERT INTO epoch_rewards (epoch, miner_id, share_i64) VALUES (?, ?, ?);
 ```
 
-## 3. Settlement flow diagram
+5. Mark the epoch:
+   `UPDATE epoch_state SET settled = 1, settled_ts = ? WHERE epoch = ?`
+   (or insert the row if it does not exist).
+
+The integrated node also has its own `finalize_epoch`, called when the
+headers for an epoch reach `EPOCH_SLOTS`; it reads the same `epoch_enroll`
+query and the same `epoch_state.settled` flag. An administrator can run
+settlement for an epoch through `POST /rewards/settle`, which requires the
+`X-Admin-Key` header.
 
 ```mermaid
 flowchart TD
-    A[Slot 144 reached] --> B[Query enrolled miners from DB]
-    B --> C{Any enrolled miners?}
-    C -- No --> D[Record EMPTY_EPOCH settlement]
-    D --> E[Rollover pot to next epoch]
-    C -- Yes --> F[Filter active: last_attest within 20 min]
-    F --> G[Sum antiquity multipliers = total weight]
-    G --> H[Per-miner reward = pot x multiplier / total weight]
-    H --> I[Normalize rewards to 1.5 RTC]
-    I --> J[Credit RTC to miner wallets]
-    J --> K[Generate settlement hash SHA-256]
-    K --> L[Anchor hash to Ergo box register R4]
-    L --> M[Record settlement + Ergo tx id in DB]
-    M --> N[Notify via GET /wallet/balance]
-    N --> O[Increment epoch counter]
-```
-
-## 4. Settlement hash
-
-```python
-def generate_settlement_hash(epoch, rewards):
-    settlement_data = {
-        "epoch": epoch,
-        "timestamp": int(time.time()),
-        "total_pot": 1.5,
-        "total_distributed": sum(rewards.values()),
-        "miner_count": len(rewards),
-        "rewards": rewards,
-    }
-    return hashlib.sha256(
-        json.dumps(settlement_data, sort_keys=True).encode()
-    ).hexdigest()
-```
-
-The hash is anchored to the Ergo private chain in a box's R4 register (label
-in R5, timestamp in R6), giving external immutability and a verifiable
-timestamp. Anyone can confirm a settlement on the Ergo explorer by checking
-that R4 contains the settlement hash. See [BCOS.md](../../BCOS.md).
-
-## 5. Distribution steps
-
-1. **Credit wallets.** For each miner, add the reward to `balances`, increment
-   `total_earned` and `epochs_participated`, and set `last_epoch`. Create the
-   wallet row if it does not exist.
-2. **Record settlement.** Insert a row in `settlements` with the epoch,
-   pot, distributed total, miner count, settlement hash, and Ergo tx id.
-3. **Anchor to Ergo.** Post the settlement hash to the Ergo anchor address.
-4. **Notify.** The new balance is visible via `GET /wallet/balance?miner_id=...`.
-
-### Database schema
-
-```sql
-CREATE TABLE enrollments (
-    id INTEGER PRIMARY KEY,
-    miner_id TEXT NOT NULL,
-    epoch INTEGER NOT NULL,
-    hw_hash TEXT NOT NULL,
-    multiplier REAL NOT NULL,
-    first_attest INTEGER NOT NULL,
-    last_attest INTEGER NOT NULL,
-    UNIQUE(miner_id, epoch)
-);
-
-CREATE TABLE settlements (
-    id INTEGER PRIMARY KEY,
-    epoch INTEGER NOT NULL UNIQUE,
-    timestamp INTEGER NOT NULL,
-    total_pot REAL NOT NULL,
-    total_distributed REAL NOT NULL,
-    miner_count INTEGER NOT NULL,
-    settlement_hash TEXT NOT NULL,
-    ergo_tx_id TEXT,
-    rewards_json TEXT NOT NULL
-);
-
-CREATE TABLE wallets (
-    miner_id TEXT PRIMARY KEY,
-    balance_rtc REAL NOT NULL DEFAULT 0.0,
-    total_earned REAL NOT NULL DEFAULT 0.0,
-    epochs_participated INTEGER NOT NULL DEFAULT 0,
-    first_epoch INTEGER,
-    last_epoch INTEGER
-);
+    A[Epoch has its 144 slots] --> B{epoch_state.settled = 1?}
+    B -- yes --> Z[Stop]
+    B -- no --> C[Read epoch_enroll for the epoch]
+    C --> D[Weight 0 for failed fingerprints]
+    D --> E{Any weight above 0?}
+    E -- no --> F[No rewards written; epoch stays unsettled]
+    E -- yes --> G[Integer split of the pot by weight]
+    G --> H[Write balances, ledger, epoch_rewards]
+    H --> I[Set epoch_state.settled = 1]
 ```
 
 ## 6. Edge cases
 
-| Case | Behavior |
+| Case | Behavior in code |
 | --- | --- |
-| **No enrolled miners** | Pot rolls over to the next epoch (`next_epoch_pot = 1.5 + 1.5`). Settlement recorded as `EMPTY_EPOCH`. |
-| **Single miner** | That miner receives the full 1.5 RTC pot regardless of multiplier. |
-| **Inactive miner** | Excluded if `last_attest` older than ~20 min at epoch close; earns nothing for that epoch. |
-| **Rounding drift** | Largest reward absorbs the residual so the distributed total equals the pot. |
+| No eligible miners | No rewards; `no_eligible_miners`. The pot does not roll over |
+| Single eligible miner | Receives the whole pot |
+| Failed fingerprint | Weight 0, no share |
+| Supply cap reached | Epoch marked settled with nothing distributed (`supply_cap_reached`) |
+| Settlement called twice | Second call returns `already_settled` |
 
-## 7. Settlement timeline (epoch 75 example)
+## 7. Ergo anchoring
 
-```
-2026-02-26 00:00:00 UTC  Epoch 75 starts
-2026-02-26 00:10:00 UTC  Slot 1  (10 miners attest)
-2026-02-26 00:20:00 UTC  Slot 2  (10 miners attest)
-...
-2026-02-26 23:50:00 UTC  Slot 143 (9 attest, 1 dropped)
-2026-02-27 00:00:00 UTC  Slot 144 — settlement triggered
-2026-02-27 00:01:23 UTC  Rewards calculated
-2026-02-27 00:02:45 UTC  Wallets credited
-2026-02-27 00:03:12 UTC  Settlement hash generated
-2026-02-27 00:04:56 UTC  Anchored to Ergo (TX: abc123...)
-2026-02-27 00:05:00 UTC  Epoch 76 starts
-```
+Anchoring is separate from settlement. `settle_epoch_rip200` does not call
+it. `node/rustchain_ergo_anchor.py` periodically commits RustChain state to
+an Ergo chain and stores, in the box registers, the RustChain height (R4), a
+commitment hash (R5) and a timestamp (R6). The node lists recorded anchors at
+`GET /anchor/list`. This document does not describe a "settlement hash"; an
+earlier draft did, and no such hash is computed in the settlement code.
 
-## 8. Monitoring
+## 8. Checking a settlement
 
 ```bash
-# Watch settlement in node logs
-tail -f /var/log/rustchain/node.log | grep SETTLEMENT
+# Current epoch and how many miners are enrolled
+curl -sk https://50.28.86.131/epoch
 
-# Query a past settlement
-curl -sk https://50.28.86.131/rewards/epoch/75
-
-# Confirm your balance after settlement
-curl -sk "https://50.28.86.131/wallet/balance?miner_id=scott"
+# Your balance
+curl -sk "https://rustchain.org/wallet/balance?miner_id=dual-g4-125"
 ```
 
-Node log lines look like:
+`GET /rewards/epoch/<epoch>` returns the per-miner `share_i64` and
+`share_rtc` of a settled epoch, but both public addresses refused it on
+2026-12-30 (see the [API reference](./api-reference.md#10-other-read-routes)).
+On the node itself:
 
+```sql
+SELECT miner_id, share_i64 FROM epoch_rewards WHERE epoch = ?;
 ```
-[2026-02-27 00:00:00] SETTLEMENT: Epoch 75 ended
-[2026-02-27 00:01:23] SETTLEMENT: 9 miners enrolled, total weight 7.7
-[2026-02-27 00:02:45] SETTLEMENT: Distributed 1.5 RTC
-[2026-02-27 00:04:56] SETTLEMENT: Anchored to Ergo (TX: abc123...)
-```
 
-### Troubleshooting
-
-- **Settlement delayed >10 min:** check Ergo node connectivity, that the
-  database is not locked, and node log errors.
-- **Reward seems wrong:** confirm you were active at epoch end
-  (`last_attest`), then compute `1.5 x (your_multiplier / total_weight)`.
-- **Missing reward:** check enrollment (`/lottery/eligibility?miner_id=NAME`),
-  that you attested in the last 20 minutes, and your wallet balance.
-
-## 9. Where settlement is enforced
+## 9. Where settlement is in the code
 
 | Concern | Location |
 | --- | --- |
-| RIP-200 reward settlement | `node/rewards_implementation_rip200.py` (`/rewards/settle`, `/wallet/balance`) |
-| Epoch route | `node/api_v1.py` (`/epoch`, `/epoch/current`, `/epoch/info`) |
-| Ergo anchoring | `node/rustchain_ergo_anchor.py` (`/anchor/*`) |
-| Historical settlement query | `/rewards/epoch/{epoch}` |
+| Settlement transaction, `POST /rewards/settle` | `node/rewards_implementation_rip200.py` (`settle_epoch_rip200`) |
+| Weights and the split | `node/rip_200_round_robin_1cpu1vote.py` (`calculate_epoch_rewards_time_aged`, `_distribute_reward_by_weight`) |
+| Automatic settlement, enrollment, `GET /epoch` | `node/rustchain_v2_integrated_v2.2.1_rip200.py` (`finalize_epoch`, `enroll_epoch`) |
+| Ergo anchoring | `node/rustchain_ergo_anchor.py` |
 
 ## 10. Further reading
 
-- [Protocol overview](./overview.md) — consensus and multipliers
-- [Attestation flow](./attestation-flow.md) — enrollment that feeds settlement
-- [Token economics](../token-economics.md) — supply, emissions, fees
-- [Glossary](./glossary.md) — epoch, pot, antiquity, micro-RTC
-- Repo-root canonical: [epoch-settlement.md](../epoch-settlement.md),
-  [tokenomics v1](../tokenomics_v1.md)
+- [Protocol overview](./overview.md)
+- [Attestation flow](./attestation-flow.md)
+- [Token economics](../token-economics.md)
+- [Glossary](./glossary.md)

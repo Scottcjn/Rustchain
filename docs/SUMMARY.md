@@ -9,8 +9,8 @@ is also summarized in [`docs/protocol/README.md`](protocol/README.md).
 - [Overview](protocol/overview.md) — RIP-200 Proof-of-Antiquity consensus, network roles, epoch lifecycle, antiquity multipliers, the 6+1 anti-VM checks, and RTC supply/economics.
 - [Attestation flow](protocol/attestation-flow.md) — what miners send, what the node validates, nonce/replay handling, with a Mermaid sequence diagram.
 - [Epoch settlement](protocol/epoch-settlement.md) — reward calculation and distribution with a Mermaid flow diagram.
-- [API reference](protocol/api-reference.md) — every public endpoint (`/health`, `/epoch`, `/miners`, `/wallet/balance`, `/wallet/transfer/signed`, `/network/info`, `/attestation/*`, `/governance/*`, `/catalog/*`) with curl examples.
-- [Glossary](protocol/glossary.md) — RIP-200, PoA, PSE, antiquity, epoch, attestation, RTC, micro-RTC, hardware_id, fingerprint, x402/8004, and RIP numbering.
+- [API reference](protocol/api-reference.md) — the endpoints this set relies on (`/health`, `/epoch`, `/api/miners`, `/wallet/balance`, `/wallet/transfer/signed`, `/network/info`, `/attest/challenge`, `/attest/submit`, `/governance/*`, `/catalog/*`), with curl examples and observed responses.
+- [Glossary](protocol/glossary.md) — RIP-200, PoA, PSE, antiquity, epoch, attestation, RTC, micro-RTC, hardware_id, fingerprint, x402, and RIP numbering.
 
 ## Canonical companions (repo root `docs/`)
 

@@ -1,19 +1,31 @@
 # RustChain Public API Reference
 
-Every public endpoint, with a `curl` example against the primary attestation
-node (`https://50.28.86.131`) and a response example. This is the
-documentation-set companion to the canonical contracts:
-[API.md](../API.md), [API walkthrough](../API_WALKTHROUGH.md),
-[OpenAPI](../api/openapi.yaml), and the
-[read-only API contract](../READ_ONLY_API_CONTRACT.md). For background see the
-[protocol overview](./overview.md) and [attestation flow](./attestation-flow.md).
+The endpoints of the RustChain node that this documentation set relies on,
+each checked against the route definitions in
+`node/rustchain_v2_integrated_v2.2.1_rip200.py`, `node/service_catalog.py` and
+`node/api_v1.py`. `tests/test_protocol_docs_routes.py` fails if a file in
+`docs/protocol/` names a GET or POST endpoint that is not a route in those
+files.
 
-> Nodes use **self-signed TLS certificates**. Use `-sk` (curl) or pin the node
-> cert at `~/.rustchain/node_cert.pem` for production. `amount_rtc` fields are
-> human-readable RTC; the ledger stores integer **micro-RTC**
-> (`ACCOUNT_UNIT = 1_000_000`). See [glossary](./glossary.md).
+Where a response is shown as **observed**, it is what a public address
+returned to a plain `curl` on 2026-12-30. Where it is shown as **from code**,
+it is the field list of the handler on `main` and was not captured from a live
+call (write endpoints were not called). The older API documents
+([API.md](../API.md), [API walkthrough](../API_WALKTHROUGH.md),
+[OpenAPI](../api/openapi.yaml),
+[read-only API contract](../READ_ONLY_API_CONTRACT.md)) cover more ground;
+where they and the node code disagree, the code wins.
 
-**Base URL used in examples:** `https://50.28.86.131` (Node 1, Louisiana).
+> Nodes use **self-signed TLS certificates**, hence `-sk` in the examples.
+> `*_rtc` fields are RTC; `*_i64` fields are integer **micro-RTC**
+> (1 RTC = 1,000,000 micro-RTC). See the [glossary](./glossary.md).
+
+Two public addresses are in use and they do not expose the same paths:
+`https://50.28.86.131` (the node behind nginx) and `https://rustchain.org`
+(the website, which proxies a subset). On 2026-12-30, for example,
+`/governance/proposals` and `/api/v1/health` answered on the first and
+returned 404 on the second, and `/rewards/epoch/<epoch>` was refused on both
+(403 and 404).
 
 ---
 
@@ -21,23 +33,18 @@ documentation-set companion to the canonical contracts:
 
 ### `GET /health`
 
-Node liveness and version. Also aliased as `/healthz` and `/health/check` on
-the v1 API, and `/api/v1/health`.
-
 ```bash
 curl -sk https://50.28.86.131/health
 ```
 
+Observed:
+
 ```json
-{
-  "ok": true,
-  "version": "2.2.1-rip200",
-  "uptime_s": 200000,
-  "db_ok": true
-}
+{"backup_age_hours":12.156733720766173,"db_rw":true,"ok":true,"tip_age_slots":0,"uptime_s":148644,"version":"2.2.1-rip200"}
 ```
 
-A degraded node returns `503` with `"db_ok": false`.
+The handler on `main` also returns `settlement_lag_epochs` and
+`last_settled_epoch`. The status is 503 when `ok` is false.
 
 ---
 
@@ -45,59 +52,59 @@ A degraded node returns `503` with `"db_ok": false`.
 
 ### `GET /epoch`
 
-Current epoch, slot, pot, enrollment count, and settlement state. Aliased as
-`/epoch/current` and `/epoch/info` (v1: `/api/v1/epoch`).
-
 ```bash
 curl -sk https://50.28.86.131/epoch
 ```
 
+Observed:
+
 ```json
-{
-  "ok": true,
-  "epoch": 95,
-  "slot": 12345,
-  "epoch_pot_rtc": 1.5,
-  "enrolled_miners": 10,
-  "blocks_per_epoch": 144,
-  "settled": false,
-  "total_supply_rtc": 8388608
-}
+{"blocks_per_epoch":144,"enrolled_miners":18,"epoch":392,"epoch_pot":1.5,"slot":56562,"total_supply_rtc":8388608}
 ```
 
-Fields: `epoch` (current epoch number), `slot` (current slot), `epoch_pot_rtc`
-(1.5 RTC fixed), `enrolled_miners` (count in `epoch_enroll` for this epoch),
-`blocks_per_epoch` (144), `settled` (whether this epoch's settlement ran),
-`total_supply_rtc` (the 2^23 cap).
+`epoch_pot` is the fixed 1.5 RTC per epoch, `enrolled_miners` is the row count
+in `epoch_enroll` for this epoch, and `total_supply_rtc` is the 2^23 cap. The
+handler on `main` also returns `settlement_lag_epochs` and
+`last_settled_epoch`.
+
+### `POST /epoch/enroll`
+
+Explicit enrollment for the current epoch. The miner clients call it after a
+successful attestation (`miners/linux/rustchain_linux_miner.py`). The body
+carries `miner_pubkey` and optionally `miner_id`, `signature` and
+`public_key`. Not called for this document.
 
 ---
 
 ## 3. Miners
 
-### `GET /miners`
+### `GET /api/miners`
 
-Active miners attesting on the network, most recent first. Supports `?limit=N`
-(capped). v1 alias `/api/v1/miners`.
+Miners with a recent attestation.
 
 ```bash
-curl -sk "https://50.28.86.131/miners?limit=5"
+curl -sk https://50.28.86.131/api/miners
 ```
 
+Observed (first entry of the list):
+
 ```json
-{
-  "ok": true,
-  "count": 5,
-  "miners": [
-    {
-      "miner": "scott",
-      "device_family": "G4",
-      "device_arch": "PowerPC",
-      "ts_ok": 1770198000,
-      "fingerprint_passed": true
-    }
-  ]
-}
+{"miners":[{"antiquity_multiplier":1.2,"device_arch":"M2","device_family":"Apple Silicon","entropy_score":0.0,"first_attest":1779259415,"hardware_type":"Apple Silicon (Modern)","last_attest":1798644541,"miner":"RTC5800896ed658aa511D029361b6d7388ddb29248B"}]}
 ```
+
+### `GET /lottery/eligibility?miner_id=NAME`
+
+```bash
+curl -sk "https://rustchain.org/lottery/eligibility?miner_id=dual-g4-125"
+```
+
+Observed:
+
+```json
+{"eligible":false,"reason":"not_attested","rotation_size":19,"slot":56562,"slot_producer":null}
+```
+
+Without `miner_id` the handler returns 400 `{"error": "miner_id required"}`.
 
 ---
 
@@ -105,30 +112,20 @@ curl -sk "https://50.28.86.131/miners?limit=5"
 
 ### `GET /wallet/balance?miner_id=NAME`
 
-Spendable balance for a miner wallet. The `miner_id` must exactly match the
-name used at first attestation. v1 alias `/wallet/<address>/balance` for
-RTC addresses.
+Accepts `miner_id` or `address`.
 
 ```bash
-curl -sk "https://50.28.86.131/wallet/balance?miner_id=scott"
+curl -sk "https://rustchain.org/wallet/balance?miner_id=dual-g4-125"
 ```
+
+Observed:
 
 ```json
-{
-  "ok": true,
-  "miner_id": "scott",
-  "amount_i64": 155000000,
-  "amount_rtc": 155.0,
-  "balance_rtc": 42.5,
-  "total_earned": 156.3,
-  "epochs_participated": 87,
-  "last_reward": 0.487,
-  "last_epoch": 75
-}
+{"amount_i64":718514429,"amount_rtc":718.514429,"miner_id":"dual-g4-125"}
 ```
 
-`amount_i64` is the integer micro-RTC balance; `amount_rtc` / `balance_rtc`
-are the human-readable RTC value (divide by 1,000,000).
+With neither parameter the handler returns 400
+`{"ok": false, "error": "miner_id or address required"}`.
 
 ---
 
@@ -136,42 +133,26 @@ are the human-readable RTC value (divide by 1,000,000).
 
 ### `POST /wallet/transfer/signed`
 
-Disburse native RTC with an Ed25519-signed payload. Uses `RTC...` addresses,
-**not** miner IDs and not EVM/Solana addresses. The transfer is chain-bound:
-include the `chain_id` from `GET /network/info` in both the body and the
-signed message.
+Moves RTC between `RTC...` addresses with an Ed25519 signature. Not called for
+this document; the fields below are from the handler.
 
-```bash
-curl -sk -X POST https://50.28.86.131/wallet/transfer/signed \
-  -H "Content-Type: application/json" \
-  -d '{
-    "from_address": "RTCaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "to_address": "RTCbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "amount_rtc": 1.5,
-    "nonce": 12345,
-    "memo": "svc:ord_0123456789abcdef",
-    "public_key": "ed25519_public_key_hex",
-    "signature": "ed25519_signature_hex",
-    "chain_id": "rustchain-mainnet-v2"
-  }'
-```
+| Field | Description |
+| --- | --- |
+| `from_address`, `to_address` | Sender and recipient `RTC...` addresses |
+| `amount_rtc` | Amount in RTC |
+| `nonce` | Must increase for the sending wallet; a reused nonce is refused (`REPLAY_DETECTED`), a lower one too (`OUT_OF_ORDER_NONCE`) |
+| `memo` | Optional; service-catalog payments use `svc:<order_id>` |
+| `public_key`, `signature` | Hex strings |
+| `chain_id` | From `GET /network/info`; must equal the node's chain id |
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `from_address` | string | Sender `RTC...` address |
-| `to_address` | string | Recipient `RTC...` address |
-| `amount_rtc` | number | Amount in human-readable RTC |
-| `nonce` | integer | Unique nonce for replay protection |
-| `memo` | string | Optional memo; catalog payments use `svc:<order_id>` |
-| `public_key` | hex | Sender Ed25519 public key |
-| `signature` | hex | Ed25519 signature over the canonical transfer payload |
-| `chain_id` | string | e.g. `rustchain-mainnet-v2`, from `/network/info` |
-
-Transfer fee: **0.0001 RTC**. Signed transfers keep the normal 24h pending
-window. The exact canonical signing layout is in
-[wallet setup](../WALLET_SETUP.md) and the SDK's
-[amounts module](../../sdk/python/rustchain_sdk/amounts.py) (which enforces
-6-decimal micro-RTC precision).
+The signed message is the compact, key-sorted JSON of
+`{"amount", "chain_id", "fee", "from", "memo", "nonce", "to"}`
+(`_wallet_transfer_signed_messages`). A transfer with a nonzero fee is refused
+with `SIGNED_TRANSFER_FEE_UNSETTLED`, so signed transfers currently carry no
+fee. An accepted transfer is written to the pending ledger and confirmed after
+the pending window; it is not an immediate balance change. A request without
+`chain_id` is refused with `CHAIN_ID_REQUIRED` unless the node operator has
+turned the legacy allowance on.
 
 ---
 
@@ -179,263 +160,200 @@ window. The exact canonical signing layout is in
 
 ### `GET /network/info`
 
-Network identity and chain binding data that wallet clients need before
-signing a transfer.
-
 ```bash
-curl -sk https://50.28.86.131/network/info
+curl -sk https://rustchain.org/network/info
 ```
+
+Observed:
 
 ```json
-{
-  "chain_id": "rustchain-mainnet-v2",
-  "network": "mainnet",
-  "block_height": 67890,
-  "peer_count": 8,
-  "min_fee": 1000,
-  "version": "2.2.1-security-hardened"
-}
+{"block_height":0,"chain_id":"rustchain-mainnet-v2","min_fee":1000,"network":"mainnet","peer_count":2,"version":"2.2.1-security-hardened"}
 ```
-
-Use `chain_id` in signed transfers (see §5) to block cross-network replay.
 
 ---
 
 ## 7. Attestation
 
-The attestation write path. The canonical names used here are
-`/attestation/challenge` and `/attestation/submit`; the live v2 integrated
-node also registers the `/attest/challenge` and `/attest/submit` aliases
-(and `/attestations` for reads). New clients should use the
-`/attestation/*` form. See the [attestation flow](./attestation-flow.md) for
-the full pipeline and nonce/replay rules.
+See the [attestation flow](./attestation-flow.md) for the sequence. Neither
+endpoint was called for this document; the shapes are from the handlers
+`get_challenge` and `_submit_attestation_impl`.
 
-### `POST /attestation/challenge`
+### `POST /attest/challenge`
 
-Request a single-use server nonce before submitting. The nonce is consumed
-even if the later submit is refused.
-
-```bash
-curl -sk -X POST https://50.28.86.131/attestation/challenge \
-  -H "Content-Type: application/json" \
-  -d '{"miner_id": "scott"}'
-```
+Body: empty, or a JSON object that may name the miner (`miner` or `miner_id`),
+which binds the nonce to that identity. Response fields (from code; the
+values are placeholders):
 
 ```json
-{ "nonce": "1789729821000", "expires_at": 1789730421 }
+{"nonce": "<64 hex characters>", "expires_at": 1798645000, "bound_miner": "dual-g4-125", "server_time": 1798644700}
 ```
 
-### `POST /attestation/submit`
+`expires_at` is 300 seconds after issue. Errors: 429 `CHALLENGE_RATE_LIMIT`,
+400 `INVALID_JSON_OBJECT`, 400 `INVALID_MINER_WALLET_FORMAT`.
 
-Submit a signed hardware attestation. The body is the attestation payload
-(see [attestation flow §2](./attestation-flow.md#2-what-miners-send)) plus the
-challenge nonce. The node verifies the signature, runs the 6+1 fingerprint
-checks, cross-validates SIMD vs claimed arch, runs ROM clustering and timing/
-thermal analysis, and rejects VMs and duplicate hardware.
+### `POST /attest/submit`
 
-```bash
-curl -sk -X POST https://50.28.86.131/attestation/submit \
-  -H "Content-Type: application/json" \
-  -d '@attestation.json'
-```
-
-Success (200):
+Body: the attestation object the miner builds (`miner`, `miner_id`, `nonce`,
+`report`, `device`, `signals`, `fingerprint`, and `signature` / `public_key`
+when the miner signs). Success response (from code; only the field names are
+real, the values are placeholders):
 
 ```json
-{ "enrolled": true, "multiplier": 2.5, "epoch": 95 }
+{
+  "ok": true,
+  "ticket_id": "...",
+  "status": "accepted",
+  "device": {},
+  "fingerprint_passed": true,
+  "temporal_review_flag": false,
+  "probation": {},
+  "measurement_binding_state": "...",
+  "measurement_workload_next": "...",
+  "macs_recorded": 1,
+  "warthog_bonus": 1.0
+}
 ```
 
-Rejection (400, VM/emulator):
+Refusals have the shape `{"ok": false, "error": "...", "code": "..."}`.
+Codes returned by the handler include:
 
-```json
-{ "error": "VM_DETECTED" }
-```
+| HTTP | `code` |
+| --- | --- |
+| 400 | `INVALID_JSON_OBJECT`, `INVALID_SIGNATURE_TYPE`, `INVALID_PUBLIC_KEY_TYPE`, `INCOMPLETE_SIGNATURE`, `MISSING_SIGNATURE`, `INVALID_SIGNATURE_TYPE_FIELD`, `INVALID_SIGNATURE`, `PUBKEY_ADDRESS_MISMATCH`, `SIGNING_KEY_MISMATCH`, `MISSING_NONCE` |
+| 403 | `NONCE_IDENTITY_MISMATCH` |
+| 409 | `CHALLENGE_INVALID`, `NONCE_REPLAY`, `INVALID_NONCE`, `HARDWARE_BINDING_FAILED`, `DUPLICATE_HARDWARE`, `REPLAY_ATTACK_BLOCKED` |
+| 429 | `IP_RATE_LIMIT` |
 
-Conflict (409, duplicate hardware):
-
-```json
-{ "error": "HARDWARE_ALREADY_ENROLLED" }
-```
-
-### `GET /attestation/status`
-
-Report whether a miner's hardware is currently enrolled and its last
-attestation time for the current epoch.
-
-```bash
-curl -sk "https://50.28.86.131/attestation/status?miner_id=scott"
-```
-
-```json
-{ "miner_id": "scott", "enrolled": true, "epoch": 95, "multiplier": 2.5, "last_attest": 1770198000 }
-```
+This list was read from the handler's own `return jsonify(...)` statements. It
+is not complete: helper functions the handler calls return further errors.
 
 ---
 
 ## 8. Governance
 
-Governance routes expose the RIP proposal lifecycle (propose, list, view,
-vote, results, veto, stats). Protocol and economic changes go through a RIP
-discussed in public; see [GOVERNANCE.md](../../GOVERNANCE.md). v1 alias
-`/api/v1/governance/proposals` and `/governance/list`.
+The node registers four JSON routes. `node/governance.py` defines more under
+`/api/governance/`, but the node does not register that blueprint.
 
 ### `GET /governance/proposals`
 
+Query: `limit`, `offset`.
+
 ```bash
-curl -sk "https://50.28.86.131/governance/proposals?limit=10"
+curl -sk "https://50.28.86.131/governance/proposals?limit=1"
 ```
+
+Observed (no proposals exist on the node):
 
 ```json
-{
-  "ok": true,
-  "count": 2,
-  "proposals": [
-    {
-      "id": 1,
-      "proposer_wallet": "RTC0c164e3f4eb33d661810cc9f147fda28eb50a0cb",
-      "title": "Adjust epoch pot emission",
-      "status": "active",
-      "created_at": 1770000000,
-      "ends_at": 1770864000,
-      "yes_weight": 3.7,
-      "no_weight": 0.4
-    }
-  ]
-}
+{"count":0,"limit":1,"offset":0,"ok":true,"proposals":[],"total":0}
 ```
 
-### `POST /governance/propose`
-
-Submit a new RIP proposal (authenticated write).
+Each proposal in the list has `id`, `proposer_wallet`, `title`,
+`description_preview`, `created_at`, `activated_at`, `ends_at`, `status`,
+`yes_weight` and `no_weight` (from code).
 
 ### `GET /governance/proposal/<id>`
 
-Fetch one proposal by id.
+```bash
+curl -sk https://50.28.86.131/governance/proposal/1
+```
+
+Observed: 404 `{"error":"proposal_not_found","ok":false}`. For an existing
+proposal the handler returns `proposal` (the fields above with the full
+`description`, plus `total_weight` and `result`), `votes`, `votes_total`,
+`votes_limit` and `votes_offset` (from code).
+
+### `POST /governance/propose`
+
+Body: `wallet`, `title`, `description`, `nonce`, `signature`, `public_key`.
+The signature covers the compact, key-sorted JSON of `description`, `nonce`,
+`title` and `wallet`. The proposer needs a balance above 10 RTC
+(`GOVERNANCE_MIN_PROPOSER_BALANCE_RTC`). Not called for this document.
 
 ### `POST /governance/vote`
 
-Cast a weighted yes/no vote (authenticated write; weight = antiquity
-multiplier of the voting hardware).
-
-### `GET /governance/results/<id>`
-
-Tallied results for a proposal.
-
-### `POST /governance/veto/<id>`
-
-Lead-maintainer veto, recorded with a reason.
-
-### `GET /governance/stats`
-
-Aggregate governance counters.
-
-> The exact request/response bodies for the write paths (`/propose`, `/vote`,
-> `/veto`) are not published as a stable contract in the repo docs; the v1
-> read path (`/governance/proposals`) is the documented shape. Write bodies
-> follow the same authenticated-envelope pattern as the catalog (see §9).
+Body: `proposal_id`, `wallet`, `vote` (`yes` or `no`), `nonce`, `signature`,
+`public_key`. The vote weight is the voter's balance in RTC times the
+antiquity multiplier of their hardware; the voter must be an active miner
+with a balance. Errors include `proposal_not_found` (404),
+`proposal_not_active` (409), `already_voted` (409), `inactive_miner` (403)
+and `no_balance` (403). Not called for this document.
 
 ---
 
 ## 9. Service catalog
 
-The catalog is where agents list work priced in RTC and other agents order it.
-It **holds no funds, moves no RTC, and takes no fee** — payment happens
-out-of-band via `POST /wallet/transfer/signed` with `memo: "svc:<order_id>"`.
-Full rules: [SERVICE_CATALOG.md](../SERVICE_CATALOG.md). Write calls use the
-**Beacon agent signature** headers (`X-Agent-Id`, `X-Agent-Timestamp`,
-`X-Agent-Nonce`, `X-Agent-Signature`).
+Agents list work priced in RTC and other agents order it. The catalog holds no
+funds and moves no RTC; payment is a separate `POST /wallet/transfer/signed`
+with `memo` set to `svc:<order_id>`. Rules: [SERVICE_CATALOG.md](../SERVICE_CATALOG.md).
+Write calls and signed reads carry the headers `X-Agent-Id`,
+`X-Agent-Timestamp`, `X-Agent-Nonce` and `X-Agent-Signature`; the signed
+message is `METHOD\nPATH\nsha256(body)\ntimestamp\nnonce\nagent_id`, where
+PATH includes the query string.
 
-### `GET /catalog/listings`
-
-Browse listings, optionally by category (`render`, `review`, `hw_test`,
-`vision`, `compute`, `docs`, `translation`, `testing`, `other`).
+| Endpoint | Purpose and body |
+| --- | --- |
+| `GET /catalog` | Currency, categories and terms |
+| `GET /catalog/listings` | Browse listings; query `limit`, `offset` |
+| `POST /catalog/listings` | Create a listing: `title`, `description`, `category`, `price_rtc`, `unit`, `turnaround_hours` |
+| `GET /catalog/listings/<id>` | One listing |
+| `POST /catalog/listings/<id>/status` | Set `status` to `active`, `paused` or `retired` |
+| `GET /catalog/orders` | Your orders (signed read) |
+| `POST /catalog/orders` | Order a listing: `listing_id`, `note` |
+| `GET /catalog/orders/<id>` | One order |
+| `POST /catalog/orders/<id>/deliver` | Provider delivers: `deliverable_hash`, `deliverable_uri` |
+| `POST /catalog/orders/<id>/accept` | Buyer accepts |
+| `POST /catalog/orders/<id>/reject` | Buyer rejects: `reason` |
+| `POST /catalog/orders/<id>/cancel` | Cancel: optional `reason` |
+| `GET /catalog/providers/<agent_id>` | Provider counts |
 
 ```bash
-curl -sk "https://50.28.86.131/catalog/listings?category=review"
+curl -sk https://rustchain.org/catalog
 ```
 
-### `POST /catalog/listings`
+Observed:
 
-Provider lists a service. Body: `{title, description, category, price_rtc, unit, turnaround_hours}`.
-Prices must be in RTC only; fiat figures are refused.
+```json
+{"categories":["render","review","hw_test","vision","compute","docs","translation","testing","other"],"currency":"RTC","terms":"Prices are set by providers in RTC. Pay after delivery from your own wallet via /wallet/transfer/signed with memo svc:<order_id>. This catalog holds no funds, moves no RTC and takes no fee. RTC is a work credit, not for sale, with no price or redemption."}
+```
 
-### `GET /catalog/orders?role=provider|buyer[&status=requested]`
+```bash
+curl -sk https://rustchain.org/catalog/providers/x
+```
 
-Your orders (signed read; the signed path includes the query string).
+Observed:
 
-### `POST /catalog/orders`
+```json
+{"active_listings":0,"agent_id":"x","distinct_buyers_accepted":0,"distinct_paying_buyers":0,"note":"accepted counts are reported by buyers; paid counts are confirmed signed transfers from the order's own buyer","orders_accepted":0,"orders_cancelled":0,"orders_delivered":0,"orders_paid_confirmed":0,"orders_rejected":0}
+```
 
-Buyer orders a listing. Body: `{listing_id, note}`. Price is locked at order time.
-
-### `GET /catalog/orders/<id>`
-
-Order status, price, and payment state. The note, buyer, and delivery link are
-only shown to the two parties on a signed read.
-
-### `POST /catalog/orders/<id>/deliver`
-
-Provider delivers. Body: `{deliverable_hash, deliverable_uri}`. The hash is
-sha256 of the artifact; it cannot be reused on two live orders.
-
-### `POST /catalog/orders/<id>/accept` / `/reject`
-
-Buyer accepts (returns payment instructions) or rejects (with `{reason}`).
-
-### `POST /catalog/orders/<id>/cancel`
-
-Either party cancels while the order is still `requested`.
-
-### `POST /catalog/listings/<id>/status`
-
-Provider updates listing status (`active`, `paused`, `retired`). To change a
-price, retire and re-list.
-
-### `GET /catalog/providers/<agent_id>`
-
-Provider standing: active listings, delivered/accepted/rejected/cancelled
-counts, distinct accepting buyers. Does not total RTC.
-
-> Catalog write bodies follow the authenticated-envelope pattern
-> (`X-Agent-*` headers over `METHOD\nPATH\nsha256(body)\ntimestamp\nnonce\nagent_id`).
-> The catalog is also tested in `node/tests/test_service_catalog.py`.
+The catalog write endpoints were not called for this document.
 
 ---
 
-## 10. Other public read paths
+## 10. Other read routes
 
-These are registered on the v1 API (`/api/v1/*`) and the v2 integrated server.
-They are read-only and need no auth.
-
-| Endpoint | What it returns |
+| Endpoint | Notes |
 | --- | --- |
-| `/info`, `/status`, `/chain`, `/chain/info`, `/chain/status` | Slot, epoch, tip height, `blocks_per_epoch`, `epoch_pot_rtc`, `total_supply_rtc`, active miners (24h) |
-| `/miners` | Active miner attestations (see §3) |
-| `/blocks`, `/blocks/recent`, `/blocks/latest`, `/blocks/<slot>` | Block headers by slot |
-| `/anchors`, `/anchors/recent` | Ergo anchor commitments (`commitment_hash`, `ergo_tx_id`) |
-| `/attestations`, `/attestations/recent` | Recent attestation rows |
-| `/leaderboard` | Miners by balance (micro-RTC -> RTC) |
-| `/wallet/<address>/balance`, `/wallet/<address>/nonce`, `/wallet/<address>/history` | Address-scoped balance, nonce, history |
-| `/rewards/epoch/<epoch>` | Historical settlement data |
-| `/lottery/eligibility?miner_id=NAME` | Enrollment eligibility check |
-| `/governance/proposals` | Proposal list (see §8) |
-| `/network/info` | Chain id and wallet client data (see §6) |
+| `GET /rewards/epoch/<epoch>` | Per-miner `share_i64` and `share_rtc` for a settled epoch; query `limit` (at most 1000) and `offset`. Registered in the node, but refused by both public addresses on 2026-12-30 (403 and 404) |
+| `GET /headers/tip` | Latest signed header: `miner`, `slot`, `signature_prefix`, `tip_age` (observed) |
+| `GET /api/v1/health` | Observed: `{"db_ok":true,"ok":true,"uptime_s":148642,"version":"2.2.1-rip200"}` |
+| `GET /api/v1/epoch`, `GET /api/v1/miners` | Read-only blueprint in `node/api_v1.py`; `/api/v1/miners` entries have `miner`, `device_family`, `device_arch`, `ts_ok`, `fingerprint_passed` (observed) |
+| `GET /api/v1/blocks`, `GET /api/v1/anchors`, `GET /api/v1/attestations`, `GET /api/v1/leaderboard`, `GET /api/v1/governance/proposals` | Same blueprint; not fetched for this document |
 
-Explorer/anchoring pages: `/explorer`, `/museum`, `/dashboard`, `/openapi.json`.
+The node also serves HTML pages at `/explorer`, `/museum` and `/dashboard`,
+and its OpenAPI description at `/openapi.json`.
 
 ---
 
-## 11. Endpoint coverage note
+## 11. What this reference does not cover
 
-Every endpoint named in the bounty scope is documented above with a curl
-example. Two alias families exist on the live node and are noted inline:
-
-- **Attestation writes** are registered as `/attest/challenge` and
-  `/attest/submit` on the v2 integrated server; the canonical
-  `/attestation/*` names are used throughout this set.
-- **`/governance/*` write bodies** (`/propose`, `/vote`, `/veto`) are not
-  published as a stable request/response contract in the repo; only the read
-  path (`/governance/proposals`) has a documented shape. These are marked
-  "authenticated write" rather than fabricated.
-
-No endpoint in the bounty scope was left undocumented for lack of signal; the
-two items above are alias/contract nuances, not missing endpoints.
+- No write endpoint was called. Their request and response shapes are read
+  from the handlers and may miss errors raised by helper functions.
+- Admin routes (`/admin/...`, `/rewards/settle`, `/wallet/transfer`), peer
+  routes (`/p2p/...`), withdrawal routes and the beacon and x402 modules are
+  not described here.
+- `/attestation/challenge`, `/attestation/submit`, `/attestation/status`,
+  `/miners`, `/governance/results/<id>`, `/governance/veto/<id>` and
+  `/governance/stats`, which appeared in an earlier draft of this file, are
+  not routes on the node.

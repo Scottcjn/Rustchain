@@ -1,5 +1,17 @@
 # RustChain Protocol Overview
 
+> **Other protocol and API documents in `docs/`.** This directory already
+> holds several descriptions of the same protocol, written at different times:
+> [PROTOCOL.md](../PROTOCOL.md), [PROTOCOL_v1.1.md](../PROTOCOL_v1.1.md),
+> [RUSTCHAIN_PROTOCOL.md](../RUSTCHAIN_PROTOCOL.md),
+> [PROTOCOL_BOUNTY_8.md](../PROTOCOL_BOUNTY_8.md), [API.md](../API.md),
+> [API_REFERENCE.md](../API_REFERENCE.md) and
+> [api-reference.md](../api-reference.md). They overlap with this set and
+> have not been reconciled with it. The endpoint names in `docs/protocol/`
+> are checked against the node's route definitions by
+> `tests/test_protocol_docs_routes.py`; the older files are not. Where any
+> document and the node code disagree, the code is right.
+
 RustChain is a **DePIN** (Decentralized Physical Infrastructure Network) Layer-1
 whose consensus rewards operators for keeping *real, physical* hardware alive.
 Instead of rewarding hash power (Proof-of-Work) or wealth (Proof-of-Stake),
@@ -26,7 +38,7 @@ below.
 | [Overview](./overview.md) | This file: consensus, roles, epochs, multipliers, anti-VM, RTC supply |
 | [Attestation flow](./attestation-flow.md) | What miners send, what nodes validate, nonce/replay handling, sequence diagram |
 | [Epoch settlement](./epoch-settlement.md) | Reward calculation and distribution, flow diagram |
-| [API reference](./api-reference.md) | Every public endpoint with curl examples |
+| [API reference](./api-reference.md) | The endpoints this set relies on, with curl examples and observed responses |
 | [Glossary](./glossary.md) | RIP-200, PoA, antiquity, epoch, attestation, RTC, micro-RTC, and more |
 | [Protocol diagrams](./diagrams.md) | Existing consensus/attestation and settlement diagrams |
 | [Canonical protocol spec](../PROTOCOL.md) | RIP-200 scope, trust model, security, API orientation |
@@ -95,14 +107,12 @@ through a new RIP. See [GOVERNANCE.md](../../GOVERNANCE.md).
 | Role | What it does | Where it is documented |
 | --- | --- | --- |
 | **Node** (attestation node) | Validates fingerprints, enrolls miners per epoch, runs settlement, anchors to Ergo. Holds the SQLite ledger. | [Attestation flow](./attestation-flow.md), [API reference](./api-reference.md) |
-| **Miner** | Runs on a physical machine, collects the 6+1 hardware checks, builds a fingerprint, signs it with Ed25519, and submits to a node every slot. | [Attestation flow](./attestation-flow.md), [hardware fingerprinting](../hardware-fingerprinting.md) |
+| **Miner** | Runs on a physical machine, runs the hardware fingerprint checks, builds an attestation and submits it to a node. | [Attestation flow](./attestation-flow.md), [hardware fingerprinting](../hardware-fingerprinting.md) |
 | **Attestation node** | The server-side role that cross-validates SIMD features against claimed architecture, runs ROM clustering, analyzes timing distributions, and flags thermal anomalies. | [Attestation flow](./attestation-flow.md) |
 
-The live network has attestation nodes at `50.28.86.131` (primary, Louisiana),
-`50.28.86.153` (secondary + BoTTube), and a lab IBM POWER8 S824 (ppc64le,
-512GB RAM) as the first non-x86 node. Two volunteer nodes (US Proxmox, Hong
-Kong CognetCloud) have come and gone. The node base URL used in examples is
-`https://50.28.86.131`.
+The node address used in examples is `https://50.28.86.131`. This document
+does not list the nodes in operation; ask the node itself
+(`GET /network/info`, `GET /health`).
 
 A **wallet** has two identities: a readable `miner_id` used for mining rewards
 and balance checks, and an `RTC...` Ed25519 address used for signed transfers.
@@ -119,30 +129,27 @@ validated, and finalized into ledger state.
 | Slots per epoch | 144 |
 | Epoch duration | ~24 h |
 | Epoch pot | 1.5 RTC (fixed, no halving) |
-| Settlement delay | ~5 min (Ergo anchoring) |
 
 Lifecycle per epoch:
 
-1. **Enrollment.** A miner submits a signed attestation (`POST
-   /attestation/submit`). The node verifies the signature, runs the 6+1
-   fingerprint checks, rejects VMs/emulators, and rejects duplicate hardware
-   already bound to another wallet. On success the device is enrolled for the
-   current epoch with its antiquity multiplier.
-2. **Per-slot attestation.** Miners keep attesting roughly every 10 minutes
-   (each slot). A device that stops attesting for ~20 minutes is treated as
-   inactive and excluded from settlement.
-3. **Epoch close.** At slot 144 the node collects enrolled miners, filters to
-   those active in the last 20 minutes, and computes total antiquity weight.
-4. **Reward distribution.** Each miner's reward is
-   `epoch_pot × (multiplier / total_weight)`, normalized so the distributed
-   total equals the pot. The full formula and edge cases (empty epoch rollover,
-   single miner, inactive exclusion) are in [epoch settlement](./epoch-settlement.md).
-5. **Ergo anchoring.** The settlement hash (SHA-256 over the canonical
-   settlement JSON) is written to an Ergo private chain box register (R4-R9)
-   for external immutability and timestamping. See
-   [BCOS.md](../../BCOS.md) for the certification/anchoring layer.
-6. **Wallet credit + next epoch.** Balances are credited; the epoch counter
-   increments and the next window opens.
+1. **Attestation.** A miner asks for a nonce (`POST /attest/challenge`) and
+   submits an attestation (`POST /attest/submit`). The node checks the
+   signature fields, the nonce, the hardware binding and the fingerprint
+   evidence. See the [attestation flow](./attestation-flow.md).
+2. **Enrollment.** An accepted attestation enrolls the miner for the current
+   epoch in the `epoch_enroll` table with a weight derived from its antiquity
+   multiplier. A miner whose fingerprint did not pass is enrolled with weight
+   zero.
+3. **Attestation lifetime.** An attestation counts as current for 24 hours
+   (`ATTESTATION_TTL = 86400` in `node/rip_200_round_robin_1cpu1vote.py`).
+4. **Settlement.** Once the epoch has its 144 slots, the pot is split among
+   the enrolled miners in proportion to weight, in integer micro-RTC, so the
+   shares sum to the pot exactly. Balances, the ledger and `epoch_rewards`
+   are written in one transaction and the epoch is marked settled. If no
+   miner has a weight above zero, nothing is distributed and nothing rolls
+   over. Details: [epoch settlement](./epoch-settlement.md).
+5. **Anchoring.** Separately from settlement, the node can commit its state
+   to an Ergo chain (`node/rustchain_ergo_anchor.py`).
 
 The settlement sequence is diagrammed in [epoch settlement](./epoch-settlement.md)
 and in the existing [protocol diagrams](./diagrams.md).
@@ -170,15 +177,11 @@ value as it ages" thesis.
 | Modern x86_64 | 0.8x | MODERN | Below par on purpose — for now |
 | Modern ARM NAS/SBC | 0.0005x | PENALTY | Cheap, farmable, penalized |
 
-A worked example (8 miners sharing a 1.5 RTC pot):
+The multipliers in this table are the base values in
+`node/rip_200_round_robin_1cpu1vote.py`; vintage bonuses decay as the chain
+ages. A worked split is in [epoch settlement](./epoch-settlement.md#4-splitting-the-pot).
 
-```
-G4 Mac (2.5x):     0.30 RTC
-G5 Mac (2.0x):     0.24 RTC
-Modern PC (1.0x):  0.12 RTC
-```
-
-The exact per-epoch formula and normalization are in
+The exact per-epoch formula is in
 [epoch settlement](./epoch-settlement.md). The full multiplier reference is in
 [token economics](../token-economics.md) and the repo-root [GLOSSARY.md](../GLOSSARY.md).
 
@@ -204,8 +207,8 @@ clustering** (multiple "different" machines with identical ROM hashes = an
 emulator farm), analyzes timing distributions (real oscillators have
 imperfections; synthetic ones are too perfect), and flags thermal anomalies.
 
-Enforcement: detected VMs/emulators receive **one billionth** of normal
-rewards — effectively zero. Real hardware only.
+Enforcement: a miner whose fingerprint does not pass is given weight zero at
+settlement and receives no share of the pot.
 
 Full check-by-check detail: [hardware fingerprinting](../hardware-fingerprinting.md)
 and the research notes in [`docs/attestation_fuzzing.md`](../attestation_fuzzing.md).
@@ -232,15 +235,15 @@ and the research notes in [`docs/attestation_fuzzing.md`](../attestation_fuzzing
 
 Total premine is **6%** (503,316 RTC = 4 × 125,829.12, one per founder
 wallet). Premine wallets carry a 1-year on-chain unlock delay. No VC pre-sale,
-no private allocation. Early miners were `pawnshop_g4_115` and `dual-g4-125`.
+no private allocation.
 
 ### Fees
 
 | Operation | Fee |
 | --- | --- |
-| Attestation | Free |
-| Transfer | 0.0001 RTC |
-| Withdrawal to Ergo | 0.001 RTC + Ergo tx fee |
+| Attestation | None |
+| Signed transfer | None at present: the node refuses a signed transfer that carries a nonzero fee (`SIGNED_TRANSFER_FEE_UNSETTLED`) |
+| Withdrawal | 0.01 RTC (`WITHDRAWAL_FEE` in the node) |
 
 ### Reference-rate note (the honest version)
 
@@ -266,13 +269,12 @@ unit is `0.000001` RTC.
 
 ## 7. Ergo anchoring and BCOS
 
-Blocks and epoch settlements are anchored to an **Ergo private chain** via
-register-based commitments (settlement hash in box register R4, label in R5,
-timestamp in R6). This gives external immutability and a timestamp without
-exposing the full RustChain ledger. The certification/verification layer is
-described in [BCOS.md](../../BCOS.md) (blockchain-certified open source, 44
-certs issued). RIP-0310 (Proof of Provenance) extends hardware-verified
-identity to published content.
+`node/rustchain_ergo_anchor.py` periodically commits RustChain state to an
+Ergo chain. Each anchor box stores the RustChain height in register R4, a
+commitment hash in R5 and a timestamp in R6. Anchoring is separate from
+settlement: the settlement code does not call it. The certification layer is
+described in [BCOS.md](../../BCOS.md). RIP-0310 (Proof of Provenance) extends
+hardware-verified identity to published content.
 
 ## 8. Where to go next
 
