@@ -80,6 +80,30 @@ def test_yaml_or_true(tmp_path):
     assert rc == 1 and "FG003" in out
 
 
+def test_unparseable_file_fails_closed(tmp_path):
+    rc, out = run(tmp_path, "def pay(:\n")
+    assert rc == 1, out
+    assert "FG000" in out
+    assert "1 finding(s) (1 HIGH, 0 MED)" in out
+
+
+def test_bom_file_is_still_linted(tmp_path):
+    """A leading UTF-8 BOM is valid Python; the real finding must still show."""
+    f = tmp_path / "m.py"
+    f.write_bytes(b"\xef\xbb\xbf" + textwrap.dedent("""
+        def verify_payment():
+            try:
+                return api_check()
+            except Exception:
+                return True
+    """).encode("utf-8"))
+    r = subprocess.run([sys.executable, str(LINT), str(f)],
+                       capture_output=True, text=True)
+    assert r.returncode == 1, r.stdout
+    assert "FG001" in r.stdout
+    assert "FG000" not in r.stdout
+
+
 # ---- precision: legitimate patterns MUST NOT be flagged -----------------------
 
 def test_import_error_is_not_flagged(tmp_path):
@@ -164,3 +188,30 @@ def test_diff_mode_ignores_legacy(tmp_path):
     assert r.returncode == 1
     assert "verify_new" in r.stdout
     assert "get_balance" not in r.stdout
+
+
+def test_diff_mode_unparseable_file_fails_closed(tmp_path):
+    repo = tmp_path
+    def git(*a): subprocess.run(["git", *a], cwd=repo, check=True,
+                                capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    (repo / "svc.py").write_text("def verify():\n    return True\n\nx = 1\n")
+    git("add", "-A"); git("commit", "-m", "base")
+    # The syntax error is reported on unchanged line 4; only line 3 is added.
+    (repo / "svc.py").write_text("def verify():\n    return True\n    if True:\nx = 1\n")
+    git("add", "-A"); git("commit", "-m", "break syntax")
+    r = subprocess.run([sys.executable, str(LINT), str(repo),
+                        "--diff", "HEAD~1", "--min-sev", "HIGH"],
+                       cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 1, r.stdout
+    assert "FG000" in r.stdout
+    assert "0 finding(s)" not in r.stdout
+
+
+def test_bom_on_clean_file_is_not_unparseable(tmp_path):
+    f = tmp_path / "m.py"
+    f.write_bytes(b"\xef\xbb\xbfimport json\n\nx = json.dumps({})\n")
+    r = subprocess.run([sys.executable, str(LINT), str(f), "--min-sev", "HIGH"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
+    assert "FG000" not in r.stdout

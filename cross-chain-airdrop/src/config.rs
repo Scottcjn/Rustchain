@@ -206,7 +206,13 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = AirdropConfig::default();
-        assert_eq!(config.node_url, "https://50.28.86.131");
+        // #2822 replaced the hardcoded node IP with RUSTCHAIN_NODE_URL and a
+        // localhost fallback. Check the fallback only when the variable is unset,
+        // so the test does not depend on the caller's environment.
+        if std::env::var("RUSTCHAIN_NODE_URL").is_err() {
+            assert_eq!(config.node_url, "http://localhost:8332");
+        }
+        assert_ne!(config.node_url, "https://50.28.86.131");
         assert_eq!(config.bridge_url, "http://localhost:8096");
         assert_eq!(config.min_wallet_age_seconds, 7 * 24 * 60 * 60);
         assert_eq!(config.min_github_age_seconds, 30 * 24 * 60 * 60);
