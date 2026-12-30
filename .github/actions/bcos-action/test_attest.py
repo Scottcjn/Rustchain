@@ -37,7 +37,7 @@ try:
     from nacl.signing import SigningKey  # noqa: F401
     from bcos_routes import init_bcos_table, register_bcos_routes
     HAVE_NODE = True
-except Exception:  # pragma: no cover - optional test dependencies
+except ImportError:  # pragma: no cover - optional test dependencies
     HAVE_NODE = False
 
 SEED = "11" * 32
