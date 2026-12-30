@@ -80,7 +80,31 @@ class FakeFollowup:
         self.messages.append((args, kwargs))
 
 
+_STUBBED_MODULES = (
+    "discord",
+    "discord.ext",
+    "discord.ext.commands",
+    "discord.app_commands",
+    "httpx",
+)
+
+
 def load_discord_bot_module():
+    # The bot is imported against stand-in discord/httpx modules. Put the real
+    # entries back afterwards: leaving a stand-in "httpx" in sys.modules broke
+    # any later test in the same run that imported a module using httpx.Client.
+    saved = {name: sys.modules.get(name) for name in _STUBBED_MODULES}
+    try:
+        return _load_discord_bot_module_with_stubs()
+    finally:
+        for name, original in saved.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
+
+
+def _load_discord_bot_module_with_stubs():
     fake_app_commands = SimpleNamespace(describe=lambda **_kwargs: (lambda func: func))
     sys.modules["discord"] = SimpleNamespace(
         app_commands=fake_app_commands,

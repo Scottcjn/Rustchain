@@ -594,83 +594,126 @@ class RustChainClient:
 
     async def governance_propose(
         self,
-        proposer: str,
-        proposal_type: str,
+        wallet: str,
+        title: str,
         description: str,
-        payload: Dict,
+        nonce: str,
+        signature: str,
+        public_key: str,
     ) -> Dict[str, Any]:
         """
-        Submit a governance proposal.
+        Submit a signed proposal to ``POST /governance/propose``.
 
-        Args:
-            proposer: Proposer's wallet address.
-            proposal_type: Type of proposal (e.g. "param_change", "treasury").
-            description: Human-readable description.
-            payload: Proposal-specific payload dict.
+        ``signature`` is the Ed25519 signature (hex) over
+        :func:`rustchain_sdk.governance.propose_message`, made with the key
+        whose address is ``wallet``. Use ``GovernanceManager.propose`` to
+        build and sign this in one step.
 
         Returns:
-            Proposal result with proposal_id.
+            ``{"ok": True, "proposal": {...}}`` (HTTP 201).
         """
         return await self._post_object(
             "/governance/propose",
             json_data={
-                "proposer": proposer,
-                "proposal_type": proposal_type,
+                "wallet": wallet,
+                "title": title,
                 "description": description,
-                "payload": payload,
+                "nonce": nonce,
+                "signature": signature,
+                "public_key": public_key,
             },
         )
 
     async def governance_vote(
         self,
-        voter: str,
         proposal_id: int,
+        wallet: str,
         vote: str,
+        nonce: str,
         signature: str,
+        public_key: str,
     ) -> Dict[str, Any]:
         """
-        Cast a vote on a governance proposal.
+        Submit a signed vote to ``POST /governance/vote``.
 
-        Args:
-            voter: Voter's wallet address.
-            proposal_id: ID of the proposal.
-            vote: Vote choice ("yes", "no", or "abstain").
-            signature: Ed25519 signature over the vote.
+        ``vote`` is ``"yes"`` or ``"no"``. ``signature`` is the Ed25519
+        signature (hex) over :func:`rustchain_sdk.governance.vote_message`.
+        Use ``GovernanceManager.vote`` to build and sign this in one step.
 
         Returns:
-            Vote submission result.
+            The node's answer, including ``vote_weight`` and the new tally.
         """
         return await self._post_object(
             "/governance/vote",
             json_data={
-                "voter": voter,
                 "proposal_id": proposal_id,
+                "wallet": wallet,
                 "vote": vote,
+                "nonce": nonce,
                 "signature": signature,
+                "public_key": public_key,
             },
         )
 
+    async def governance_proposals_page(
+        self, limit: Optional[int] = None, offset: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        One page from ``GET /governance/proposals``, newest first.
+
+        Returns:
+            ``{"ok", "total", "limit", "offset", "count", "proposals"}``.
+            Each proposal has ``description_preview``, not the full text;
+            use ``get_governance_proposal`` for that.
+        """
+        params: Dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = int(limit)
+        if offset is not None:
+            params["offset"] = int(offset)
+        return await self._get_object("/governance/proposals", params=params)
+
+    async def get_governance_proposal(
+        self,
+        proposal_id: int,
+        votes_limit: Optional[int] = None,
+        votes_offset: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        One proposal with its votes from ``GET /governance/proposal/<id>``.
+
+        Returns:
+            ``{"ok", "proposal", "votes", "votes_total", "votes_limit",
+            "votes_offset"}``.
+        """
+        params: Dict[str, Any] = {}
+        if votes_limit is not None:
+            params["votes_limit"] = int(votes_limit)
+        if votes_offset is not None:
+            params["votes_offset"] = int(votes_offset)
+        return await self._get_object(f"/governance/proposal/{int(proposal_id)}", params=params)
+
     async def list_governance_proposals(self, status: str = None) -> List[Dict[str, Any]]:
         """
-        List governance proposals.
+        List governance proposals (the node's first page, newest first).
 
         Args:
-            status: Optional filter: "active", "passed", "rejected", "executed".
+            status: Optional filter ("active", "passed", "failed"). The node
+                has no status parameter, so this filters the returned page
+                here; use ``governance_proposals_page`` to page through all.
 
         Returns:
             List of proposal dicts.
         """
-        params = {}
-        if status:
-            params["status"] = status
-        result = await self._get("/governance/proposals", params=params)
-        if isinstance(result, list):
-            return result
+        result = await self._get("/governance/proposals")
+        proposals: Any = result
         if isinstance(result, dict):
             proposals = result.get("proposals", [])
-            if isinstance(proposals, list):
-                return proposals
-        return []
+        if not isinstance(proposals, list):
+            return []
+        if status:
+            proposals = [p for p in proposals if isinstance(p, dict) and p.get("status") == status]
+        return proposals
 
     # ─────────────────────────────────────────────────────────────────
     # Explorer

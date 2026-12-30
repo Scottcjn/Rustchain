@@ -429,23 +429,62 @@ class TestRustChainClientGovernance:
 
     @pytest.mark.asyncio
     @respx.mock
-    async def test_governance_vote_success(self):
-        """governance_vote returns vote result."""
-        respx.post(f"{DEFAULT_NODE_URL}/governance/vote").mock(
+    async def test_list_governance_proposals_reads_the_node_page_object(self):
+        """The node answers with a page object; status is filtered here."""
+        route = respx.get(f"{DEFAULT_NODE_URL}/governance/proposals").mock(
             return_value=httpx.Response(200, json={
-                "proposal_id": 1,
-                "vote": "yes",
-                "result": "accepted",
+                "ok": True, "total": 2, "limit": 50, "offset": 0, "count": 2,
+                "proposals": [{"id": 2, "status": "active"}, {"id": 1, "status": "failed"}],
             })
         )
         async with RustChainClient() as client:
-            result = await client.governance_vote(
-                voter="RTCvoter",
-                proposal_id=1,
-                vote="yes",
-                signature="sighex",
+            everything = await client.list_governance_proposals()
+            active = await client.list_governance_proposals(status="active")
+        assert [p["id"] for p in everything] == [2, 1]
+        assert [p["id"] for p in active] == [2]
+        assert "status" not in route.calls[0].request.url.params
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_governance_posts_send_the_fields_the_node_reads(self):
+        propose = respx.post(f"{DEFAULT_NODE_URL}/governance/propose").mock(
+            return_value=httpx.Response(201, json={"ok": True, "proposal": {"id": 1}})
+        )
+        vote = respx.post(f"{DEFAULT_NODE_URL}/governance/vote").mock(
+            return_value=httpx.Response(200, json={"ok": True, "vote_weight": 1.0})
+        )
+        async with RustChainClient() as client:
+            created = await client.governance_propose(
+                wallet="RTCw", title="T", description="D", nonce="n", signature="aa", public_key="bb"
             )
-        assert result["result"] == "accepted"
+            voted = await client.governance_vote(
+                proposal_id=1, wallet="RTCw", vote="yes", nonce="m", signature="cc", public_key="bb"
+            )
+        assert created["proposal"]["id"] == 1 and voted["vote_weight"] == 1.0
+        assert json.loads(propose.calls[0].request.content) == {
+            "wallet": "RTCw", "title": "T", "description": "D",
+            "nonce": "n", "signature": "aa", "public_key": "bb",
+        }
+        assert json.loads(vote.calls[0].request.content) == {
+            "proposal_id": 1, "wallet": "RTCw", "vote": "yes",
+            "nonce": "m", "signature": "cc", "public_key": "bb",
+        }
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_governance_page_and_detail_paths_and_params(self):
+        page = respx.get(f"{DEFAULT_NODE_URL}/governance/proposals").mock(
+            return_value=httpx.Response(200, json={"ok": True, "proposals": []})
+        )
+        detail = respx.get(f"{DEFAULT_NODE_URL}/governance/proposal/7").mock(
+            return_value=httpx.Response(200, json={"ok": True, "proposal": {"id": 7}, "votes": []})
+        )
+        async with RustChainClient() as client:
+            await client.governance_proposals_page(limit=5, offset=10)
+            result = await client.get_governance_proposal(7, votes_limit=3)
+        assert dict(page.calls[0].request.url.params) == {"limit": "5", "offset": "10"}
+        assert dict(detail.calls[0].request.url.params) == {"votes_limit": "3"}
+        assert result["proposal"]["id"] == 7
 
 
 class TestRustChainClientAttestation:

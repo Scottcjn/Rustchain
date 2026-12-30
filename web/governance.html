@@ -16,34 +16,22 @@
 </head>
 <body>
   <h1>RustChain Governance</h1>
-  <p class="muted">Lifecycle: Draft → Active (7 days) → Passed/Failed. Voting uses signed Ed25519 payloads.</p>
+  <p class="muted">Lifecycle: Draft → Active (7 days) → Passed/Failed. Proposals and votes are signed Ed25519 requests; votes are yes or no, weighted by the node.</p>
+
+  <p class="muted">Requests are signed with your wallet key, so this page never asks for a seed phrase or a private key.
+  Sign on your own machine with the SDK command line, then paste the JSON it prints:</p>
+  <pre>rustchain governance propose "Title" "Description" --seed "..." --sign-only
+rustchain governance vote 1 yes --seed "..." --sign-only</pre>
 
   <div class="card">
     <h2>Create Proposal</h2>
-    <input id="p_miner" placeholder="Miner public key hex" />
-    <input id="p_title" placeholder="Title" />
-    <select id="p_type">
-      <option value="feature_activation">feature_activation</option>
-      <option value="parameter_change">parameter_change</option>
-      <option value="emergency">emergency</option>
-    </select>
-    <input id="p_param_key" placeholder="Parameter key (required for parameter_change)" />
-    <input id="p_param_value" placeholder="Parameter value (optional)" />
-    <textarea id="p_desc" rows="4" placeholder="Description"></textarea>
-    <input id="p_signature" placeholder="Signature hex for propose:<miner_id>:<timestamp>" />
+    <textarea id="p_signed" rows="8" placeholder='Signed proposal JSON: {"wallet", "title", "description", "nonce", "signature", "public_key"}'></textarea>
     <button onclick="createProposal()">Submit Proposal</button>
   </div>
 
   <div class="card">
     <h2>Vote</h2>
-    <input id="v_proposal" placeholder="Proposal ID" />
-    <input id="v_miner" placeholder="Miner public key hex" />
-    <select id="v_vote">
-      <option value="for">for</option>
-      <option value="against">against</option>
-      <option value="abstain">abstain</option>
-    </select>
-    <textarea id="v_sig" rows="3" placeholder="Signature hex for vote:<miner_id>:<timestamp>"></textarea>
+    <textarea id="v_signed" rows="8" placeholder='Signed vote JSON: {"proposal_id", "wallet", "vote", "nonce", "signature", "public_key"}'></textarea>
     <button onclick="submitVote()">Submit Vote</button>
   </div>
 
@@ -80,42 +68,57 @@ async function api(path, method='GET', body=null){
   return data;
 }
 
+const PROPOSE_FIELDS = ['wallet', 'title', 'description', 'nonce', 'signature', 'public_key'];
+const VOTE_FIELDS = ['proposal_id', 'wallet', 'vote', 'nonce', 'signature', 'public_key'];
+
+// Parse pasted JSON and keep only the fields the node reads. Returns null
+// (after showing why) when the text is not a complete signed request.
+function signedRequest(elementId, fields){
+  let parsed;
+  try {
+    parsed = JSON.parse(document.getElementById(elementId).value);
+  } catch (e) {
+    show({ok: false, error: 'not valid JSON'});
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    show({ok: false, error: 'expected a JSON object'});
+    return null;
+  }
+  const body = {};
+  for (const field of fields) {
+    if (parsed[field] === undefined || parsed[field] === null || parsed[field] === '') {
+      show({ok: false, error: `missing field: ${field}`});
+      return null;
+    }
+    body[field] = parsed[field];
+  }
+  return body;
+}
+
 async function createProposal(){
-  const timestamp = Math.floor(Date.now() / 1000);
-  await api('/api/governance/propose', 'POST', {
-    miner_id: document.getElementById('p_miner').value.trim(),
-    title: document.getElementById('p_title').value.trim(),
-    description: document.getElementById('p_desc').value.trim(),
-    proposal_type: document.getElementById('p_type').value,
-    parameter_key: document.getElementById('p_param_key').value.trim(),
-    parameter_value: document.getElementById('p_param_value').value.trim(),
-    timestamp,
-    signature: document.getElementById('p_signature').value.trim()
-  });
+  const body = signedRequest('p_signed', PROPOSE_FIELDS);
+  if (!body) return;
+  const result = await api('/governance/propose', 'POST', body);
   await loadProposals();
+  show(result);
 }
 
 async function submitVote(){
-  const timestamp = Math.floor(Date.now() / 1000);
-  await api('/api/governance/vote', 'POST', {
-    proposal_id: Number(document.getElementById('v_proposal').value.trim()),
-    miner_id: document.getElementById('v_miner').value.trim(),
-    vote: document.getElementById('v_vote').value,
-    timestamp,
-    signature: document.getElementById('v_sig').value.trim()
-  });
+  const body = signedRequest('v_signed', VOTE_FIELDS);
+  if (!body) return;
+  const result = await api('/governance/vote', 'POST', body);
   await loadProposals();
+  show(result);
 }
 
 async function loadProposals(){
-  const data = await api('/api/governance/proposals');
+  const data = await api('/governance/proposals');
   const list = document.getElementById('list');
   list.innerHTML = '';
   for (const p of (data.proposals || [])) {
-    p.proposer_wallet = p.proposed_by ?? p.proposer_wallet;
-    p.yes_weight = p.votes_for ?? p.yes_weight;
-    p.no_weight = p.votes_against ?? p.no_weight;
-    p.abstain_weight = p.votes_abstain ?? p.abstain_weight;
+    // The list route returns a preview; the full text is at /governance/proposal/<id>.
+    p.description = p.description ?? p.description_preview;
     const div = document.createElement('div');
     div.className = 'card';
     const idEl = document.createElement('b');
@@ -126,7 +129,7 @@ async function loadProposals(){
     const descEl = document.createElement('div');
     descEl.textContent = String(p.description ?? '');
     const tallyEl = document.createElement('div');
-    tallyEl.textContent = `yes=${safeNumber(p.yes_weight).toFixed(4)} no=${safeNumber(p.no_weight).toFixed(4)} abstain=${safeNumber(p.abstain_weight).toFixed(4)}`;
+    tallyEl.textContent = `yes=${safeNumber(p.yes_weight).toFixed(4)} no=${safeNumber(p.no_weight).toFixed(4)}`;
     div.appendChild(idEl);
     div.appendChild(document.createElement('br'));
     div.appendChild(mutedEl);
