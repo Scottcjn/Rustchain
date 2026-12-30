@@ -26,7 +26,7 @@ import sqlite3
 import time
 from hashlib import blake2b
 
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file, send_from_directory
 
 # Try to import PDF generator (optional — only needed for cert endpoint)
 try:
@@ -122,6 +122,29 @@ def _parse_bounded_int_arg(name: str, default: int, maximum: int):
         return None, jsonify({"error": "invalid_pagination", "message": f"{name} must be non-negative"}), 400
 
     return min(value, maximum), None, None
+
+
+def _badge_generator_dir(base_dir: str = None) -> str:
+    """Return the directory that holds the static badge-generator page.
+
+    Same rule as REPO_ROOT in rustchain_v2_integrated_v2.2.1_rip200.py: in the
+    repository this module lives in ``node/`` and ``web/`` is one level up; on
+    a deployed node the Python files sit flat in one directory and ``web/`` is
+    beside them.
+    """
+    if base_dir is None:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(base_dir) == "node":
+        root = os.path.abspath(os.path.join(base_dir, ".."))
+    else:
+        root = base_dir
+    return os.path.join(root, "web", "bcos")
+
+
+# Static badge-generator UI. The file is served from a fixed directory, never
+# from a caller-supplied path.
+BADGE_GENERATOR_DIR = _badge_generator_dir()
+BADGE_GENERATOR_FILE = "badge-generator.html"
 
 
 # ── BCOS Attestation Length Limits ─────────────────────────────────
@@ -416,6 +439,12 @@ def bcos_attest():
         import logging
         logging.exception("bcos_handler failed")
         return jsonify({"error": "internal_error"}), 500
+
+
+@bcos_bp.route("/bcos/badge-generator", methods=["GET"])
+def bcos_badge_generator():
+    """Serve the static BCOS badge generator web tool."""
+    return send_from_directory(BADGE_GENERATOR_DIR, BADGE_GENERATOR_FILE)
 
 
 @bcos_bp.route("/bcos/verify/<cert_id>", methods=["GET"])
