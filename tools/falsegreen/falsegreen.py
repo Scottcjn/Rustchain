@@ -13,6 +13,7 @@ bug). So each rule targets a specific, load-bearing shape and every finding prin
 the exact line, so a human verifies in seconds.
 
 Rules:
+  FG000  unparseable source — the file cannot be proven clean.
   FG001  except-block returns success  — `except ...: return True/[]/{}/0/None`
          with no re-raise, in a function whose name suggests a check/fetch/verify.
   FG002  status-code-only health check — reads `.status_code` / HTTP code but never
@@ -152,7 +153,9 @@ def check_py(path, text):
     try:
         tree = ast.parse(text)
     except SyntaxError as e:
-        return [(e.lineno or 0, "FG000", "SKIP", f"unparseable: {e.msg}", "")]
+        return [(e.lineno or 1, "FG000", "HIGH",
+                 f"unparseable Python — gate cannot prove this file clean: {e.msg}",
+                 "")]
     lines = text.splitlines()
     v = FG(lines)
     v.visit(tree)
@@ -235,7 +238,7 @@ def added_lines(base):
     out, cur = {}, None
     for ln in diff.splitlines():
         if ln.startswith("+++ b/"):
-            cur = os.path.join(root, ln[6:]); out.setdefault(cur, set())
+            cur = str(Path(root) / ln[6:]); out.setdefault(cur, set())
         elif ln.startswith("@@") and cur is not None:
             m = re.search(r"\+(\d+)(?:,(\d+))?", ln)
             if m:
@@ -268,18 +271,28 @@ def main():
     by_sev = {"HIGH": 0, "MED": 0}
     for fp in sorted(set(files)):
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            # utf-8-sig drops a leading byte-order mark. Python itself accepts a
+            # BOM at the start of a source file, so it must not make the file
+            # count as unparseable (FG000).
+            text = fp.read_text(encoding="utf-8-sig", errors="replace")
         except Exception:
             continue
         found = (check_py(fp, text) if fp.suffix == ".py"
                  else check_yaml(fp, text))
         for ln, rule, sev, msg, code in sorted(found):
-            if rule == "FG000":  # skip/parse note — suppress unless verbose
-                continue
             if only and rule not in only: continue
             if sev not in sev_ok: continue
-            if diff_map is not None and ln not in diff_map.get(str(fp), diff_map.get(os.path.abspath(fp), set())):
-                continue
+            if diff_map is not None:
+                changed_key = (str(fp) if str(fp) in diff_map else
+                               os.path.abspath(fp) if os.path.abspath(fp) in diff_map else None)
+                changed = diff_map.get(changed_key, set())
+                # SyntaxError can point at an unchanged line (or EOF), and a
+                # deletion-only edit can break syntax with no added line. An
+                # unparseable file in the delta means its changes were not linted.
+                if rule == "FG000" and changed_key is not None:
+                    pass
+                elif ln not in changed:
+                    continue
             print(f"{fp}:{ln}: [{rule}/{sev}] {msg}")
             if code: print(f"    {code}")
             total += 1
