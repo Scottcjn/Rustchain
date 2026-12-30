@@ -1,8 +1,8 @@
 """
-Vanity agent wallets + agent-hardware binding (bounty #30).
+Vanity agent labels + agent-hardware binding (bounty #30).
 
-A vanity address binds an *agent name* to a wallet *and* the physical machine
-that wallet was created on:
+A vanity *label* ties an agent name to a wallet's public key and to a machine
+fingerprint::
 
     RTC-<agent-name>-<hash>
 
@@ -10,29 +10,40 @@ where ``<hash>`` is the first 6 hex characters of::
 
     sha256(agent_name + hardware_fingerprint + public_key)
 
-The agent name is validated (alphanumeric, 3-20 chars) and checked against a
-small anti-impersonation blocklist (``admin``, ``system``, ...). The binding
-record (``bind_agent``) mixes the hardware fingerprint into its hash so the
-same agent name on a *different* machine produces a *different* binding hash:
-one agent per physical machine.
+The label is a display name. It is NOT a wallet address: the node only accepts
+``RTC`` + 40 hex characters, so never send RTC to a vanity label.
 
-All functions are pure/deterministic for a given (name, fingerprint, key) and
-never crash on missing hardware information (``hardware_fingerprint`` falls
-back gracefully to whatever ``platform``/``uuid``/``os`` can report).
+The hardware fingerprint is computed on the client from values the client
+reports about itself. Nothing verifies it, so the binding record documents a
+claim; it does not enforce "one agent per physical machine".
+
+Key handling rules for this module:
+
+* private keys only ever come from the wallet's own secret (a seed phrase) or
+  from ``secrets`` -- never from public inputs such as the agent name;
+* there is no fallback when ``cryptography`` is missing: deriving a public key
+  raises instead of inventing one;
+* raw keypair seeds must be exactly 32 bytes (no padding, no truncation).
 """
 
 import hashlib
 import os
 import platform
-import random
+import secrets
 import uuid
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .wallet import RustChainWallet, _load_ed25519
+from .wallet import (
+    RustChainWallet,
+    _BIP39_WORDLIST,
+    _expand_entropy_for_word_count,
+    _load_ed25519,
+    _to_words,
+)
 
 #: Agent names that are reserved for system wallets and must be rejected
-#: (case-insensitive) to prevent impersonation.
+#: (case-insensitive, exact match) to prevent impersonation.
 BLOCKED_AGENT_NAMES = frozenset({
     "admin",
     "system",
@@ -44,6 +55,9 @@ BLOCKED_AGENT_NAMES = frozenset({
     "treasury",
     "bot",
 })
+
+#: Bytes of entropy per mined candidate (128 bits -> a 12-word seed phrase).
+MINE_ENTROPY_BYTES = 16
 
 _AGENT_NAME_RE = None
 
@@ -111,44 +125,50 @@ def hardware_fingerprint() -> str:
 
 
 def _seed_to_bytes(seed: Any) -> bytes:
-    """Normalize a keypair seed to at most 32 bytes without crashing."""
-    if isinstance(seed, bytes):
-        data = seed
-    elif isinstance(seed, int):
-        if seed < 0:
-            data = b""
-        else:
-            length = max(1, (seed.bit_length() + 7) // 8)
-            data = seed.to_bytes(length, byteorder="big")
+    """Return a 32-byte Ed25519 keypair seed, or raise ``ValueError``.
+
+    Accepts exactly 32 raw bytes or exactly 64 hex characters. Anything else is
+    rejected: padding a short seed with zeros would produce a guessable key.
+    """
+    if isinstance(seed, (bytes, bytearray)):
+        data = bytes(seed)
     elif isinstance(seed, str):
         stripped = seed.strip()
-        if len(stripped) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in stripped) and len(stripped) <= 64:
-            try:
-                data = bytes.fromhex(stripped)
-            except ValueError:
-                data = stripped.encode("utf-8")
-        else:
-            data = stripped.encode("utf-8")
+        if len(stripped) != 64:
+            raise ValueError("keypair seed must be 32 bytes (64 hex characters)")
+        try:
+            data = bytes.fromhex(stripped)
+        except ValueError:
+            raise ValueError("keypair seed must be 32 bytes (64 hex characters)") from None
     else:
-        data = str(seed).encode("utf-8")
-    return (data[:32] if len(data) >= 32 else data.ljust(32, b"\x00"))
+        raise ValueError("keypair seed must be 32 raw bytes or 64 hex characters")
+    if len(data) != 32:
+        raise ValueError("keypair seed must be exactly 32 bytes")
+    return data
 
 
 def _seed_to_pubkey_hex(seed: Any) -> str:
-    """Derive a deterministic public-key hex string from a keypair seed.
+    """Derive the Ed25519 public-key hex for a 32-byte keypair seed.
 
-    Prefers real Ed25519 (so bindings line up with the wallet's key type);
-    falls back to a sha256-derived stand-in if ``cryptography`` is missing so
-    ``bind_agent`` never crashes.
+    Raises if ``cryptography`` is unavailable; there is no stand-in key.
     """
-    seed_bytes = _seed_to_bytes(seed)
-    try:
-        Ed25519PrivateKey, Encoding, PublicFormat = _load_ed25519()
-        priv = Ed25519PrivateKey.from_private_bytes(seed_bytes[:32])
-        pub = priv.public_key()
-        return pub.public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
-    except Exception:
-        return hashlib.sha256(b"rustchain-vanity-pubkey:" + seed_bytes[:32]).hexdigest()
+    return _derive_pubkey_bytes(_seed_to_bytes(seed)).hex()
+
+
+def _normalize_public_key(public_key: Any) -> str:
+    """Validate a 32-byte Ed25519 public key given as hex; return lowercase hex."""
+    if not isinstance(public_key, str):
+        raise ValueError("public key must be a hex string")
+    stripped = public_key.strip().lower()
+    if len(stripped) != 64 or any(c not in "0123456789abcdef" for c in stripped):
+        raise ValueError("public key must be 32 bytes (64 hex characters)")
+    return stripped
+
+
+def address_from_public_key(public_key: str) -> str:
+    """Native wallet address (``RTC`` + 40 hex) for a public key hex string."""
+    pub = bytes.fromhex(_normalize_public_key(public_key))
+    return RustChainWallet.ADDRESS_PREFIX + hashlib.sha256(pub).hexdigest()[:40]
 
 
 def compute_vanity_hash(agent_name: str, fingerprint: str, public_key: str) -> str:
@@ -157,8 +177,8 @@ def compute_vanity_hash(agent_name: str, fingerprint: str, public_key: str) -> s
     return hashlib.sha256(payload).hexdigest()[:6]
 
 
-def format_vanity_address(agent_name: str, fingerprint: str, public_key: str) -> str:
-    """Deterministic vanity address ``RTC-<agent-name>-<hash>``."""
+def format_vanity_label(agent_name: str, fingerprint: str, public_key: str) -> str:
+    """Deterministic vanity label ``RTC-<agent-name>-<hash>`` (not an address)."""
     return f"RTC-{agent_name}-{compute_vanity_hash(agent_name, fingerprint, public_key)}"
 
 
@@ -170,16 +190,20 @@ def _derive_pubkey_bytes(private_key: bytes) -> bytes:
 
 
 def _wallet_from_entropy(entropy: bytes) -> "RustChainWallet":
-    """Build a wallet from raw entropy bytes (used by the mine loop).
+    """Build a normal seed-phrase wallet from 16 bytes of entropy.
 
-    The public key is derived exactly once and passed to the wallet so the
-    address and the vanity hash reuse the same derivation (the mine loop runs
-    this thousands of times).
+    Mirrors ``RustChainWallet.create`` so a mined wallet can be restored from
+    its 12-word seed phrase like any other wallet.
     """
-    private_key = entropy[:32]
-    pub = _derive_pubkey_bytes(private_key)
-    address = RustChainWallet.ADDRESS_PREFIX + hashlib.sha256(pub).hexdigest()[:40]
-    return RustChainWallet(address=address, private_key=private_key, public_key=pub)
+    if not isinstance(entropy, (bytes, bytearray)) or len(entropy) != MINE_ENTROPY_BYTES:
+        raise ValueError(f"entropy source must return exactly {MINE_ENTROPY_BYTES} bytes")
+    words = _to_words(_expand_entropy_for_word_count(bytes(entropy), 12), _BIP39_WORDLIST)
+    return RustChainWallet.from_seed_phrase(words)
+
+
+def _secure_entropy() -> bytes:
+    """Default candidate entropy: the operating system's secure generator."""
+    return secrets.token_bytes(MINE_ENTROPY_BYTES)
 
 
 def generate_vanity_wallet(
@@ -187,18 +211,19 @@ def generate_vanity_wallet(
     fingerprint: str,
     strength: int = 128,
 ) -> Tuple["RustChainWallet", str]:
-    """Create a wallet and return it together with its computed vanity address.
+    """Create a wallet and return it together with its vanity label.
 
     Returns:
-        ``(wallet, vanity_address)`` where ``vanity_address`` is
-        ``RTC-<agent_name>-<6 hex>`` derived from the wallet's public key.
+        ``(wallet, vanity_label)`` where ``vanity_label`` is
+        ``RTC-<agent_name>-<6 hex>`` derived from the wallet's public key. The
+        caller owns the wallet and must store its seed phrase.
     """
     validate_agent_name(agent_name)
     if strength not in (128, 256):
         raise ValueError("Strength must be 128 (12 words) or 256 (24 words)")
     wallet = RustChainWallet.create(strength=strength)
-    vanity_address = format_vanity_address(agent_name, fingerprint, wallet.public_key_hex)
-    return wallet, vanity_address
+    vanity_label = format_vanity_label(agent_name, fingerprint, wallet.public_key_hex)
+    return wallet, vanity_label
 
 
 def _prefix_match_len(value: str, prefix: str) -> int:
@@ -214,76 +239,96 @@ def mine_vanity_prefix(
     fingerprint: str,
     prefix: str,
     limit: int = 20000,
-    rng: Optional[random.Random] = None,
+    entropy_source: Optional[Callable[[], bytes]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Try up to ``limit`` random keypairs for a vanity address matching ``prefix``.
+    """Try up to ``limit`` fresh wallets for a vanity label matching ``prefix``.
 
-    ``prefix`` is matched against the 6-hex ``hash`` tail of the vanity address
-    (and, as a convenience, against the full vanity address). Matching is
-    case-insensitive.
+    ``prefix`` is matched (case-insensitively) against the 6-hex ``hash`` tail
+    of the vanity label.
 
     Returns a dict describing the best match (longest prefix match, then
-    lexicographically smallest vanity address for a deterministic tie-break),
-    or ``None`` when ``limit`` candidates are exhausted without a match.
+    lexicographically smallest label for a deterministic tie-break), or
+    ``None`` when ``limit`` candidates are exhausted without a match.
 
-    ``rng`` defaults to ``random.Random()``; injecting a seeded
-    ``random.Random(42)`` makes the search deterministic for tests.
+    The returned dict contains ``seed_phrase`` -- the SECRET that controls
+    ``wallet_address``. Store it safely and never log or print it.
+
+    ``entropy_source`` is a callable returning 16 bytes per candidate. It
+    defaults to ``secrets.token_bytes``; only tests should pass anything else.
+    A predictable source produces keys an attacker can regenerate.
     """
     validate_agent_name(agent_name)
     if not isinstance(prefix, str) or prefix == "":
         raise ValueError("prefix must be a non-empty string")
-    if rng is None:
-        rng = random.Random()
+    if entropy_source is None:
+        entropy_source = _secure_entropy
     limit = max(0, int(limit))
     prefix_norm = prefix.lower()
 
-    candidates = []
+    best: Optional[Tuple[int, str, Dict[str, Any]]] = None
     attempts = 0
     for _ in range(limit):
-        wallet = _wallet_from_entropy(rng.randbytes(32))
+        wallet = _wallet_from_entropy(entropy_source())
         pubkey_hex = wallet.public_key_hex
         h = compute_vanity_hash(agent_name, fingerprint, pubkey_hex)
-        vanity_address = format_vanity_address(agent_name, fingerprint, pubkey_hex)
         attempts += 1
-        if h.startswith(prefix_norm) or vanity_address.startswith(prefix_norm):
-            match_len = _prefix_match_len(h, prefix_norm)
-            candidates.append(
-                (
-                    match_len,
-                    vanity_address,
-                    {
-                        "vanity_address": vanity_address,
-                        "wallet_address": wallet.address,
-                        "public_key": pubkey_hex,
-                        "hash": h,
-                        "agent_name": agent_name,
-                        "fingerprint": fingerprint,
-                        "attempts": attempts,
-                    },
-                )
-            )
+        if not h.startswith(prefix_norm):
+            continue
+        vanity_label = format_vanity_label(agent_name, fingerprint, pubkey_hex)
+        match_len = _prefix_match_len(h, prefix_norm)
+        if best is not None and (-match_len, vanity_label) >= (-best[0], best[1]):
+            continue
+        seed_words: List[str] = list(wallet.seed_phrase)
+        best = (
+            match_len,
+            vanity_label,
+            {
+                "vanity_label": vanity_label,
+                "wallet_address": wallet.address,
+                "public_key": pubkey_hex,
+                "hash": h,
+                "agent_name": agent_name,
+                "fingerprint": fingerprint,
+                "attempts": attempts,
+                "seed_phrase": seed_words,
+            },
+        )
 
-    if not candidates:
+    if best is None:
         return None
-    best = min(candidates, key=lambda c: (-c[0], c[1]))
     return best[2]
 
 
-def bind_agent(agent_name: str, fingerprint: str, keypair_seed: Any) -> Dict[str, str]:
-    """Bind an agent name to a keypair on a specific hardware fingerprint.
+def bind_agent(
+    agent_name: str,
+    fingerprint: Optional[str],
+    keypair_seed: Any = None,
+    public_key: Optional[str] = None,
+) -> Dict[str, str]:
+    """Record an agent name against a wallet public key and a fingerprint.
 
-    The returned ``binding_hash`` mixes ``agent_name``, ``fingerprint`` and the
-    derived ``public_key`` so the *same* agent name on a *different* machine
-    (different fingerprint) produces a *different* binding hash (one agent per
-    physical machine).
+    Give exactly one of ``public_key`` (64 hex characters, preferred) or
+    ``keypair_seed`` (the wallet's own 32-byte private key). The seed must be
+    the wallet's real secret; never derive it from the agent name, the
+    fingerprint or any other public value.
+
+    The returned ``binding_hash`` mixes ``agent_name``, ``fingerprint`` and
+    ``public_key``, so the same name with a different fingerprint gives a
+    different hash. The fingerprint is self-reported and unverified.
 
     Returns:
-        ``{"agent_name", "fingerprint", "public_key", "binding_hash"}``
+        ``{"agent_name", "fingerprint", "public_key", "binding_hash"}`` -- all
+        public values; the seed is never returned.
     """
     validate_agent_name(agent_name)
+    if (keypair_seed is None) == (public_key is None):
+        raise ValueError("give exactly one of keypair_seed or public_key")
     if fingerprint is None:
         fingerprint = hardware_fingerprint()
-    public_key = _seed_to_pubkey_hex(keypair_seed)
+    if public_key is not None:
+        public_key = _normalize_public_key(public_key)
+    else:
+        public_key = _seed_to_pubkey_hex(keypair_seed)
     binding_hash = hashlib.sha256(
         (agent_name + fingerprint + public_key).encode("utf-8")
     ).hexdigest()

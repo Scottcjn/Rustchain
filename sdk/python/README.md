@@ -82,10 +82,10 @@ rustchain miners list
 rustchain attest <wallet_address> --seed "word1 word2 ..."
 ```
 
-## Vanity agent wallets & hardware binding
+## Vanity agent labels & hardware binding
 
-Vanity addresses bind an *agent name* to a wallet **and** the machine that
-wallet was created on:
+A vanity **label** ties an *agent name* to a wallet's public key and a machine
+fingerprint:
 
 ```
 RTC-<agent-name>-<hash>
@@ -94,67 +94,88 @@ RTC-<agent-name>-<hash>
 where `<hash>` is the first 6 hex characters of
 `sha256(agent_name + hardware_fingerprint + public_key)`.
 
+> **A vanity label is a display name, not a wallet address.** The node only
+> accepts `RTC` + 40 hex characters. Never send RTC to a vanity label; use the
+> `wallet_address` shown beside it.
+
+What this does and does not give you:
+
+- The hash is 6 hex characters (24 bits), so two agents can share a label.
+  Treat it as a nickname, never as proof of identity.
+- The hardware fingerprint is a sha256 of `platform.uname()`, `uuid.getnode()`
+  and `os.cpu_count()`, **computed on the client and not verified by anyone**.
+  It can be passed in as any string. A binding record therefore documents a
+  claim; it does not enforce "one agent per physical machine".
+- The blocklist is an exact, case-insensitive match. `admin` is rejected;
+  `Admin1` is not.
+
 Agent name rules:
 
 - alphanumeric only (`A-Z`, `a-z`, `0-9`), 3-20 characters
 - rejected (clean `ValueError`, never a traceback) if too short/long or
   non-alphanumeric
-- anti-impersonation blocklist (case-insensitive): `admin`, `system`,
-  `node`, `miner`, `faucet`, `rustchain`, `foundation`, `treasury`, `bot`
+- reserved names (case-insensitive): `admin`, `system`, `node`, `miner`,
+  `faucet`, `rustchain`, `foundation`, `treasury`, `bot`
 
-The hardware fingerprint is a sha256 hex of `platform.uname()`,
-`uuid.getnode()` and `os.cpu_count()`, computed defensively so it never
-crashes when a field is unavailable.
+Key handling:
 
-The agent-hardware binding record mixes the fingerprint into its hash, so the
-same agent name on a **different** machine produces a **different** binding
-hash (one agent per physical machine).
+- Labels and binding records are computed for a wallet **you already hold**
+  (its seed phrase or public key). No key is ever derived from the agent name,
+  the fingerprint or any other public value.
+- Mining draws every candidate from `secrets.token_bytes`. The mined wallet is
+  an ordinary 12-word seed-phrase wallet.
+- `cryptography` is required. There is no fallback key if it is missing, and
+  raw keypair seeds must be exactly 32 bytes.
 
 ```python
 from rustchain_sdk.vanity import (
     validate_agent_name,
     hardware_fingerprint,
-    format_vanity_address,
+    format_vanity_label,
     generate_vanity_wallet,
     mine_vanity_prefix,
     bind_agent,
 )
 
-fp = hardware_fingerprint()                 # stable sha256 hex for this machine
-wallet, addr = generate_vanity_wallet("alpha", fp)   # (RustChainWallet, "RTC-alpha-<6hex>")
-addr = format_vanity_address("alpha", fp, wallet.public_key_hex)
+fp = hardware_fingerprint()                 # self-reported sha256 hex for this machine
+wallet, label = generate_vanity_wallet("alpha", fp)   # (RustChainWallet, "RTC-alpha-<6hex>")
+label = format_vanity_label("alpha", fp, wallet.public_key_hex)
 
-# Mine for a vanity address whose 6-hex hash starts with a prefix (deterministic
-# when a seeded random.Random is injected via `rng`):
-match = mine_vanity_prefix("alpha", fp, "a", limit=20000, rng=random.Random(42))
+# Mine a new wallet whose 6-hex hash starts with a prefix. The result contains
+# "seed_phrase": that is the wallet's secret. Store it; never log or print it.
+match = mine_vanity_prefix("alpha", fp, "a", limit=20000)
 
-# Agent-hardware binding record (same name + different fingerprint -> different
-# binding_hash):
-record = bind_agent("alpha", fp, keypair_seed)
+# Binding record for a wallet you hold (public values only):
+record = bind_agent("alpha", fp, public_key=wallet.public_key_hex)
 # {"agent_name": "alpha", "fingerprint": fp, "public_key": "...", "binding_hash": "..."}
 ```
 
 ### CLI
 
 ```bash
-# Vanity address (+ wallet address) for an agent name
-rustchain vanity address --name alpha
-rustchain vanity address --name alpha --fingerprint <hex> --prefix a --json
+# Vanity label for an existing wallet (give --seed or --public-key)
+rustchain vanity label --name alpha --public-key <64 hex>
+rustchain vanity label --name alpha --seed "word1 word2 ..." --prefix a --json
 
-# Agent-hardware binding record
-rustchain vanity bind --name alpha --json
+# Binding record for an existing wallet (public values only)
+rustchain vanity bind --name alpha --public-key <64 hex> --json
 
-# Mine for a vanity address whose hash starts with a prefix
-rustchain vanity mine --name alpha --prefix a --limit 20000 --json
+# Mine a NEW wallet whose vanity hash starts with a prefix. --out is required:
+# the seed phrase is written there (new file, mode 0600, never overwritten)
+# and is never printed.
+rustchain vanity mine --name alpha --prefix a --limit 20000 --out alpha.wallet.json --json
 ```
+
+The `--out` file holds the seed phrase **unencrypted**, in the same shape as
+`RustChainWallet.export()`. Move it somewhere safe and keep it private.
 
 `--json` output keys:
 
 | command | keys |
 |---|---|
-| `vanity address` | `command`, `agent_name`, `fingerprint`, `vanity_address`, `wallet_address`, `public_key`, `prefix`, `prefix_match` |
+| `vanity label` | `command`, `agent_name`, `fingerprint`, `vanity_label`, `wallet_address`, `public_key`, `prefix`, `prefix_match` |
 | `vanity bind` | `command`, `agent_name`, `fingerprint`, `public_key`, `binding_hash` |
-| `vanity mine` | `command`, `agent_name`, `fingerprint`, `prefix`, `found`, `vanity_address`, `wallet_address`, `public_key`, `hash`, `attempts` (when found) / `found: false` + `attempts` when exhausted |
+| `vanity mine` | `command`, `agent_name`, `fingerprint`, `prefix`, `found`, `vanity_label`, `wallet_address`, `public_key`, `hash`, `attempts`, `wallet_file` (when found) / `found: false` + `attempts` when exhausted |
 
 Validation errors exit with code 1 and a message on stderr; with `--json` the
 error is `{"error": "..."}` on stderr (never a traceback).

@@ -13,7 +13,7 @@ Usage:
 """
 
 import asyncio
-import hashlib
+import os
 import sys
 import json
 from typing import Optional
@@ -24,10 +24,10 @@ from .client import DEFAULT_NODE_URL, RustChainClient
 from .wallet import RustChainWallet
 from . import __version__
 from .exceptions import RustChainError, TransferResultUnknownError
-from . import vanity
 from .vanity import (
+    address_from_public_key,
     bind_agent,
-    format_vanity_address,
+    format_vanity_label,
     hardware_fingerprint,
     mine_vanity_prefix,
     validate_agent_name,
@@ -495,9 +495,6 @@ async def _attest(wallet_address: str, seed_phrase: list, node: str, as_json: bo
         sys.exit(1)
 
 
-# Allow running as `python -m rustchain_sdk.cli`
-if __name__ == "__main__":
-    main()
 
 
 def _vanity_error(message: str, as_json: bool) -> None:
@@ -509,66 +506,83 @@ def _vanity_error(message: str, as_json: bool) -> None:
     sys.exit(1)
 
 
+def _vanity_public_key(seed_phrase: Optional[str], public_key: Optional[str]) -> str:
+    """Resolve the wallet public key for a vanity command.
+
+    Exactly one of ``--seed`` (the wallet's seed phrase, same convention as
+    ``wallet send``) or ``--public-key`` must be given. The key always belongs
+    to a wallet the caller already holds; nothing here invents one.
+    """
+    if (seed_phrase is None) == (public_key is None):
+        raise ValueError("give exactly one of --seed or --public-key")
+    if public_key is not None:
+        # address_from_public_key validates the hex and length.
+        address_from_public_key(public_key)
+        return public_key.strip().lower()
+    return RustChainWallet.from_seed_phrase(seed_phrase.split()).public_key_hex
+
+
+_VANITY_SEED_HELP = (
+    "Seed phrase of the wallet to label (space-separated words). "
+    "Used only to derive the public key; never printed."
+)
+_VANITY_PUBKEY_HELP = "Public key of the wallet to label (64 hex characters)."
+_VANITY_FP_HELP = (
+    "Hardware fingerprint hex (default: computed on this machine). "
+    "Self-reported and not verified by the node."
+)
+
+
 @main.group(name="vanity")
 def vanity_group():
-    """Vanity agent wallets and agent-hardware binding."""
+    """Vanity agent labels and agent-hardware binding records.
+
+    A vanity label (RTC-<name>-<hash>) is a display name, NOT a wallet
+    address. Never send RTC to it.
+    """
     pass
 
 
-@vanity_group.command(name="address")
-@click.option(
-    "--name",
-    "agent_name",
-    required=True,
-    help="Agent name (alphanumeric, 3-20 chars).",
-)
-@click.option(
-    "--fingerprint",
-    default=None,
-    help="Hardware fingerprint hex (default: computed from this machine).",
-)
-@click.option(
-    "--prefix",
-    default=None,
-    help="Optional prefix to check against the vanity hash.",
-)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Output as JSON.",
-)
-def vanity_address(agent_name: str, fingerprint: Optional[str], prefix: Optional[str], as_json: bool):
-    """Compute the vanity address for an agent name (+ wallet address)."""
+@vanity_group.command(name="label")
+@click.option("--name", "agent_name", required=True, help="Agent name (alphanumeric, 3-20 chars).")
+@click.option("--seed", "seed_phrase", default=None, help=_VANITY_SEED_HELP)
+@click.option("--public-key", "public_key", default=None, help=_VANITY_PUBKEY_HELP)
+@click.option("--fingerprint", default=None, help=_VANITY_FP_HELP)
+@click.option("--prefix", default=None, help="Optional prefix to check against the vanity hash.")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def vanity_label(
+    agent_name: str,
+    seed_phrase: Optional[str],
+    public_key: Optional[str],
+    fingerprint: Optional[str],
+    prefix: Optional[str],
+    as_json: bool,
+):
+    """Compute the vanity label for an agent name and an existing wallet."""
     try:
         validate_agent_name(agent_name)
-    except ValueError as e:
-        _vanity_error(str(e), as_json)
-        return
-
-    fp = fingerprint or hardware_fingerprint()
-    try:
-        wallet = RustChainWallet.create(strength=128)
-        vanity_addr = format_vanity_address(agent_name, fp, wallet.public_key_hex)
+        pubkey = _vanity_public_key(seed_phrase, public_key)
+        fp = fingerprint or hardware_fingerprint()
+        label = format_vanity_label(agent_name, fp, pubkey)
+        wallet_address = address_from_public_key(pubkey)
     except Exception as e:
         _vanity_error(str(e), as_json)
         return
 
     prefix_match = False
     if prefix:
-        hash_tail = vanity_addr.rsplit("-", 1)[-1]
-        prefix_match = hash_tail.startswith(prefix.lower()) or vanity_addr.startswith(prefix)
+        prefix_match = label.rsplit("-", 1)[-1].startswith(prefix.lower())
 
     if as_json:
         click.echo(
             json.dumps(
                 {
-                    "command": "vanity_address",
+                    "command": "vanity_label",
                     "agent_name": agent_name,
                     "fingerprint": fp,
-                    "vanity_address": vanity_addr,
-                    "wallet_address": wallet.address,
-                    "public_key": wallet.public_key_hex,
+                    "vanity_label": label,
+                    "wallet_address": wallet_address,
+                    "public_key": pubkey,
                     "prefix": prefix,
                     "prefix_match": prefix_match,
                 },
@@ -576,49 +590,41 @@ def vanity_address(agent_name: str, fingerprint: Optional[str], prefix: Optional
             )
         )
     else:
-        click.echo(f"Vanity address: {vanity_addr}")
-        click.echo(f"Wallet address: {wallet.address}")
-        click.echo(f"Fingerprint:  {fp}")
+        click.echo(f"Vanity label:   {label}  (display name, not an address)")
+        click.echo(f"Wallet address: {wallet_address}")
+        click.echo(f"Fingerprint:    {fp}")
         if prefix:
             click.echo(f"Prefix '{prefix}': {'match' if prefix_match else 'no match'}")
 
 
 @vanity_group.command(name="bind")
-@click.option(
-    "--name",
-    "agent_name",
-    required=True,
-    help="Agent name (alphanumeric, 3-20 chars).",
-)
-@click.option(
-    "--fingerprint",
-    default=None,
-    help="Hardware fingerprint hex (default: computed from this machine).",
-)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Output as JSON.",
-)
-def vanity_bind(agent_name: str, fingerprint: Optional[str], as_json: bool):
-    """Print the agent-hardware binding record for an agent name."""
+@click.option("--name", "agent_name", required=True, help="Agent name (alphanumeric, 3-20 chars).")
+@click.option("--seed", "seed_phrase", default=None, help=_VANITY_SEED_HELP)
+@click.option("--public-key", "public_key", default=None, help=_VANITY_PUBKEY_HELP)
+@click.option("--fingerprint", default=None, help=_VANITY_FP_HELP)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def vanity_bind(
+    agent_name: str,
+    seed_phrase: Optional[str],
+    public_key: Optional[str],
+    fingerprint: Optional[str],
+    as_json: bool,
+):
+    """Print the agent-hardware binding record for an existing wallet.
+
+    The record holds public values only (name, fingerprint, public key, hash).
+    """
     try:
         validate_agent_name(agent_name)
-    except ValueError as e:
+        pubkey = _vanity_public_key(seed_phrase, public_key)
+        fp = fingerprint or hardware_fingerprint()
+        record = bind_agent(agent_name, fp, public_key=pubkey)
+    except Exception as e:
         _vanity_error(str(e), as_json)
         return
 
-    fp = fingerprint or hardware_fingerprint()
-    # Deterministic keypair seed derived from (agent_name, fingerprint) so
-    # the same identity on the same machine always yields the same record.
-    seed = hashlib.sha256(f"{agent_name}|{fp}".encode("utf-8")).digest()
-    record = bind_agent(agent_name, fp, seed)
-
     if as_json:
-        click.echo(
-            json.dumps({"command": "vanity_bind", **record}, indent=2)
-        )
+        click.echo(json.dumps({"command": "vanity_bind", **record}, indent=2))
     else:
         click.echo(f"Agent:        {record['agent_name']}")
         click.echo(f"Fingerprint:  {record['fingerprint']}")
@@ -626,38 +632,60 @@ def vanity_bind(agent_name: str, fingerprint: Optional[str], as_json: bool):
         click.echo(f"Binding hash: {record['binding_hash']}")
 
 
+def _write_secret_file(path: str, payload: dict) -> None:
+    """Write ``payload`` as JSON to a NEW file readable only by the owner.
+
+    ``O_EXCL`` refuses to overwrite an existing file (or follow a symlink to
+    one), and the 0o600 mode is applied at creation so the secret is never
+    briefly world-readable.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+
+
 @vanity_group.command(name="mine")
-@click.option(
-    "--name",
-    "agent_name",
-    required=True,
-    help="Agent name (alphanumeric, 3-20 chars).",
-)
+@click.option("--name", "agent_name", required=True, help="Agent name (alphanumeric, 3-20 chars).")
 @click.option(
     "--prefix",
     "prefix",
     required=True,
     help="Desired prefix (matched against the vanity hash, case-insensitive).",
 )
+@click.option("--limit", "limit", type=int, default=20000, help="Maximum wallets to try.")
 @click.option(
-    "--limit",
-    "limit",
-    type=int,
-    default=20000,
-    help="Maximum keypairs to try.",
+    "--out",
+    "out_path",
+    default=None,
+    help=(
+        "Required. New file to receive the mined wallet (seed phrase, UNENCRYPTED, "
+        "mode 0600). Refuses to overwrite. The seed phrase is never printed."
+    ),
 )
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Output as JSON.",
-)
-def vanity_mine(agent_name: str, prefix: str, limit: int, as_json: bool):
-    """Mine for a vanity address whose hash starts with the given prefix."""
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def vanity_mine(agent_name: str, prefix: str, limit: int, out_path: Optional[str], as_json: bool):
+    """Mine a NEW wallet whose vanity hash starts with the given prefix.
+
+    The mined wallet's seed phrase is written to --out and nowhere else.
+    Without --out the command refuses to run, because a wallet address whose
+    key was thrown away would lose anything sent to it.
+    """
     try:
         validate_agent_name(agent_name)
     except ValueError as e:
         _vanity_error(str(e), as_json)
+        return
+
+    if not out_path:
+        _vanity_error(
+            "--out PATH is required: the mined wallet's seed phrase must be saved, "
+            "or its address would be unspendable",
+            as_json,
+        )
+        return
+    if os.path.lexists(out_path):
+        _vanity_error(f"refusing to overwrite existing file: {out_path}", as_json)
         return
 
     fp = hardware_fingerprint()
@@ -677,14 +705,32 @@ def vanity_mine(agent_name: str, prefix: str, limit: int, as_json: bool):
                         "fingerprint": fp,
                         "prefix": prefix,
                         "found": False,
-                        "attempts": int(limit),
+                        "attempts": max(0, int(limit)),
                     },
                     indent=2,
                 )
             )
         else:
-            click.echo(f"No vanity address matching prefix '{prefix}' found in {limit} tries.")
+            click.echo(f"No vanity label matching prefix '{prefix}' found in {limit} tries.")
             click.echo(f"Fingerprint: {fp}")
+        return
+
+    public = {k: v for k, v in result.items() if k != "seed_phrase"}
+    try:
+        _write_secret_file(
+            out_path,
+            {
+                "version": 1,
+                "address": result["wallet_address"],
+                "seed_phrase": result["seed_phrase"],
+                "vanity_label": result["vanity_label"],
+                "agent_name": agent_name,
+                "fingerprint": fp,
+                "public_key": result["public_key"],
+            },
+        )
+    except OSError as e:
+        _vanity_error(f"could not write {out_path}: {e.strerror or e}", as_json)
         return
 
     if as_json:
@@ -692,20 +738,27 @@ def vanity_mine(agent_name: str, prefix: str, limit: int, as_json: bool):
             json.dumps(
                 {
                     "command": "vanity_mine",
-                    "agent_name": agent_name,
-                    "fingerprint": fp,
                     "prefix": prefix,
                     "found": True,
-                    "vanity_address": result["vanity_address"],
-                    "wallet_address": result["wallet_address"],
-                    "public_key": result["public_key"],
-                    "hash": result["hash"],
-                    "attempts": result["attempts"],
+                    "vanity_label": public["vanity_label"],
+                    "wallet_address": public["wallet_address"],
+                    "public_key": public["public_key"],
+                    "hash": public["hash"],
+                    "agent_name": agent_name,
+                    "fingerprint": fp,
+                    "attempts": public["attempts"],
+                    "wallet_file": out_path,
                 },
                 indent=2,
             )
         )
     else:
-        click.echo(f"Vanity address: {result['vanity_address']}")
-        click.echo(f"Wallet address: {result['wallet_address']}")
-        click.echo(f"Fingerprint:  {fp}")
+        click.echo(f"Vanity label:   {public['vanity_label']}  (display name, not an address)")
+        click.echo(f"Wallet address: {public['wallet_address']}")
+        click.echo(f"Fingerprint:    {fp}")
+        click.echo(f"Wallet file:    {out_path}  (unencrypted seed phrase; keep it secret)")
+
+
+# Allow running as `python -m rustchain_sdk.cli`
+if __name__ == "__main__":
+    main()
