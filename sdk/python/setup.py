@@ -18,6 +18,7 @@ setup(
     entry_points={
         "console_scripts": [
             "rustchain=rustchain_sdk.cli:main",
+            "rustchain-wallet=rustchain_sdk.cli:main",
         ],
     },
     description="Official RustChain Python SDK — async blockchain client with BIP39 wallet support",
