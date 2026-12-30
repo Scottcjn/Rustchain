@@ -1,26 +1,25 @@
 """Beacon Atlas registry client (bounty #2127).
 
-Client-side mirror of the acceptance criteria for
-"Fix Beacon Atlas auto-registration + rustchain.org routing" (issue #2127).
-The live domain fix is an nginx deploy (see ``docs/beacon_atlas_routing.md``
-and the ``beacon_atlas_routing.patch`` deploy diff in this commit); this
-module covers the code-side acceptance:
+Small client for the two public Beacon Atlas routes served by
+``node/beacon_api.py``:
 
-* ``atlas_list``      -- GET /beacon/atlas (returns the agent list; 51+ rows
-                         in production).
-* ``join``           -- POST /beacon/join payload builder
-                         ``{agent_id, pubkey_hex, metadata}`` with upsert
-                         semantics (the server upserts on ``agent_id``; the
-                         client also offers a PUT-style fallback when the
-                         server reports a conflict).
-* ``validate_pubkey_hex`` -- 40 hex chars, else ``None`` plus the documented
-                         client-side 400 error dict
-                         ``{"error": "invalid pubkey_hex", "status": 400}``
-                         so a bad pubkey never leaves the client.
+* ``atlas_list``          -- GET /beacon/atlas, returns the agent list.
+* ``join``                -- POST /beacon/join with ``agent_id``,
+                             ``pubkey_hex`` and optional ``name`` /
+                             ``coinbase_address``. Reports what the server
+                             answered; there is no client-side retry or
+                             "upsert" path. Re-posting the same ``agent_id``
+                             with the same key is handled by the server.
+* ``validate_pubkey_hex`` -- 64 hex characters (a 32-byte key, the length
+                             the server requires), else ``None`` so a
+                             malformed key never leaves the client.
 
-stdlib-only where possible; uses ``httpx`` when it is installed (it is in
-this repo), with a ``urllib`` fallback otherwise. Tests inject a mocked
-transport (``httpx.MockTransport``) so no network is needed.
+The domain routing fix itself is an nginx change (see
+``docs/beacon_atlas_routing.md``).
+
+Uses ``httpx`` when it is installed, with a ``urllib`` fallback otherwise.
+Tests inject a mocked transport (``httpx.MockTransport``) so no network is
+needed.
 """
 
 from __future__ import annotations
@@ -34,12 +33,12 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback path
     httpx = None  # type: ignore[assignment]
 
-PUBKEY_HEX_LEN = 40
-_PUBKEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+# node/beacon_api.py beacon_join: "Invalid pubkey_hex: must be 32 bytes".
+PUBKEY_HEX_LEN = 64
+_PUBKEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
-# Documented client-side 400 error for an invalid pubkey_hex (bounty
-# acceptance: "invalid pubkey_hex -> 400"). Returned by ``join`` instead of
-# sending a request when validation fails.
+# Returned by ``join`` instead of sending a request when the key is malformed
+# (the server would answer 400 for it).
 INVALID_PUBKEY_HEX_ERROR: dict[str, Any] = {"error": "invalid pubkey_hex", "status": 400}
 
 DEFAULT_BASE_URL = "https://rustchain.org"
@@ -78,17 +77,12 @@ def _make_client(base_url: str) -> Any:
 
 
 def validate_pubkey_hex(pubkey_hex: Optional[str]) -> Optional[str]:
-    """Return a cleaned 40-hex-char pubkey_hex, or ``None`` if invalid.
+    """Return a cleaned 64-hex-char pubkey_hex, or ``None`` if invalid.
 
-    A valid value is exactly 40 hex characters (an optional leading ``0x``
-    prefix is stripped). Anything else (wrong length, non-hex characters,
-    ``None``, non-string) returns ``None`` and ``join`` will report the
-    documented 400 error dict instead of sending the request.
-
-    Note: the server additionally requires 32-byte keys for canonical
-    ``bcn_`` agent ids (``node/beacon_api.py`` ``beacon_join``); this
-    client-side gate mirrors the bounty's stated acceptance criterion
-    (40 hex chars) so bad payloads are rejected before they hit the wire.
+    The server (``beacon_join`` in ``node/beacon_api.py``) accepts only a
+    32-byte key, i.e. exactly 64 hex characters, with an optional ``0x``
+    prefix. Anything else returns ``None`` here and ``join`` reports the
+    400 error dict without sending a request.
     """
     if not isinstance(pubkey_hex, str):
         return None
@@ -103,8 +97,8 @@ def validate_pubkey_hex(pubkey_hex: Optional[str]) -> Optional[str]:
 def atlas_list(base_url: str = DEFAULT_BASE_URL, client: Any = None) -> list[dict]:
     """GET /beacon/atlas and return the agent list.
 
-    Raises ``AtlasClientError`` on non-2xx responses or if the payload is
-    not a JSON list. Production returns 51+ rows.
+    Accepts either a bare JSON list or an object with an ``agents`` list.
+    Raises ``AtlasClientError`` on non-2xx responses or any other payload.
     """
     url = base_url.rstrip("/") + "/beacon/atlas"
     c = client if client is not None else _make_client(base_url)
@@ -116,88 +110,65 @@ def atlas_list(base_url: str = DEFAULT_BASE_URL, client: Any = None) -> list[dic
         data = resp.json()
     except Exception as exc:  # pragma: no cover - defensive
         raise AtlasClientError(f"GET /beacon/atlas returned non-JSON: {exc}") from exc
+    # node/beacon_api.py answers {"agents": [...], "total": n, "timestamp": t};
+    # the service behind rustchain.org answered a bare list when this was
+    # written (2026-12-30). Accept both.
+    if isinstance(data, dict) and isinstance(data.get("agents"), list):
+        return data["agents"]
     if not isinstance(data, list):
         raise AtlasClientError(f"unexpected /beacon/atlas payload: {type(data).__name__}")
     return data
 
 
-def join(  # noqa: D417 - documented in module docstring
+def join(
     base_url: str = DEFAULT_BASE_URL,
     *,
     agent_id: str,
     pubkey_hex: str,
-    metadata: Optional[dict] = None,
-    upsert: bool = False,
+    name: Optional[str] = None,
+    coinbase_address: Optional[str] = None,
     client: Any = None,
 ) -> dict:
-    """POST /beacon/join with ``{agent_id, pubkey_hex, metadata}``.
+    """POST /beacon/join and report the server's answer.
 
-    Upsert semantics: the server ``beacon_join`` handler updates the
-    existing row when ``agent_id`` already exists (same pubkey) instead of
-    erroring. When ``upsert=True`` and the server answers 409/403 (the
-    existing-agent conflict cases), the client retries with a PUT-style
-    update to ``/beacon/agent/<agent_id>`` so re-registration of the same
-    agent_id converges rather than failing.
+    The body carries ``agent_id`` and ``pubkey_hex``, plus ``name`` and
+    ``coinbase_address`` when given (the fields ``beacon_join`` reads).
 
-    Returns a result dict: ``{"ok": bool, "status": int, "agent_id": str,
-    "pubkey_hex": str, "metadata": dict|None, "upserted": bool,
-    "body": dict|None}``. On client-side validation failure returns the
-    documented ``INVALID_PUBKEY_HEX_ERROR`` dict (status 400) without
-    sending any request.
+    The server decides what a repeat registration means: the same
+    ``agent_id`` with a different key is refused with 403 (the public key is
+    immutable), and changes to an existing agent need a signed Beacon
+    request. This client does not retry or work around those answers.
+
+    Returns ``{"ok": bool, "status": int, "agent_id": str, "pubkey_hex": str,
+    "body": dict|None}``, with ``"error"`` added when the server refused.
+    On a malformed key returns ``INVALID_PUBKEY_HEX_ERROR`` (status 400)
+    without sending any request.
     """
     cleaned = validate_pubkey_hex(pubkey_hex)
     if cleaned is None:
         return dict(INVALID_PUBKEY_HEX_ERROR)
 
-    payload: dict[str, Any] = {"agent_id": agent_id, "pubkey_hex": cleaned, "metadata": metadata}
+    payload: dict[str, Any] = {"agent_id": agent_id, "pubkey_hex": cleaned}
+    if name is not None:
+        payload["name"] = name
+    if coinbase_address is not None:
+        payload["coinbase_address"] = coinbase_address
     c = client if client is not None else _make_client(base_url)
     url = base_url.rstrip("/") + "/beacon/join"
     resp = c.request("POST", url, json=payload, headers={"Content-Type": "application/json"})
     status = getattr(resp, "status_code", 500)
     body = _safe_json(resp)
 
-    if status < 400:
-        return {
-            "ok": True,
-            "status": status,
-            "agent_id": agent_id,
-            "pubkey_hex": cleaned,
-            "metadata": metadata,
-            "upserted": False,
-            "body": body,
-        }
-
-    # Duplicate agent_id with a different pubkey (409/403): the server
-    # refuses pubkey mutation, so this is the upsert boundary. With
-    # upsert=True, try the PUT-style update path (server treats repeated
-    # /beacon/join on the same agent_id as an update when the key matches).
-    if upsert and status in (409, 403, 422):
-        put_url = base_url.rstrip("/") + "/beacon/agent/" + str(agent_id)
-        put_resp = c.request("PUT", put_url, json=payload, headers={"Content-Type": "application/json"})
-        put_status = getattr(put_resp, "status_code", 500)
-        put_body = _safe_json(put_resp)
-        if put_status < 400:
-            return {
-                "ok": True,
-                "status": put_status,
-                "agent_id": agent_id,
-                "pubkey_hex": cleaned,
-                "metadata": metadata,
-                "upserted": True,
-                "body": put_body,
-            }
-        return {"ok": False, "status": put_status, "agent_id": agent_id, "pubkey_hex": cleaned, "metadata": metadata, "upserted": True, "body": put_body, "error": "upsert fallback rejected"}
-
-    return {
-        "ok": False,
+    result: dict[str, Any] = {
+        "ok": status < 400,
         "status": status,
         "agent_id": agent_id,
         "pubkey_hex": cleaned,
-        "metadata": metadata,
-        "upserted": False,
         "body": body,
-        "error": body.get("error") if isinstance(body, dict) else None,
     }
+    if status >= 400:
+        result["error"] = body.get("error") if isinstance(body, dict) else None
+    return result
 
 
 def _safe_json(resp: Any) -> Any:
@@ -211,9 +182,13 @@ class _UrllibClient:
     """stdlib fallback client implementing the same ``request`` surface."""
 
     def request(self, method: str, url: str, json: Any = None, headers: Optional[dict] = None) -> _Response:  # noqa: A002 - mirror httpx.Client.request
+        import json as json_module
+        import urllib.error
         import urllib.request
 
-        data = json.dumps(json).encode("utf-8") if json is not None else None
+        # ``json`` is the request body here (same keyword as httpx), so the
+        # module is imported under another name.
+        data = json_module.dumps(json).encode("utf-8") if json is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=30) as fh:
@@ -224,10 +199,3 @@ class _UrllibClient:
             return _Response(exc.code, text=text)
         except urllib.error.URLError as exc:
             return _Response(502, text=str(exc.reason))
-
-
-def _payload_shape(**overrides) -> dict:
-    """Helper used by tests: canonical join payload shape."""
-    base = {"agent_id": "bcn_test", "pubkey_hex": "a" * 40, "metadata": {"source": "bounty-2127"}}
-    base.update(overrides)
-    return base
