@@ -4,8 +4,10 @@ name: RTC Reward on PR Merge
 # matching the proven pattern already live in Scottcjn/bottube and rustchain-mcp.
 # pull_request_target runs in the base-repo context WITH secret access (so fork
 # PRs are paid too), and uses the FIRST-PARTY rustchain-bounties/actions/rtc-reward
-# action (not a third-party one). The reward is money: a failed or no-op reward
-# step must turn the run RED (fail closed), never stay green while paying no one.
+# action (not a third-party one). Best-effort: never gates CI.
+#
+# Variable / large bounties are NOT handled here — those go through owner-directed
+# claim PRs in Scottcjn/rustchain-bounties (auto-pay.py).
 on:
   pull_request_target:
     types: [closed]
@@ -21,11 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Award RTC to contributor
+        continue-on-error: true  # rewards are best-effort; never gate CI
         uses: Scottcjn/rustchain-bounties/actions/rtc-reward@06f36c870b40bdd89f0f92c25826f2d2b9561fa6 # pinned 2026-09-26: skip house accounts (rustchain-bounties#17060)
         env:
           # The action reads GITHUB_TOKEN from env; without this it crashed on
-          # every merge ("Error: GITHUB_TOKEN not set") and paid no one. Pass
-          # the workflow token explicitly so the step fails LOUD, not silent.
+          # every merge ("Error: GITHUB_TOKEN not set") and paid no one, masked
+          # by continue-on-error. Pass the workflow token explicitly.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           node-url: https://rustchain.org

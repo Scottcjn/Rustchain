@@ -4,12 +4,14 @@ fail-open in scripts/auto-pay.py.
 
 `find_existing_payment_marker()` used to (a) treat an UNKEYED trusted marker
 as paid for every payment key, and (b) treat a `:FAILED` marker (transfer
-rejected by the VPS) as paid forever. Both made main() print "Payment
+rejected by the VPS) as paid forever. The second made main() print "Payment
 already processed or in progress ... Skipping." and exit 0 while the RTC
-transfer for the current key never happened. Fail closed: only an exact-key
-`:RTC-AutoPay-Confirmed` marker suppresses; `:FAILED`/`:MANUAL` and unkeyed
-markers never suppress (the idempotency key on the VPS call still prevents
-double payment when a retry genuinely succeeded).
+transfer for the current key never happened.
+
+Rules now: an exact-key confirmation suppresses; `:FAILED`/`:MANUAL` never
+suppress; a marker for a different key never suppresses; an UNKEYED legacy
+confirmation still stops the automatic payment (with a warning), because the
+node has no record of the new key and would pay a second time.
 """
 import importlib.util
 import os
@@ -36,8 +38,15 @@ class MarkerFailClosedTests(unittest.TestCase):
     def _c(self, login, body):
         return {"user": {"login": login}, "body": body}
 
-    def test_unkeyed_marker_does_not_suppress(self):
+    def test_unkeyed_legacy_marker_stops_automatic_payment(self):
+        # A legacy confirmation means this PR was already paid once. The node
+        # never saw today's key, so paying again would be a double payout.
         comments = [self._c("github-actions[bot]", "<!-- RTC-AutoPay-Confirmed -->")]
+        self.assertEqual(self.m.find_existing_payment_marker(comments, self.owner, self.key),
+                         self.m.LEGACY_PAID_MARKER)
+
+    def test_unkeyed_failed_marker_does_not_stop_payment(self):
+        comments = [self._c("github-actions[bot]", "<!-- RTC-AutoPay-Confirmed:FAILED -->")]
         self.assertEqual(self.m.find_existing_payment_marker(comments, self.owner, self.key), "")
 
     def test_failed_marker_does_not_suppress_retry(self):
