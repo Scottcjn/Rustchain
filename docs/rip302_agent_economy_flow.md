@@ -1,14 +1,12 @@
-# RIP-302 Agent Economy flow (reference client)
+# RIP-302 agent payment flow (reference example, mock only)
 
-This document describes the agent-to-agent payment flow implemented by the
-in-process reference client [`tools/rip302_demo_client.py`](../tools/rip302_demo_client.py)
-and verified by [`tests/test_rip302_demo_client.py`](../tests/test_rip302_demo_client.py).
+This document describes the example in
+[`docs/examples/rip302_reference_client.py`](examples/rip302_reference_client.py),
+exercised by [`tests/test_rip302_reference_client.py`](../tests/test_rip302_reference_client.py).
 
-It is the *honest, runnable-from-any-box* half of bounty
-[#685](https://github.com/Scottcjn/rustchain-bounties/issues/685). The bounty's
-**live** half (POST `/agent/jobs` and `/wallet/transfer/signed` against
-`50.28.86.131`) is **not** executed here — see
-[Live demo requires funded wallets on the node](#live-demo-requires-funded-wallets-on-the-node).
+**It is an example, not an integration.** Every request goes to an in-memory
+`MockTransport`; nothing here has been run against a node. See
+[What this example does not do](#what-this-example-does-not-do).
 
 ## Money rule
 
@@ -27,9 +25,9 @@ It is the *honest, runnable-from-any-box* half of bounty
 sequenceDiagram
     autonumber
     participant A as Payer agent (wallet)
-    participant C as Counterparty
-    participant R as rip302_demo_client (in-process)
-    participant T as MockTransport (node stand-in)
+    participant C as Seller (quote recipient, wallet)
+    participant R as rip302_reference_client (in-process)
+    participant T as MockTransport (in memory, no node)
 
     A->>R: advertise_capability(service, price_micro_rtc:int)
     R-->>A: advertisement {service_id, agent_wallet, price_micro_rtc, endpoint, chain_id}
@@ -37,19 +35,19 @@ sequenceDiagram
     R-->>C: quote {quote_id, payer, recipient, price_micro_rtc:int, nonce, expires_at}
     A->>R: build_signed_transfer(quote) -> sign_transfer wire payload
     R-->>A: payload {from, to, amount_i64:int, fee_i64:int, signature, public_key, nonce, memo, chain_id}
-    A->>R: issue_receipt(quote, payload) -> receipt {receipt_id, amount_i64:int, transfer_digest, receipt_sig}
-    C->>R: verify_receipt(receipt, quote)
-    R-->>C: (True, {}) -- pure, never POSTs
+    C->>R: issue_receipt(seller_wallet, quote, payload) -> receipt signed with the seller's Ed25519 key
+    A->>R: verify_receipt(receipt, quote)
+    R-->>A: (True, {}) -- checks both Ed25519 signatures, never POSTs
     A->>R: submit_payment(quote, receipt)
-    R->>T: POST /wallet/transfer/signed (only if receipt_id unspent)
-    alt receipt_id already in spent_receipts (x402 double-spend)
+    R->>T: POST /wallet/transfer/signed to the mock (only if receipt_id unspent)
+    alt receipt_id already in the spent-receipt ledger
         R-->>A: {ok:False, code:"REPLAY", receipt_id} -- NO POST
-    else node returns 402 payment required
+    else mock returns 402 payment required
         R-->>A: {ok:False, code:"PAYMENT_REQUIRED", status:402} -- receipt NOT marked spent (retryable)
-    else node returns generic error
+    else mock returns generic error
         R-->>A: {ok:False, code:"TRANSPORT_ERROR"} -- receipt NOT marked spent
-    else node accepts
-        R->>R: spent_receipts[receipt_id] = {quote_id, tx_hash}
+    else mock accepts
+        R->>R: spent_receipts.mark_spent(receipt_id, {quote_id, tx_hash})
         R-->>A: {ok:True, receipt_id, tx_hash, amount_i64}
     end
 ```
@@ -83,52 +81,66 @@ sequenceDiagram
 | `from` / `to` | str | payer / recipient RTC addresses |
 | `amount` | float | SDK wire encoding (digest-bound only) |
 | `amount_i64` | **int** | canonical integer micro-RTC amount (== quote price, asserted) |
-| `fee_i64` | int | integer micro-RTC fee (0 in the demo) |
+| `fee_i64` | int | integer micro-RTC fee (0 in the example) |
 | `signature` | str | Ed25519 signature over the canonical transfer message |
 | `public_key` | str | payer public key (derives to `from`) |
 | `nonce` | int | the quote nonce, carried as `str(nonce)` in the signed message |
 | `memo` / `chain_id` | str | memo + network binding |
 
-### Receipt (proof of payment)
+### Receipt (seller-signed acknowledgement of a signed transfer)
 | Field | Type | Meaning |
 |---|---|---|
-| `receipt_id` | str | unique receipt identifier (the x402 ledger key) |
+| `receipt_id` | str | unique receipt identifier (the replay-ledger key) |
 | `quote_id` | str | binds the receipt to one quote |
 | `payer` / `recipient` | str | RTC addresses (must match the quote) |
 | `amount_i64` | **int** | integer micro-RTC amount (must equal quote `price_micro_rtc`) |
-| `amount_wire` / `fee_wire` | float | SDK wire floats, digest-bound only (never the money) |
-| `transfer_sig` | str | payer's `sign_transfer` signature, carried verbatim |
-| `transfer_digest` | str | SHA-256 of the canonical transfer message (binds every transfer field + sig) |
-| `receipt_sig` | str | SHA-256 of the canonical receipt message (integrity root) |
-| `public_key` | str | payer public key (derives to `payer`) |
+| `amount_wire` / `fee_wire` | float | SDK wire values exactly as the payer signed them |
+| `transfer_sig` | str | payer's Ed25519 signature from `sign_transfer` |
+| `public_key` | str | payer public key (must hash to `payer`) |
+| `seller_public_key` | str | seller public key (must hash to the quote `recipient`) |
+| `receipt_sig` | str | seller's Ed25519 signature over every field above plus `nonce`, `memo`, `chain_id` and `transfer_digest` |
+| `transfer_digest` / `receipt_digest` | str | SHA-256 identifiers only; **not** proofs |
 | `nonce` | int | quote nonce |
 | `memo` / `chain_id` | str | memo + network binding |
 
-`verify_receipt` checks, in order: dict shape; required string fields present;
+`verify_receipt` checks, in order: dict shape; required fields present;
 `amount_i64` is an `int` (rejects `float`) and > 0; quote/payer/recipient match;
-`public_key` derives to `payer`; `transfer_digest` recompute matches
-(`INVALID_TRANSFER_SIGNATURE`); `receipt_sig` recompute matches
-(`INVALID_RECEIPT_SIGNATURE`). It is pure — it never calls the transport.
+`public_key` hashes to `payer`; `seller_public_key` hashes to the quote
+`recipient` (`SELLER_ADDRESS_MISMATCH`); the wire amount equals `amount_i64`
+and the payer's Ed25519 signature verifies over the transfer
+(`INVALID_TRANSFER_SIGNATURE`); the seller's Ed25519 signature verifies over
+the receipt (`INVALID_RECEIPT_SIGNATURE`). It is pure — it never calls the
+transport. A SHA-256 digest is never accepted as proof: anyone can recompute
+one after changing a field.
 
-## x402 replay rule (double-spend rejection)
+## Replay rejection (client-side only)
 
-A receipt id may be spent **exactly once**. `Rip302DemoClient.spent_receipts` is
-the client-side x402 ledger:
+`Rip302ReferenceClient.spent_receipts` is a client-side ledger of spent receipt
+ids:
 
-1. `submit_payment` checks `spent_receipts` **before** touching the transport.
-2. If the `receipt_id` is already present, it returns an **explicit error dict**
+1. `submit_payment` checks the ledger **before** touching the transport.
+2. If the `receipt_id` is already present, it returns an explicit error dict
    `{"ok": False, "error": "...", "code": "REPLAY", "receipt_id": ...}` and
-   performs **no POST** (`transport.posts` length is unchanged).
+   performs **no POST**.
 3. Verification failure also returns an explicit error dict and performs no POST.
-4. On a node 402 / payment-required the receipt is **not** marked spent, so the
-   payer can retry after funding — a 402 never strands a receipt.
-5. Only a successful node acceptance inserts the `receipt_id` into
-   `spent_receipts`.
+4. On a 402 / payment-required response the receipt is **not** marked spent, so
+   the payer can retry after funding.
+5. Only an accepted submission records the `receipt_id`.
+
+By default the ledger is in memory and belongs to one client object. Pass
+`ledger_path="spent.json"` to keep it in a JSON file (re-read before each check,
+replaced atomically on each write) so a restart, or a second client given the
+same file, still refuses a spent receipt.
+
+**This is not double-spend protection.** A client with a different ledger file,
+or no ledger, will submit the same receipt again, and two processes racing on
+one file can both pass the check. The node has to enforce single use itself;
+that enforcement is outside this example.
 
 The ledger keys on `receipt_id`, not `quote_id`: a different receipt for the
-same quote is still spendable, but the same receipt twice is never accepted.
+same quote is still accepted.
 
-## Tests (`tests/test_rip302_demo_client.py`)
+## Tests (`tests/test_rip302_reference_client.py`)
 
 - `test_quote_sign_receipt_verify_happy_path` — advertise -> quote -> signed
   transfer (int `amount_i64`) -> receipt verify (pure, zero POSTs).
@@ -145,6 +157,15 @@ same quote is still spendable, but the same receipt twice is never accepted.
 - `test_malformed_receipt_*` — missing fields / float amount / bad receipt sig /
   bad transfer sig / quote mismatch / non-dict all return explicit error dicts
   and zero POSTs.
+- `test_tampered_field_rejected_no_post`,
+  `test_attacker_recomputing_digest_after_tamper_is_rejected`,
+  `test_receipt_signed_by_a_different_key_rejected`,
+  `test_payer_transfer_signature_is_really_checked` — the proofs are Ed25519
+  signatures; a recomputed digest or another party's key is refused.
+- `test_two_clients_sharing_a_ledger_file_reject_replay` — a second client
+  object with the same `ledger_path` refuses a spent receipt;
+  `test_without_a_ledger_file_a_second_client_does_not_know` records the limit
+  of the in-memory default.
 - `test_advertise_rejects_float_price`, `test_quote_copies_int_price` — money
   typing at the boundary.
 - `test_client_file_has_no_float_literal_on_money` — greps the client file for
@@ -156,23 +177,14 @@ same quote is still spendable, but the same receipt twice is never accepted.
 Run from repo root:
 
 ```
-python -m pytest tests/test_rip302_demo_client.py -q
-python -m ruff check tools/rip302_demo_client.py tests/test_rip302_demo_client.py --select E9,F63,F7,F82
-python -m py_compile tools/rip302_demo_client.py tests/test_rip302_demo_client.py
+python -m pytest tests/test_rip302_reference_client.py -q
+python -m ruff check docs/examples/rip302_reference_client.py tests/test_rip302_reference_client.py --select E9,F63,F7,F82
 ```
 
-## Live demo requires funded wallets on the node
+## What this example does not do
 
-The bounty body's live half is real agent-economy traffic against the node at
-`50.28.86.131` (POST `/agent/jobs` to lock escrow, POST `/wallet/transfer/signed`
-to move RTC). That requires:
-
-- **funded wallets** on the node (the payer must hold `reward + 5% platform fee`
-  in escrow, and a live transfer needs spendable balance), and
-- **unfiltered egress** from this box to `50.28.86.131:443` (AdGuard-filtered
-  egress here blocks it).
-
-Neither is provable from this box, so this PR deliberately does **not** claim a
-live demo. It ships the in-process reference half — the full quote ->
-signed-transfer payload (integer micro-RTC) -> receipt verify -> x402 replay
-rejection flow, with an honest note here instead of a fabricated live run.
+Nothing here has been run against a node. The RIP-302 job API in bounty #685
+(`/agent/jobs`, claim, deliver, accept, reputation) is not called at all, and
+`/wallet/transfer/signed` is only ever "posted" to `MockTransport`. A real run
+needs funded wallets on a node and has not been done. Treat this as a worked
+example of the checks, not as an integration or a demo of the marketplace.
