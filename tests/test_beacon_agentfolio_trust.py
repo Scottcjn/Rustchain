@@ -75,7 +75,7 @@ def test_beacon_register_rejects_bad_agent_id():
         "",                 # empty
         None,               # not a string
         12345,              # not a string
-        "aabbccddeeff",     # even hex but below the 40-hex-ish floor
+        "aabbccddeeff",     # even hex but not 32 bytes
     ],
 )
 def test_verify_pubkey_invalid_returns_explicit_400_dict(bad_pubkey):
@@ -86,8 +86,10 @@ def test_verify_pubkey_valid_and_prefix_handling():
     assert verify_pubkey(VALID_PUBKEY) == {"ok": True, "pubkey_hex": VALID_PUBKEY.lower()}
     prefixed = "0x" + VALID_PUBKEY
     assert verify_pubkey(prefixed) == {"ok": True, "pubkey_hex": VALID_PUBKEY.lower()}
-    # Exactly 40 hex chars (20 bytes) meets the 40-hex-ish floor.
-    assert verify_pubkey("ab" * 20) == {"ok": True, "pubkey_hex": "ab" * 20}
+    # The server accepts only 32-byte keys: 20 bytes and 33 bytes are refused.
+    assert "error" in verify_pubkey("ab" * 20)
+    assert "error" in verify_pubkey("ab" * 33)
+    assert verify_pubkey("ab" * 32) == {"ok": True, "pubkey_hex": "ab" * 32}
 
 
 NOW = 1_800_000_000
@@ -254,8 +256,8 @@ def test_match_agent_is_gone():
 
 
 def test_join_and_agents_urls():
-    assert join_url() == "https://rustchain.org/beacon/api/join"
-    assert join_url("https://rustchain.org/beacon") == "https://rustchain.org/beacon/api/join"
+    assert join_url() == "https://rustchain.org/beacon/join"
+    assert join_url("https://rustchain.org/beacon") == "https://rustchain.org/beacon/join"
     assert agents_url() == "https://rustchain.org/beacon/api/agents"
 
 

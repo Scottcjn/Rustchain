@@ -91,8 +91,8 @@ from something the agent cannot simply assert, and nothing here provides it.
 and `metadata`, or returns `{"error": "invalid pubkey_hex"}`.
 
 `verify_pubkey` is a local sanity check: a string, optional `0x` prefix, even
-length, hex characters only, at least 40 characters. It is looser than the join
-handler in `node/beacon_api.py`, which requires exactly 32 bytes.
+length, hex characters only, exactly 64 characters (32 bytes), the same length
+rule as the join handler in `node/beacon_api.py`.
 
 What the server does with an `agent_id` it already knows is the server's rule.
 This module no longer carries a copy of it: send the request and report the
@@ -103,9 +103,9 @@ server's answer.
 `agents_url()` gives `https://rustchain.org/beacon/api/agents`, which answered
 a GET with JSON on 2026-12-30.
 
-`join_url()` gives `https://rustchain.org/beacon/api/join`. **This path is not
-verified.** The join route in `node/beacon_api.py` is `POST /beacon/join`, and
-a GET to `/beacon/api/join` returned 404 on 2026-12-30. No POST was sent.
+`join_url()` gives `https://rustchain.org/beacon/join`, the `POST /beacon/join`
+route in `node/beacon_api.py`. On 2026-12-30 rustchain.org did not yet forward
+that path (the site config fix is a separate change). No POST was sent.
 
 ## Not verified
 

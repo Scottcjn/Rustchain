@@ -17,7 +17,7 @@ What is here:
 
 Constants:
     BEACON_ATLAS_BASE        = "https://rustchain.org/beacon"
-    BEACON_JOIN_PATH         = "/api/join"     (not verified against a live server)
+    BEACON_JOIN_PATH         = "/join"         (POST /beacon/join in node/beacon_api.py)
     BEACON_AGENTS_PATH       = "/api/agents"   (GET answers at BEACON_ATLAS_BASE)
     BEACON_CHAT_PORT         = 8071            (port nginx proxies /beacon/api/ to)
     BEACON_ATLAS_TABLE       = "relay_agents"  (table in node/beacon_api.py)
@@ -27,7 +27,7 @@ Constants:
                                      node/rip_200_round_robin_1cpu1vote.py
     ATTESTATION_WEIGHT_DEFAULT = 1.0 no attestation, or an expired one
     ATTESTATION_TTL_SECONDS  = 86400 an attestation older than this does not count
-    MIN_PUBKEY_HEX_CHARS     = 40
+    MIN_PUBKEY_HEX_CHARS     = 64   (32 bytes, the only length beacon_join accepts)
     INVALID_PUBKEY_ERROR     = {"error": "invalid pubkey_hex"}
 
 Trust rule:
@@ -56,7 +56,7 @@ from typing import Any, Dict, Mapping, Optional
 # --- Protocol constants -------------------------------------------------------
 
 BEACON_ATLAS_BASE = "https://rustchain.org/beacon"
-BEACON_JOIN_PATH = "/api/join"
+BEACON_JOIN_PATH = "/join"
 BEACON_AGENTS_PATH = "/api/agents"
 BEACON_CHAT_PORT = 8071
 BEACON_ATLAS_TABLE = "relay_agents"
@@ -65,7 +65,7 @@ ATTESTATION_WEIGHT_G4 = 2.5
 ATTESTATION_WEIGHT_G5 = 2.0
 ATTESTATION_WEIGHT_DEFAULT = 1.0
 ATTESTATION_TTL_SECONDS = 86400
-MIN_PUBKEY_HEX_CHARS = 40
+MIN_PUBKEY_HEX_CHARS = 64
 INVALID_PUBKEY_ERROR: Dict[str, str] = {"error": "invalid pubkey_hex"}
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -100,7 +100,8 @@ def verify_pubkey(pubkey_hex: Any) -> Dict[str, Any]:
       - must not be empty,
       - must have an even number of hex characters (odd length cannot be hex bytes),
       - must contain only hexadecimal characters,
-      - must be at least MIN_PUBKEY_HEX_CHARS hex characters long (40-hex-ish floor).
+      - must be exactly MIN_PUBKEY_HEX_CHARS hex characters (32 bytes), the only
+        length the server's beacon_join handler accepts.
 
     Returns:
         {"ok": True, "pubkey_hex": "<cleaned lowercase hex>"} on success, or
@@ -113,7 +114,7 @@ def verify_pubkey(pubkey_hex: Any) -> Dict[str, Any]:
         return dict(INVALID_PUBKEY_ERROR)
     if not _HEX_RE.match(clean):
         return dict(INVALID_PUBKEY_ERROR)
-    if len(clean) < MIN_PUBKEY_HEX_CHARS:
+    if len(clean) != MIN_PUBKEY_HEX_CHARS:
         return dict(INVALID_PUBKEY_ERROR)
     return {"ok": True, "pubkey_hex": clean.lower()}
 
@@ -254,7 +255,7 @@ def beacon_register(agent_id: Any, pubkey_hex: Any, metadata: Optional[Mapping[s
 
 
 def join_url(base: str = BEACON_ATLAS_BASE) -> str:
-    """BEACON_ATLAS_BASE + BEACON_JOIN_PATH. Not verified against a live server."""
+    """BEACON_ATLAS_BASE + BEACON_JOIN_PATH: the POST /beacon/join route in node/beacon_api.py."""
     return f"{base.rstrip('/')}{BEACON_JOIN_PATH}"
 
 
