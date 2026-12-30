@@ -1,0 +1,492 @@
+{
+  "source": "cpu_vintage_architectures.py (tables: VINTAGE_INTEL_X86, ODDBALL_X86_VENDORS, VINTAGE_AMD_X86, MOTOROLA_68K, POWERPC_AMIGA, RISC_WORKSTATIONS)",
+  "count": 54,
+  "architectures": [
+    {
+      "arch": "m68000",
+      "vendor": "m68000",
+      "family": "Motorola 68K",
+      "year": 1979,
+      "year_end": 1990,
+      "multiplier": 3.0,
+      "description": "Motorola 68000 (16-bit, original Mac/Amiga)"
+    },
+    {
+      "arch": "i386",
+      "vendor": "i386",
+      "family": "Vintage Intel x86",
+      "year": 1985,
+      "year_end": 1994,
+      "multiplier": 3.0,
+      "description": "Intel 80386 (Ancient x86)"
+    },
+    {
+      "arch": "mips_r2000",
+      "vendor": "mips",
+      "family": "RISC workstations",
+      "year": 1985,
+      "year_end": 1988,
+      "multiplier": 3.0,
+      "description": "MIPS R2000 (Original MIPS)"
+    },
+    {
+      "arch": "m68010",
+      "vendor": "m68010",
+      "family": "Motorola 68K",
+      "year": 1982,
+      "year_end": 1988,
+      "multiplier": 2.9,
+      "description": "Motorola 68010 (Enhanced 68000)"
+    },
+    {
+      "arch": "pa_risc_1.0",
+      "vendor": "pa",
+      "family": "RISC workstations",
+      "year": 1986,
+      "year_end": 1990,
+      "multiplier": 2.9,
+      "description": "PA-RISC 1.0 (HP 9000)"
+    },
+    {
+      "arch": "sparc_v7",
+      "vendor": "sparc",
+      "family": "RISC workstations",
+      "year": 1987,
+      "year_end": 1992,
+      "multiplier": 2.9,
+      "description": "SPARC v7 (Original SPARC)"
+    },
+    {
+      "arch": "m68020",
+      "vendor": "m68020",
+      "family": "Motorola 68K",
+      "year": 1984,
+      "year_end": 1990,
+      "multiplier": 2.8,
+      "description": "Motorola 68020 (32-bit, Mac II era)"
+    },
+    {
+      "arch": "mips_r3000",
+      "vendor": "mips",
+      "family": "RISC workstations",
+      "year": 1988,
+      "year_end": 1994,
+      "multiplier": 2.8,
+      "description": "MIPS R3000 (PlayStation 1)"
+    },
+    {
+      "arch": "i486",
+      "vendor": "i486",
+      "family": "Vintage Intel x86",
+      "year": 1989,
+      "year_end": 1997,
+      "multiplier": 2.8,
+      "description": "Intel 80486 (Early x86)"
+    },
+    {
+      "arch": "power1",
+      "vendor": "power1",
+      "family": "RISC workstations",
+      "year": 1990,
+      "year_end": 1993,
+      "multiplier": 2.8,
+      "description": "IBM POWER1 (RIOS, original POWER)"
+    },
+    {
+      "arch": "alpha_21064",
+      "vendor": "alpha",
+      "family": "RISC workstations",
+      "year": 1992,
+      "year_end": 1995,
+      "multiplier": 2.7,
+      "description": "DEC Alpha 21064 (EV4, original Alpha)"
+    },
+    {
+      "arch": "m68030",
+      "vendor": "m68030",
+      "family": "Motorola 68K",
+      "year": 1987,
+      "year_end": 1994,
+      "multiplier": 2.6,
+      "description": "Motorola 68030 (Mac IIx/SE/30, Amiga 3000)"
+    },
+    {
+      "arch": "pa_risc_1.1",
+      "vendor": "pa",
+      "family": "RISC workstations",
+      "year": 1990,
+      "year_end": 1996,
+      "multiplier": 2.6,
+      "description": "PA-RISC 1.1 (HP 9000 Series 700/800)"
+    },
+    {
+      "arch": "sparc_v8",
+      "vendor": "sparc",
+      "family": "RISC workstations",
+      "year": 1990,
+      "year_end": 1996,
+      "multiplier": 2.6,
+      "description": "SPARC v8 (MicroSPARC/SuperSPARC)"
+    },
+    {
+      "arch": "mips_r4000",
+      "vendor": "mips",
+      "family": "RISC workstations",
+      "year": 1991,
+      "year_end": 1997,
+      "multiplier": 2.6,
+      "description": "MIPS R4000/R4400 (64-bit SGI era)"
+    },
+    {
+      "arch": "pentium_p5",
+      "vendor": "pentium",
+      "family": "Vintage Intel x86",
+      "year": 1993,
+      "year_end": 1999,
+      "multiplier": 2.6,
+      "description": "Intel Pentium P5/MMX (1st-gen Pentium)"
+    },
+    {
+      "arch": "power2",
+      "vendor": "power2",
+      "family": "RISC workstations",
+      "year": 1993,
+      "year_end": 1996,
+      "multiplier": 2.6,
+      "description": "IBM POWER2 (RS/6000 era)"
+    },
+    {
+      "arch": "alpha_21164",
+      "vendor": "alpha",
+      "family": "RISC workstations",
+      "year": 1995,
+      "year_end": 1998,
+      "multiplier": 2.5,
+      "description": "DEC Alpha 21164 (EV5/EV56)"
+    },
+    {
+      "arch": "cyrix_6x86",
+      "vendor": "cyrix",
+      "family": "Oddball x86 vendors",
+      "year": 1995,
+      "year_end": 1999,
+      "multiplier": 2.5,
+      "description": "Cyrix 6x86/MII/MediaGX (Pentium competitor)"
+    },
+    {
+      "arch": "m68040",
+      "vendor": "m68040",
+      "family": "Motorola 68K",
+      "year": 1990,
+      "year_end": 1996,
+      "multiplier": 2.4,
+      "description": "Motorola 68040 (Quadra, Amiga 4000)"
+    },
+    {
+      "arch": "pentium_pro",
+      "vendor": "pentium",
+      "family": "Vintage Intel x86",
+      "year": 1995,
+      "year_end": 1998,
+      "multiplier": 2.4,
+      "description": "Intel Pentium Pro (P6 architecture)"
+    },
+    {
+      "arch": "k5",
+      "vendor": "k5",
+      "family": "Vintage AMD x86",
+      "year": 1996,
+      "year_end": 1997,
+      "multiplier": 2.4,
+      "description": "AMD K5 (Original AMD x86)"
+    },
+    {
+      "arch": "mips_r10000",
+      "vendor": "mips",
+      "family": "RISC workstations",
+      "year": 1996,
+      "year_end": 2004,
+      "multiplier": 2.4,
+      "description": "MIPS R10000 series (SGI Origin/Octane)"
+    },
+    {
+      "arch": "power3",
+      "vendor": "power3",
+      "family": "RISC workstations",
+      "year": 1998,
+      "year_end": 2001,
+      "multiplier": 2.4,
+      "description": "IBM POWER3 (64-bit, pSeries)"
+    },
+    {
+      "arch": "amigaone_g3",
+      "vendor": "amigaone",
+      "family": "PowerPC Amiga",
+      "year": 2002,
+      "year_end": 2005,
+      "multiplier": 2.4,
+      "description": "AmigaOne G3 (PowerPC 750/7457)"
+    },
+    {
+      "arch": "sparc_v9",
+      "vendor": "sparc",
+      "family": "RISC workstations",
+      "year": 1995,
+      "year_end": 2005,
+      "multiplier": 2.3,
+      "description": "SPARC v9 (UltraSPARC era)"
+    },
+    {
+      "arch": "mips_r5000",
+      "vendor": "mips",
+      "family": "RISC workstations",
+      "year": 1996,
+      "year_end": 2000,
+      "multiplier": 2.3,
+      "description": "MIPS R5000/RM7000 (SGI O2/Indy)"
+    },
+    {
+      "arch": "pa_risc_2.0",
+      "vendor": "pa",
+      "family": "RISC workstations",
+      "year": 1996,
+      "year_end": 2008,
+      "multiplier": 2.3,
+      "description": "PA-RISC 2.0 (64-bit, final generation)"
+    },
+    {
+      "arch": "winchip",
+      "vendor": "winchip",
+      "family": "Oddball x86 vendors",
+      "year": 1997,
+      "year_end": 2001,
+      "multiplier": 2.3,
+      "description": "IDT/Centaur WinChip (Budget x86)"
+    },
+    {
+      "arch": "alpha_21264",
+      "vendor": "alpha",
+      "family": "RISC workstations",
+      "year": 1998,
+      "year_end": 2004,
+      "multiplier": 2.3,
+      "description": "DEC Alpha 21264 (EV6/EV67/EV68, final Alpha)"
+    },
+    {
+      "arch": "pegasos_g3",
+      "vendor": "pegasos",
+      "family": "PowerPC Amiga",
+      "year": 2002,
+      "year_end": 2004,
+      "multiplier": 2.3,
+      "description": "Pegasos I (PowerPC G3)"
+    },
+    {
+      "arch": "amigaone_g4",
+      "vendor": "amigaone",
+      "family": "PowerPC Amiga",
+      "year": 2003,
+      "year_end": 2006,
+      "multiplier": 2.3,
+      "description": "AmigaOne G4 (PowerPC 7450/7447)"
+    },
+    {
+      "arch": "m68060",
+      "vendor": "m68060",
+      "family": "Motorola 68K",
+      "year": 1994,
+      "year_end": 2000,
+      "multiplier": 2.2,
+      "description": "Motorola 68060 (Final 68K, Amiga accelerators)"
+    },
+    {
+      "arch": "k6",
+      "vendor": "k6",
+      "family": "Vintage AMD x86",
+      "year": 1997,
+      "year_end": 1999,
+      "multiplier": 2.2,
+      "description": "AMD K6/K6-2/K6-III (3DNow! era)"
+    },
+    {
+      "arch": "pentium_ii",
+      "vendor": "pentium",
+      "family": "Vintage Intel x86",
+      "year": 1997,
+      "year_end": 1999,
+      "multiplier": 2.2,
+      "description": "Intel Pentium II (Klamath/Deschutes)"
+    },
+    {
+      "arch": "power4",
+      "vendor": "power4",
+      "family": "RISC workstations",
+      "year": 2001,
+      "year_end": 2004,
+      "multiplier": 2.2,
+      "description": "IBM POWER4/4+ (First dual-core)"
+    },
+    {
+      "arch": "pegasos_g4",
+      "vendor": "pegasos",
+      "family": "PowerPC Amiga",
+      "year": 2004,
+      "year_end": 2006,
+      "multiplier": 2.2,
+      "description": "Pegasos II (PowerPC G4)"
+    },
+    {
+      "arch": "transmeta_crusoe",
+      "vendor": "transmeta",
+      "family": "Oddball x86 vendors",
+      "year": 2000,
+      "year_end": 2004,
+      "multiplier": 2.1,
+      "description": "Transmeta Crusoe (Code morphing)"
+    },
+    {
+      "arch": "pentium_iii",
+      "vendor": "pentium",
+      "family": "Vintage Intel x86",
+      "year": 1999,
+      "year_end": 2003,
+      "multiplier": 2.0,
+      "description": "Intel Pentium III (Katmai/Coppermine/Tualatin)"
+    },
+    {
+      "arch": "power5",
+      "vendor": "power5",
+      "family": "RISC workstations",
+      "year": 2004,
+      "year_end": 2007,
+      "multiplier": 2.0,
+      "description": "IBM POWER5/5+ (SMT, virtualization)"
+    },
+    {
+      "arch": "transmeta_efficeon",
+      "vendor": "transmeta",
+      "family": "Oddball x86 vendors",
+      "year": 2004,
+      "year_end": 2007,
+      "multiplier": 2.0,
+      "description": "Transmeta Efficeon (2nd-gen code morphing)"
+    },
+    {
+      "arch": "sam440",
+      "vendor": "sam440",
+      "family": "PowerPC Amiga",
+      "year": 2007,
+      "year_end": 2010,
+      "multiplier": 2.0,
+      "description": "Sam440 (PowerPC 440EP embedded)"
+    },
+    {
+      "arch": "via_c3",
+      "vendor": "via",
+      "family": "Oddball x86 vendors",
+      "year": 2001,
+      "year_end": 2005,
+      "multiplier": 1.9,
+      "description": "VIA C3 (Low-power x86)"
+    },
+    {
+      "arch": "sparc_t1",
+      "vendor": "sparc",
+      "family": "RISC workstations",
+      "year": 2005,
+      "year_end": 2010,
+      "multiplier": 1.9,
+      "description": "UltraSPARC T1 (Niagara, CMT era)"
+    },
+    {
+      "arch": "power6",
+      "vendor": "power6",
+      "family": "RISC workstations",
+      "year": 2007,
+      "year_end": 2010,
+      "multiplier": 1.9,
+      "description": "IBM POWER6 (High frequency)"
+    },
+    {
+      "arch": "sam460",
+      "vendor": "sam460",
+      "family": "PowerPC Amiga",
+      "year": 2010,
+      "year_end": 2012,
+      "multiplier": 1.9,
+      "description": "Sam460 (PowerPC 460EX embedded)"
+    },
+    {
+      "arch": "via_c7",
+      "vendor": "via",
+      "family": "Oddball x86 vendors",
+      "year": 2005,
+      "year_end": 2011,
+      "multiplier": 1.8,
+      "description": "VIA C7 (Enhanced low-power)"
+    },
+    {
+      "arch": "sparc_t2",
+      "vendor": "sparc",
+      "family": "RISC workstations",
+      "year": 2007,
+      "year_end": 2011,
+      "multiplier": 1.8,
+      "description": "UltraSPARC T2 (Niagara 2)"
+    },
+    {
+      "arch": "power7",
+      "vendor": "power7",
+      "family": "RISC workstations",
+      "year": 2010,
+      "year_end": 2013,
+      "multiplier": 1.8,
+      "description": "IBM POWER7/7+ (TurboCore)"
+    },
+    {
+      "arch": "via_nano",
+      "vendor": "via",
+      "family": "Oddball x86 vendors",
+      "year": 2008,
+      "year_end": 2011,
+      "multiplier": 1.7,
+      "description": "VIA Nano (Isaiah microarchitecture)"
+    },
+    {
+      "arch": "riscv_sifive_u74",
+      "vendor": "riscv",
+      "family": "RISC workstations",
+      "year": 2020,
+      "year_end": 2022,
+      "multiplier": 1.5,
+      "description": "RISC-V SiFive U74 (HiFive Unmatched / VisionFive class)"
+    },
+    {
+      "arch": "riscv_generic",
+      "vendor": "riscv",
+      "family": "RISC workstations",
+      "year": 2014,
+      "year_end": 2025,
+      "multiplier": 1.4,
+      "description": "Generic RISC-V ISA"
+    },
+    {
+      "arch": "riscv_allwinner_d1",
+      "vendor": "riscv",
+      "family": "RISC workstations",
+      "year": 2021,
+      "year_end": 2022,
+      "multiplier": 1.4,
+      "description": "RISC-V Allwinner D1 / T-Head C906"
+    },
+    {
+      "arch": "riscv_starfive_jh7110",
+      "vendor": "riscv",
+      "family": "RISC workstations",
+      "year": 2022,
+      "year_end": 2024,
+      "multiplier": 1.4,
+      "description": "RISC-V StarFive JH7110 (VisionFive 2 SoC)"
+    }
+  ]
+}
