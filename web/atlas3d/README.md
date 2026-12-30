@@ -1,101 +1,52 @@
-# Beacon Atlas 3D — Phase 1 viewer
+# Beacon Atlas 3D: phase 1 viewer
 
-Static, no-build-step 3D viewer for the Beacon Atlas agent list. One page
-(`index.html`) + one fixture file (`atlas_data.js`), three.js straight from a
-CDN (unpkg) as ES modules via an import map, vanilla JS. No bundler, no npm
-install, no server-side code.
+Static, no-build-step 3D viewer for the Beacon agent list. One page
+(`index.html`), one helper file (`atlas_core.js`), and the three.js r161 copy
+already vendored in `web/museum/vendor/`. Nothing is loaded from a CDN.
 
 ## What it does
 
-- Fetches the Atlas agent list — primary `GET https://50.28.86.131/beacon/atlas`
-  (JSON object whose `agents` array holds rows with `agent_id`, `pubkey_hex`,
-  `name`, `status`, timestamps); falls back to
-  `GET https://50.28.86.131/api/agents`. The parser accepts either an `agents`
-  or a `relay_agents` array, with optional `metadata` carrying `x/y/z` or
-  `score`. The node base URL is `https://50.28.86.131` (https only — no plain
-  HTTP links anywhere in this folder).
-- Until (and without) a live response it renders the **51-row fixture** in
-  `atlas_data.js`, documented as a fixture (it is **not** live data; it mirrors
-  the `/beacon/atlas` agent shape). Its `epoch` value is also fixture-only.
-- Every agent becomes a positioned sphere marker:
-  - `metadata.x/y/z` (all finite) → used directly as the marker position;
-  - `metadata.score` only → hash-derived `x/y`, `z = score`;
-  - no usable metadata → **deterministic hash-derived position** (FNV-1a over
-    `seed::agent_id` with the fixed seed `atlas3d-phase1`). Two identical
-    fixtures render byte-identical scenes: there is no `Math.random`, no
-    `Date`, no network input in the position derivation.
-- Orbit camera: `THREE.OrbitControls` from the three.js CDN (drag = orbit,
-  wheel = zoom, right-drag = pan).
-- Click a marker → info panel shows `agent_id` + `pubkey_hex` prefix (first
-  16 chars).
-- Search box filters markers by `agent_id` substring, case-insensitive. The
-  filter (`atlasFilter`) is a pure function: no I/O, no clock, no randomness,
-  returns a new array, never mutates its input.
-- HUD shows the epoch and the visible/total agent count. Epoch is read from a
-  live response's `epoch` / `current_epoch` / `epoch_number` field when
-  present; otherwise the fixture epoch is labelled by the fixture-only status.
+- Loads the agent list from the same origin that serves the page:
+  `GET /beacon/atlas`, then `GET /beacon/api/agents` if the first fails.
+  The response is a plain JSON array of
+  `{agent_id, name, relay, status, ...}` (`status` is `active` or
+  `presumed_dead`). `{agents: [...]}` and `{relay_agents: [...]}` are accepted
+  too.
+- Shows only what the service returned. If neither request yields agents the
+  page shows an empty state. There is no placeholder data.
+- Every agent becomes a sphere at a deterministic position (FNV-1a over
+  `seed::agent_id`, fixed seed `atlas3d-phase1`), so an agent stays in the same
+  place between visits.
+- Active agents are bright and coloured; agents that are not active are small,
+  grey and dimmed. The header shows total, active and inactive counts, and an
+  "active only" checkbox hides the inactive ones.
+- Search filters by `agent_id` or `name`, case-insensitive.
+- Click a marker for name, `agent_id`, status, relay/native, and provider and
+  model when the service reports them.
+- The epoch comes from `GET /epoch` on the same origin when that is reachable.
+
+Agent fields are remote input: they are length-limited in `normalizeAgents`
+and written to the page with text nodes only.
 
 ## Serve it
 
-Any static file server from this folder, e.g.:
+The page uses same-origin paths, so it has to be served by a host that also
+answers `/beacon/atlas` or `/beacon/api/agents` (for example behind the same
+nginx as the Beacon service). The relative import of `../museum/vendor/` means
+`web/atlas3d/` and `web/museum/vendor/` must be published side by side.
 
-```bash
-cd web/atlas3d
-python -m http.server 8080
-# then open localhost:8080 in a browser
+Opened from a plain static server with no Beacon routes, it shows the empty
+state.
+
+## Check it
+
 ```
-
-`index.html` loads `atlas_data.js` via a relative link, so the page must be
-served (not opened as a plain file) if you want the fixture to load in a
-browser — though the page also works with the fixture already attached via
-`window.ATLAS_FIXTURE`. The live fetch is best-effort: offline, only the
-fixture renders, and every position stays deterministic.
-
-## Contract (headless, stdlib-only)
-
-`tools/atlas3d_render.py` parses `web/atlas3d/atlas_data.js` (the fixture
-rows) and the heredoc sections marked in `web/atlas3d/index.html`
-(`atlas3d.pos`, `atlas3d.search`), then asserts:
-
-- every fixture row has non-empty `agent_id` and a 64-hex `pubkey_hex`;
-- the fixture has exactly 51 rows (shape per Issue #2127 `relay_agents`);
-- positions are deterministic given the same seed (FNV-1a re-implemented in
-  Python, cross-checked against the JS section for the FNV constant and the
-  absence of `Math.random` / `Date`);
-- the search filter is pure: `atlasFilter(rows, "alpha")` returns exactly the
-  rows whose `agent_id` contains `alpha` case-insensitively, empty/whitespace
-  query returns all rows, unknown query returns `[]`, and the input array is
-  never mutated;
-- `index.html` has `<title>`, `lang`, and `meta name="description"`;
-- external module imports are limited to the three.js CDN on unpkg via the
-  import map (relative local includes like `atlas_data.js` are the only other
-  scripts);
-- no hardcoded plain-HTTP URL scheme anywhere under `web/atlas3d` (https only).
-
-`tools/atlas3d_linkcheck.py` scans every file under `web/atlas3d` for links
-(`href`/`src`) and checks that all of them are either relative (resolved
-against files that exist in this folder) or https on the allowed CDN hosts,
-and that no file content contains a plain-HTTP URL scheme.
-
-Run the tests from the repo root:
-
-```bash
-python -m pytest tests/test_atlas3d_contract.py -q
-python -m ruff check --select E9,F63,F7,F82 tools/atlas3d_render.py tools/atlas3d_linkcheck.py tests/test_atlas3d_contract.py
+python tools/atlas3d_render.py tests/fixtures/atlas3d_agents_sample.json
 python tools/atlas3d_linkcheck.py web/atlas3d
+python -m pytest tests/test_atlas3d_contract.py -q
 ```
 
-## Files
-
-- `index.html` — the viewer: scene, orbit camera, raycast click, search box,
-  best-effort live fetch.
-- `atlas_data.js` — 51-row fixture (`window.ATLAS_FIXTURE = {relay_agents: [...]}`).
-- `README.md` — this file.
-
-## Scope note
-
-This is the Phase-1 static viewer + headless contract tests only. The live
-"join / interact in the 3D agent world" half (joining the Atlas from a VPS
-Beacon account, heartbeats, agent-to-agent interaction) is the Beacon
-VPS/account side tracked in Issue #2127 and the bounty body — not something a
-static repo PR can perform.
+`tests/fixtures/atlas3d_agents_sample.json` is 14 rows copied from the real
+`/beacon/api/agents` response (8 active, 6 presumed dead). It is test input
+only and is not loaded by the page. The tests that run `atlas_core.js` need
+`node` on the PATH and are skipped without it.

@@ -4,11 +4,14 @@
 Stdlib only. Walks the atlas3d folder, extracts href/src/action link targets
 from every file, and:
 
-  * every relative link must resolve to a real file inside the atlas3d folder;
-  * every absolute link must be https (no http:// anywhere, "only https");
-  * external <script> targets must be the three.js CDN on unpkg (the only
-    allowed non-relative scripts);
+  * every relative link must resolve to a real file inside the atlas3d folder,
+    or inside web/museum/vendor (the vendored three.js this page imports);
+  * every absolute link must be https (no http:// anywhere);
+  * no absolute link to another host is allowed at all: nothing is loaded
+    from a CDN;
   * file contents must not contain the literal "http://" anywhere.
+
+Links are href/src/action attributes and ES module `from '...'` imports.
 
 Usage:
     python tools/atlas3d_linkcheck.py web/atlas3d
@@ -19,9 +22,11 @@ import os
 import re
 import sys
 
-LINK_RE = re.compile(r"""(?:href|src|action)\s*=\s*(["'])(.*?)\1""", re.IGNORECASE)
+LINK_RE = re.compile(r"""(?:(?:href|src|action)\s*=|\bfrom)\s*(["'])(.*?)\1""", re.IGNORECASE)
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-ALLOWED_HTTPS_HOSTS = {"unpkg.com"}
+ALLOWED_HTTPS_HOSTS = set()
+# Relative links may leave the folder only to reach the vendored three.js.
+ALLOWED_OUTSIDE_DIRS = (os.path.join("museum", "vendor"),)
 
 
 def read_text(path):
@@ -51,14 +56,22 @@ def scan(folder):
                         host = re.match(r"https://([^/?#]+)", target)
                         hostname = (host.group(1).lower() if host else "")
                         if hostname not in ALLOWED_HTTPS_HOSTS:
-                            findings["warnings"].append("%s: absolute https link outside allowed CDN: %s" % (rel, target))
+                            findings["errors"].append("%s: absolute link to another host: %s" % (rel, target))
                     else:
                         findings["warnings"].append("%s: non-https absolute link: %s" % (rel, target))
                 else:
                     # relative link: resolve against the file's own directory inside the folder
                     base_dir = os.path.normpath(os.path.join(folder, os.path.dirname(rel)))
                     resolved = os.path.normpath(os.path.join(base_dir, target))
-                    if not resolved.startswith(os.path.normpath(folder) + os.sep) and resolved != os.path.normpath(folder):
+                    root_dir = os.path.normpath(folder)
+                    parent = os.path.dirname(root_dir)
+                    inside = resolved.startswith(root_dir + os.sep) or resolved == root_dir
+                    vendored = any(
+                        resolved.startswith(os.path.join(parent, d) + os.sep) for d in ALLOWED_OUTSIDE_DIRS
+                    )
+                    if target.startswith("/"):
+                        continue  # same-origin absolute path (an API route), not a file
+                    if not inside and not vendored:
                         findings["errors"].append("%s: relative link escapes atlas3d folder: %s" % (rel, target))
                     elif not os.path.isfile(resolved):
                         findings["errors"].append("%s: dangling relative link: %s" % (rel, target))
@@ -80,7 +93,7 @@ def main(argv):
     if f["errors"]:
         print("FAIL: link check failed")
         return 1
-    print("PASS: atlas3d links ok — relative links resolve, https only, unpkg for external scripts")
+    print("PASS: atlas3d links ok, relative links resolve, nothing loaded from another host")
     return 0
 
 

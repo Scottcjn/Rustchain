@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -21,8 +21,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install ruff mypy pytest pytest-mock pytest-asyncio bandit flask beacon-skill cryptography respx "openapi-spec-validator>=0.7,<0.8"
-        pip install -e sdk/python
+        pip install ruff mypy pytest pytest-mock bandit flask beacon-skill "openapi-spec-validator>=0.7,<0.8"
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         if [ -f tests/requirements.txt ]; then pip install -r tests/requirements.txt; fi
 
@@ -62,7 +61,7 @@ jobs:
         RC_ADMIN_KEY: "0123456789abcdef0123456789abcdef"
         RC_P2P_SECRET: "ci-test-secret-00000000000000000000000000000000"
         DB_PATH: ":memory:"
-      run: pytest tests/ -v --ignore=tests/test_epoch_settlement_formal.py --ignore=tests/test_rustchain_sdk.py --ignore=tests/test_bottube.py --ignore=tests/test_cli_error_paths.py --ignore=tests/test_rip201_bucket_spoof.py
+      run: pytest tests/ -v --ignore=tests/test_epoch_settlement_formal.py --ignore=tests/test_rip201_bucket_spoof.py
 
     - name: Monitor probe tests (bounty #17180)
       run: |
