@@ -21,6 +21,7 @@ knowledge gap. Education did not move it. A mechanical gate might.
 
 | Rule | Shape |
 |------|-------|
+| **FG000** | a file that cannot be parsed — the gate cannot prove it clean, so it fails closed instead of counting it as zero findings. |
 | **FG001** | an `except` block that returns `True`/`[]`/`{}`/`0` (or `None` in a check/fetch/verify function) with no re-raise and no non-zero exit — failure returns the success value. Also the top-level `try: main() except: print(...)` swallow that exits 0 on a failed run. |
 | **FG002** | a `health`/`check`/`probe`/`status` function that reads `.status_code` but never the response body or `ok` field — a 200 with an error/HTML body reads as healthy (the Node-4 SPA bug). |
 | **FG003** | `continue-on-error: true`, `\|\| true`, or `set -uo pipefail` (no `-e`) on a CI step whose result is treated as evidence. |

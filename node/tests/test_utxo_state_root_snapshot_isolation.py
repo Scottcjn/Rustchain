@@ -71,7 +71,12 @@ class UtxoStateRootSnapshotIsolationTest(unittest.TestCase):
 
     def test_state_root_pins_snapshot_across_interleaved_commit(self):
         """An interleaved commit between compute_state_root and count_unspent
-        must not cause unspent_count to reflect the new state while state_root reflects the old."""
+        must not pair a state root from the old snapshot with a count from the
+        new one."""
+        snapshot_root = self.db.compute_state_root()
+        snapshot_count = self.db.count_unspent()
+        self.assertEqual(snapshot_count, 1)
+
         real_compute_root = self.db.compute_state_root
 
         def compute_root_with_interleaved_commit(*args, **kwargs):
@@ -89,15 +94,19 @@ class UtxoStateRootSnapshotIsolationTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.get_json()
 
-            # Because of the BEGIN transaction pin, count_unspent must see the SAME snapshot
-            # as compute_state_root (1 box, not 2).
-            self.assertEqual(data["unspent_count"], 1,
-                             "unspent_count must be pinned to the snapshot seen at BEGIN (1 box)")
+            # Both halves of the response must describe the same pinned
+            # snapshot (1 box), not root A beside count B.
+            self.assertEqual(data["state_root"], snapshot_root,
+                             "state_root must come from the snapshot seen at BEGIN")
+            self.assertEqual(data["unspent_count"], snapshot_count,
+                             "unspent_count must come from that same snapshot")
         finally:
             self.db.compute_state_root = real_compute_root
 
-        # Confirm that outside the pinned transaction, the DB now actually has 2 boxes
+        # Prove the interleaved commit really happened and changed the state;
+        # otherwise the assertions above could pass without exercising the race.
         self.assertEqual(self.db.count_unspent(), 2)
+        self.assertNotEqual(self.db.compute_state_root(), snapshot_root)
 
     def test_stats_pins_snapshot_across_interleaved_commit(self):
         """An interleaved commit during /utxo/stats must not split stats across snapshots."""
