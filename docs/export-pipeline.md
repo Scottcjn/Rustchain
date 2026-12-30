@@ -6,12 +6,14 @@ balance data to **CSV**, **JSON**, **JSONL**, and optionally **Parquet**.
 The exporter has two modes that share a single writer:
 
 - **Live node API mode** (`--mode api`, default): fetches from a node over HTTP
-  via `httpx`. The node URL comes from `--node`, else the `RUSTCHAIN_NODE_URL`
-  environment variable, else the default `https://50.28.86.131`.
+  with the standard library (no extra dependency). The node URL comes from
+  `--node`, else the `RUSTCHAIN_NODE_URL` environment variable, else the
+  default `https://rustchain.org`.
 - **Local SQLite mode** (`--mode db --db <path>`): reads the node's local
   database directly for complete historical exports.
 
-Both modes produce identical output files and validation artifacts.
+Both modes write the same file layout and validation artifacts. API mode can
+only export what the node's public routes return (see below).
 
 ## Usage
 
@@ -43,22 +45,36 @@ Each run writes, into `--output` (default `data/`):
 | --- | --- |
 | `miners.csv` / `.json` / `.jsonl` / `.parquet` | `miner_id`, `architecture`, `last_attestation_ts`, `total_earnings_rtc` |
 | `epochs.csv` / ... | `epoch`, `timestamp`, `pot_size`, `settlement_status` |
-| `rewards.csv` / ... | `epoch`, `miner_id`, `reward_rtc` |
+| `rewards.csv` / ... | `epoch`, `miner_id`, `share_i64` (raw micro-RTC integer), `amount_rtc` (the same value in RTC) |
 | `attestations.csv` / ... | `miner_id`, `timestamp`, `device_info` |
 | `balances.csv` / ... | `miner_id`, `balance_rtc` |
 
 Plus validation artifacts:
 
-- `data/_counts.json` — row counts per table (and mode/format/generated_at).
+- `data/_counts.json` — row counts per table, mode/format/generated_at, and
+  `skipped`: any table that was left out, with the reason.
 - `data/_manifest.sha256` — sha256 digest of every file written (`<sha256>  <file>`).
 
 ## Endpoints used (api mode)
 
-- `GET /miners`
-- `GET /epoch`
-- `GET /rewards`
-- `GET /attestation/status`
-- `GET /wallet/balance?miner_id=...`
+Only routes the node serves are called:
+
+- `GET /api/miners` → `miners`, and `attestations` (the node has no public
+  route that lists attestations, so this table holds each miner's latest
+  attestation)
+- `GET /epoch` → `epochs` (one row: the epoch in progress)
+- `GET /wallet/balance?miner_id=...` → `balances`
+- `GET /rewards/epoch/<epoch>` → `rewards` for the last settled epoch
+  (`/epoch` minus one)
+
+Limits of API mode:
+
+- `total_earnings_rtc` is blank; the API reports balances, not earnings. Use
+  db mode for earnings.
+- Not every deployment exposes `/rewards/epoch/<epoch>` to the public. When the
+  node refuses it, no `rewards` file is written, a note is printed on stderr,
+  and the reason is recorded under `skipped` in `_counts.json`.
+- If `/api/miners` or `/epoch` cannot be fetched the run stops with exit code 1.
 
 ## Tables read (db mode)
 
@@ -84,7 +100,8 @@ python -m pytest tests/test_rustchain_export.py -q
 python -m ruff check rustchain_export.py tests/test_rustchain_export.py --select E9,F63,F7,F82
 ```
 
-The suite uses `httpx.MockTransport` fixture pages (no live network), a fake
+The suite uses `httpx.MockTransport` pages shaped like the node's real
+responses (no live network), a fake
 SQLite database with 3 rows per table, asserts CSV parses with the canonical
 headers and that JSON matches the API shapes, verifies the date filter excludes
 out-of-range rows, runs a 100k-row export as a subprocess that must exit 0, and

@@ -1,18 +1,27 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Export RustChain attestation and reward data.
 
-Supports the public node API (httpx) for portable snapshots and a local SQLite
-database for complete historical exports. Output formats: csv, json, jsonl,
+Supports the public node API (standard library HTTP, no extra dependency) for
+portable snapshots and a local SQLite database for complete historical exports. Output formats: csv, json, jsonl,
 with optional Parquet (pyarrow) when ``--parquet`` is passed.
 
 Canonical output schema (headers match the API names requested by bounty #49):
 
 - miners:        miner_id, architecture, last_attestation_ts, total_earnings_rtc
 - epochs:        epoch, timestamp, pot_size, settlement_status
-- rewards:       epoch, miner_id, reward_rtc
+- rewards:       epoch, miner_id, share_i64, amount_rtc
+                 (share_i64 is the raw micro-RTC integer from the ledger;
+                 amount_rtc is the same value converted to RTC)
 - attestations:  miner_id, timestamp, device_info
 - balances:      miner_id, balance_rtc
+
+API mode uses only routes the node really serves: ``/api/miners``, ``/epoch``,
+``/wallet/balance`` and ``/rewards/epoch/<epoch>``. The node has no public
+route that lists attestations, so that table is derived from ``/api/miners``
+(one row per miner, its latest attestation). The rewards route is not exposed
+by every deployment; when it is refused the rewards table is left out and the
+reason is printed on stderr and recorded in ``_counts.json``.
 
 Streaming: rows are written one at a time (csv/json/jsonl) so large exports
 never hold the full dataset in memory. Validation artifacts: ``data/_counts.json``
@@ -51,13 +60,13 @@ except ImportError:  # pragma: no cover
 
 TABLES = ("miners", "epochs", "rewards", "attestations", "balances")
 MICRO_RTC = 1_000_000
-DEFAULT_NODE_URL = "https://50.28.86.131"
+DEFAULT_NODE_URL = "https://rustchain.org"
 
 # Canonical headers: API names requested by the bounty.
 CANONICAL_HEADERS = {
     "miners": ["miner_id", "architecture", "last_attestation_ts", "total_earnings_rtc"],
     "epochs": ["epoch", "timestamp", "pot_size", "settlement_status"],
-    "rewards": ["epoch", "miner_id", "reward_rtc"],
+    "rewards": ["epoch", "miner_id", "share_i64", "amount_rtc"],
     "attestations": ["miner_id", "timestamp", "device_info"],
     "balances": ["miner_id", "balance_rtc"],
 }
@@ -179,9 +188,41 @@ def resolve_node_url(cli_value: str | None) -> str:
     return os.environ.get("RUSTCHAIN_NODE_URL", DEFAULT_NODE_URL)
 
 
+class HTTPStatusError(RuntimeError):
+    """A node route answered with an HTTP error status."""
+
+    def __init__(self, url: str, status: int):
+        super().__init__(f"{url} returned HTTP {status}")
+        self.url = url
+        self.status = status
+
+
+class UrllibClient:
+    """Minimal JSON GET client on the standard library (no httpx needed)."""
+
+    def __init__(self, node_url: str, timeout: float, insecure: bool):
+        self.base_url = node_url.rstrip("/")
+        self.timeout = timeout
+        self.insecure = insecure
+
+    def get_json(self, endpoint: str) -> Any:
+        return fetch_json(self.base_url, endpoint, self.timeout, self.insecure)
+
+    def close(self) -> None:
+        return None
+
+
 def make_client(node_url: str, timeout: float, insecure: bool, transport: Any = None) -> Any:
+    """Return an API client.
+
+    The default client uses only the standard library. Passing ``transport``
+    (used by tests to mock the node) builds an httpx client instead and
+    therefore needs httpx installed.
+    """
+    if transport is None:
+        return UrllibClient(node_url, timeout, insecure)
     if httpx is None:
-        raise RuntimeError("httpx is required for api mode; install httpx or use --db mode")
+        raise RuntimeError("httpx is required to use a custom transport")
     return httpx.Client(
         base_url=node_url.rstrip("/"),
         timeout=timeout,
@@ -191,7 +232,7 @@ def make_client(node_url: str, timeout: float, insecure: bool, transport: Any = 
 
 
 def fetch_json(node_url: str, endpoint: str, timeout: float, insecure: bool) -> Any:
-    """Legacy urllib-based fetch kept for downstream compatibility."""
+    """Fetch one JSON document with urllib."""
     url = f"{node_url.rstrip('/')}{endpoint}"
     request = urllib.request.Request(
         url,
@@ -205,13 +246,19 @@ def fetch_json(node_url: str, endpoint: str, timeout: float, insecure: bool) -> 
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise HTTPStatusError(url, exc.code) from exc
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"failed to fetch {url}: {exc}") from exc
 
 
 def client_get_json(client: Any, endpoint: str) -> Any:
+    """GET ``endpoint`` as JSON; HTTP error statuses raise HTTPStatusError."""
+    if hasattr(client, "get_json"):
+        return client.get_json(endpoint)
     response = client.get(endpoint)
-    response.raise_for_status()
+    if response.status_code >= 400:
+        raise HTTPStatusError(str(response.url), response.status_code)
     return response.json()
 
 
@@ -242,12 +289,23 @@ def normalize_epoch(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalize_reward(item: dict[str, Any]) -> dict[str, Any]:
+def normalize_reward(item: dict[str, Any], epoch: Any = None) -> dict[str, Any]:
+    """Reward row with both the raw micro-RTC integer and the RTC amount.
+
+    ``share_i64`` is never written under an RTC-named column: ``amount_rtc`` is
+    always the converted value.
+    """
+    share = _pick(item, "share_i64", default=None)
+    if share is not None:
+        amount: Any = normalize_micro_rtc(share)
+    else:
+        amount = _pick(item, "share_rtc", "amount_rtc", "reward_rtc")
+        share = ""
     return {
-        "epoch": _pick(item, "epoch", "epoch_number"),
+        "epoch": _pick(item, "epoch", "epoch_number", default=epoch if epoch is not None else ""),
         "miner_id": _pick(item, "miner_id", "miner", "wallet") or "",
-        "reward_rtc": _pick(item, "reward_rtc", "amount_rtc", "reward", "share_i64"),
-        "timestamp": _pick(item, "timestamp", "ts"),
+        "share_i64": share,
+        "amount_rtc": amount,
     }
 
 
@@ -286,59 +344,77 @@ def filter_rows(
 
 
 # ---------------------------------------------------------------------------
-# API mode (httpx)
+# API mode (routes the node really serves)
 # ---------------------------------------------------------------------------
+
+REWARDS_PAGE_SIZE = 1000
+
+
+def api_miner_items(client: Any) -> list[dict[str, Any]]:
+    """Raw rows from ``GET /api/miners``."""
+    payload = client_get_json(client, "/api/miners")
+    items = payload.get("miners", payload) if isinstance(payload, dict) else payload
+    return [item for item in (items or []) if isinstance(item, dict)]
 
 
 def api_miners(client: Any) -> list[dict[str, Any]]:
-    payload = client_get_json(client, "/miners")
-    items = payload.get("miners", payload) if isinstance(payload, dict) else payload
-    return [normalize_miner(item) for item in (items or [])]
+    return [normalize_miner(item) for item in api_miner_items(client)]
+
+
+def api_epoch_payload(client: Any) -> dict[str, Any]:
+    payload = client_get_json(client, "/epoch")
+    return payload if isinstance(payload, dict) else {}
 
 
 def api_epoch(client: Any) -> list[dict[str, Any]]:
-    payload = client_get_json(client, "/epoch")
-    if isinstance(payload, list):
-        return [normalize_epoch(item) for item in payload]
-    return [normalize_epoch(payload)]
+    """Current epoch from ``GET /epoch`` (the only epoch the API reports)."""
+    return [normalize_epoch(api_epoch_payload(client))]
 
 
-def api_rewards(client: Any) -> list[dict[str, Any]]:
-    payload = client_get_json(client, "/rewards")
-    items = payload.get("rewards", payload) if isinstance(payload, dict) else payload
-    return [normalize_reward(item) for item in (items or [])]
+def api_rewards(client: Any, epoch: int) -> Iterator[dict[str, Any]]:
+    """Rewards of one settled epoch from ``GET /rewards/epoch/<epoch>``."""
+    offset = 0
+    while True:
+        query = urllib.parse.urlencode({"limit": REWARDS_PAGE_SIZE, "offset": offset})
+        payload = client_get_json(client, f"/rewards/epoch/{int(epoch)}?{query}")
+        items = payload.get("rewards", []) if isinstance(payload, dict) else []
+        for item in items:
+            if isinstance(item, dict):
+                yield normalize_reward(item, epoch=epoch)
+        if len(items) < REWARDS_PAGE_SIZE:
+            return
+        offset += REWARDS_PAGE_SIZE
 
 
-def api_attestations(client: Any) -> list[dict[str, Any]]:
-    payload = client_get_json(client, "/attestation/status")
-    items = payload.get("attestations", payload) if isinstance(payload, dict) else payload
-    return [normalize_attestation(item) for item in (items or [])]
+def api_attestations(miner_items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Latest attestation per miner, derived from ``/api/miners`` rows.
+
+    The node has no public route that lists attestations.
+    """
+    return [normalize_attestation(item) for item in miner_items]
 
 
 def api_balance(client: Any, miner_id: str) -> dict[str, Any]:
     query = urllib.parse.urlencode({"miner_id": miner_id})
-    return client_get_json(client, f"/wallet/balance?{query}")
+    payload = client_get_json(client, f"/wallet/balance?{query}")
+    return payload if isinstance(payload, dict) else {}
 
 
-def api_exports(options: ExportOptions, client: Any) -> dict[str, list[dict[str, Any]]]:
-    miners = api_miners(client)
-    miner_ids = [row["miner_id"] for row in miners if row.get("miner_id")]
-    balances = [
-        normalize_balance({"miner_id": miner_id, **api_balance(client, miner_id)})
-        for miner_id in miner_ids
-    ]
-    return {
-        "miners": miners,
-        "epochs": api_epoch(client),
-        "rewards": api_rewards(client),
-        "attestations": api_attestations(client),
-        "balances": balances,
-    }
+def api_streams(
+    options: ExportOptions, client: Any, skipped: dict[str, str] | None = None
+) -> dict[str, Iterable[dict[str, Any]]]:
+    """Tables available from the public API.
 
-
-def api_streams(options: ExportOptions, client: Any) -> dict[str, Iterator[dict[str, Any]]]:
-    """Streaming variant used by the shared writer (lazy balance lookups)."""
-    miners = api_miners(client)
+    A table that the node does not serve is left out of the result and its
+    reason is stored in ``skipped`` and printed on stderr.
+    """
+    if skipped is None:
+        skipped = {}
+    start_ts = options.start_ts
+    end_ts = options.end_ts
+    miner_items = api_miner_items(client)
+    miners = [normalize_miner(item) for item in miner_items]
+    epoch_payload = api_epoch_payload(client)
 
     def _balances() -> Iterator[dict[str, Any]]:
         for row in miners:
@@ -347,19 +423,34 @@ def api_streams(options: ExportOptions, client: Any) -> dict[str, Iterator[dict[
                 continue
             try:
                 payload = api_balance(client, miner_id)
-            except Exception:
-                payload = {}
-            yield normalize_balance({"miner_id": miner_id, **payload})
+            except RuntimeError as exc:
+                print(f"warning: no balance for {miner_id}: {exc}", file=sys.stderr)
+                continue
+            yield normalize_balance({**payload, "miner_id": miner_id})
 
-    start_ts = options.start_ts
-    end_ts = options.end_ts
-    return {
+    streams: dict[str, Iterable[dict[str, Any]]] = {
         "miners": filter_rows(iter(miners), start_ts, end_ts, "last_attestation_ts"),
-        "epochs": filter_rows(iter(api_epoch(client)), start_ts, end_ts, "timestamp"),
-        "rewards": filter_rows(iter(api_rewards(client)), start_ts, end_ts, "timestamp"),
-        "attestations": filter_rows(iter(api_attestations(client)), start_ts, end_ts, "timestamp"),
+        "epochs": [normalize_epoch(epoch_payload)],
+        "attestations": filter_rows(iter(api_attestations(miner_items)), start_ts, end_ts, "timestamp"),
         "balances": _balances(),
     }
+
+    # /epoch reports the epoch in progress; the last settled one is epoch - 1.
+    current = epoch_payload.get("epoch")
+    if isinstance(current, int) and not isinstance(current, bool) and current >= 1:
+        try:
+            streams["rewards"] = list(api_rewards(client, current - 1))
+        except RuntimeError as exc:
+            skipped["rewards"] = f"/rewards/epoch/{current - 1} not available from this node: {exc}"
+    else:
+        skipped["rewards"] = "node did not report a current epoch"
+    for table, reason in skipped.items():
+        print(f"note: table '{table}' left out of this API export: {reason}", file=sys.stderr)
+    return streams
+
+
+def api_exports(options: ExportOptions, client: Any) -> dict[str, list[dict[str, Any]]]:
+    return {table: list(rows) for table, rows in api_streams(options, client).items()}
 
 
 # ---------------------------------------------------------------------------
@@ -384,16 +475,17 @@ def query_rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ())
     return [dict(row) for row in conn.execute(sql, params)]
 
 
-def select_time_filtered(
+def _time_filtered_sql(
     conn: sqlite3.Connection,
     table: str,
     timestamp_column: str | None,
     order_column: str | None = None,
     start_ts: int | None = None,
     end_ts: int | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[str, tuple[Any, ...]] | None:
+    """Build ``SELECT * FROM table`` with the date filter; None if no such table."""
     if not table_exists(conn, table):
-        return []
+        return None
     table_columns = columns(conn, table)
     where: list[str] = []
     params: list[Any] = []
@@ -409,40 +501,84 @@ def select_time_filtered(
         sql += " WHERE " + " AND ".join(where)
     if order_column and order_column in table_columns:
         sql += f" ORDER BY {order_column}"
-    return query_rows(conn, sql, tuple(params))
+    return sql, tuple(params)
+
+
+def select_time_filtered(
+    conn: sqlite3.Connection,
+    table: str,
+    timestamp_column: str | None,
+    order_column: str | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+) -> list[dict[str, Any]]:
+    built = _time_filtered_sql(conn, table, timestamp_column, order_column, start_ts, end_ts)
+    if built is None:
+        return []
+    return query_rows(conn, built[0], built[1])
+
+
+def _iter_table(
+    db_path: Path,
+    table: str,
+    timestamp_column: str | None,
+    order_column: str | None,
+    start_ts: int | None,
+    end_ts: int | None,
+) -> Iterator[dict[str, Any]]:
+    """Yield rows of one table straight from the cursor (nothing is buffered)."""
+    conn = sqlite3.connect(db_path)
+    try:
+        built = _time_filtered_sql(conn, table, timestamp_column, order_column, start_ts, end_ts)
+        if built is None:
+            return
+        conn.row_factory = sqlite3.Row
+        for row in conn.execute(built[0], built[1]):
+            yield dict(row)
+    finally:
+        conn.close()
+
+
+def _db_earnings(db_path: Path) -> dict[str, float]:
+    """Total earnings per miner in RTC, summed from epoch_rewards.share_i64."""
+    earnings: dict[str, float] = {}
+    conn = sqlite3.connect(db_path)
+    try:
+        if not table_exists(conn, "epoch_rewards"):
+            return earnings
+        cols = columns(conn, "epoch_rewards")
+        miner_col = "miner_id" if "miner_id" in cols else ("miner" if "miner" in cols else None)
+        if "share_i64" not in cols or not miner_col:
+            return earnings
+        for miner_id, total in conn.execute(
+            f"SELECT {miner_col}, SUM(share_i64) FROM epoch_rewards GROUP BY {miner_col}"
+        ):
+            if miner_id:
+                earnings[miner_id] = normalize_micro_rtc(total)
+    finally:
+        conn.close()
+    return earnings
 
 
 def db_streams(options: ExportOptions) -> dict[str, Iterator[dict[str, Any]]]:
+    """Lazy per-table row iterators over the SQLite database.
+
+    Each iterator opens its own connection and reads from the cursor as the
+    writer consumes it, so a large table is never held in memory. Only the
+    per-miner earnings totals (one number per miner) are computed up front.
+    """
     if options.db_path is None:
         raise ValueError("--db is required in db mode")
-    conn = sqlite3.connect(options.db_path)
+    db_path = options.db_path
     start_ts = options.start_ts
     end_ts = options.end_ts
 
-    attestation_rows = select_time_filtered(conn, "miner_attest_recent", "ts_ok", "ts_ok", start_ts, end_ts)
-
-    # total earnings per miner (micro RTC) from epoch_rewards when present
-    earnings: dict[str, float] = {}
-    if table_exists(conn, "epoch_rewards"):
-        cols = columns(conn, "epoch_rewards")
-        share_col = "share_i64" if "share_i64" in cols else None
-        miner_col = "miner_id" if "miner_id" in cols else ("miner" if "miner" in cols else None)
-        if share_col and miner_col:
-            for row in query_rows(
-                conn,
-                f"SELECT {miner_col}, SUM({share_col}) AS total FROM epoch_rewards GROUP BY {miner_col}",
-            ):
-                miner_id = row.get(miner_col) or ""
-                if miner_id:
-                    earnings[miner_id] = normalize_micro_rtc(row.get("total"))
-
-    balances_rows = select_time_filtered(conn, "balances", None, start_ts=start_ts, end_ts=end_ts)
-    epoch_rows = select_time_filtered(conn, "epoch_state", "settled_ts", "epoch", start_ts, end_ts)
-    reward_rows = select_time_filtered(conn, "epoch_rewards", None, "epoch", start_ts, end_ts)
-    conn.close()
+    def _attestation_rows() -> Iterator[dict[str, Any]]:
+        return _iter_table(db_path, "miner_attest_recent", "ts_ok", "ts_ok", start_ts, end_ts)
 
     def _miners() -> Iterator[dict[str, Any]]:
-        for row in attestation_rows:
+        earnings = _db_earnings(db_path)
+        for row in _attestation_rows():
             miner_id = row.get("miner") or row.get("miner_id") or ""
             yield {
                 "miner_id": miner_id,
@@ -452,7 +588,7 @@ def db_streams(options: ExportOptions) -> dict[str, Iterator[dict[str, Any]]]:
             }
 
     def _epochs() -> Iterator[dict[str, Any]]:
-        for row in epoch_rows:
+        for row in _iter_table(db_path, "epoch_state", "settled_ts", "epoch", start_ts, end_ts):
             yield {
                 "epoch": row.get("epoch"),
                 "timestamp": row.get("settled_ts", row.get("timestamp")),
@@ -461,16 +597,11 @@ def db_streams(options: ExportOptions) -> dict[str, Iterator[dict[str, Any]]]:
             }
 
     def _rewards() -> Iterator[dict[str, Any]]:
-        for row in reward_rows:
-            yield {
-                "epoch": row.get("epoch"),
-                "miner_id": row.get("miner_id", row.get("miner")),
-                "reward_rtc": row.get("share_i64", row.get("amount_rtc", row.get("reward_rtc"))),
-                "timestamp": row.get("timestamp", row.get("ts")),
-            }
+        for row in _iter_table(db_path, "epoch_rewards", None, "epoch", start_ts, end_ts):
+            yield normalize_reward(row)
 
     def _attestations() -> Iterator[dict[str, Any]]:
-        for row in attestation_rows:
+        for row in _attestation_rows():
             parts = [row.get("device_arch"), row.get("device_family"), row.get("hardware_type")]
             device_info = " | ".join(str(p) for p in parts if p not in (None, "")) or ""
             yield {
@@ -480,7 +611,7 @@ def db_streams(options: ExportOptions) -> dict[str, Iterator[dict[str, Any]]]:
             }
 
     def _balances() -> Iterator[dict[str, Any]]:
-        for row in balances_rows:
+        for row in _iter_table(db_path, "balances", None, None, start_ts, end_ts):
             miner_id = row.get("miner_id") or row.get("miner_pk") or row.get("wallet") or row.get("address")
             yield {"miner_id": miner_id, "balance_rtc": balance_amount_rtc(row)}
 
@@ -520,7 +651,12 @@ def _csv_cell(value: Any) -> Any:
 
 
 def write_csv(path: Path, rows: Iterable[dict[str, Any]], headers: list[str] | None = None) -> int:
-    fieldnames = list(headers) if headers else []
+    if headers:
+        fieldnames = list(headers)
+    else:
+        # No header list given: infer it from the rows (needs them in memory).
+        rows = list(rows)
+        fieldnames = sorted({key for row in rows for key in row})
     count = 0
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
@@ -571,13 +707,26 @@ def write_parquet(path: Path, rows: Iterable[dict[str, Any]], headers: list[str]
     return len(collected)
 
 
-def write_exports(exports: dict[str, Iterable[dict[str, Any]]], options: ExportOptions) -> dict[str, int]:
+def write_exports(
+    exports: dict[str, Iterable[dict[str, Any]]],
+    options: ExportOptions,
+    skipped: dict[str, str] | None = None,
+) -> dict[str, int]:
+    """Write every table present in ``exports``.
+
+    A table missing from ``exports`` is not written at all (no empty file that
+    could be read as "no rows"); pass its reason in ``skipped`` to record it.
+    """
+    skipped = dict(skipped or {})
     options.output_dir.mkdir(parents=True, exist_ok=True)
     suffix = "jsonl" if options.output_format == "jsonl" else options.output_format
     counts: dict[str, int] = {}
     written_files: list[Path] = []
     for table in TABLES:
-        rows = exports.get(table, [])
+        if table not in exports:
+            skipped.setdefault(table, "not provided by this source")
+            continue
+        rows = exports[table]
         headers = CANONICAL_HEADERS[table]
         source = list(rows) if options.parquet else rows
 
@@ -609,6 +758,7 @@ def write_exports(exports: dict[str, Iterable[dict[str, Any]]], options: ExportO
         "format": options.output_format,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "tables": counts,
+        "skipped": skipped,
     }
     counts_path.write_text(json.dumps(counts_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     written_files.append(counts_path)
@@ -627,6 +777,7 @@ def write_exports(exports: dict[str, Iterable[dict[str, Any]]], options: ExportO
         "mode": options.mode,
         "format": options.output_format,
         "tables": counts,
+        "skipped": skipped,
         "generated_at": counts_payload["generated_at"],
     }
     write_json(options.output_dir / "manifest.json", [legacy_manifest])
@@ -665,15 +816,19 @@ def main(argv: list[str] | None = None, client: Any = None) -> int:
         parquet=args.parquet,
     )
 
+    skipped: dict[str, str] = {}
     if options.mode == "api":
         own_client = client is None
         if own_client:
             client = make_client(options.node_url, options.timeout, options.insecure)
         try:
-            exports: dict[str, Iterable[dict[str, Any]]] = api_streams(options, client)
+            exports: dict[str, Iterable[dict[str, Any]]] = api_streams(options, client, skipped)
             if options.parquet:
                 exports = {table: list(rows) for table, rows in exports.items()}
-            counts = write_exports(exports, options)
+            counts = write_exports(exports, options, skipped)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         finally:
             if own_client:
                 client.close()
@@ -681,9 +836,19 @@ def main(argv: list[str] | None = None, client: Any = None) -> int:
         streams = db_streams(options)
         if options.parquet:
             streams = {table: list(rows) for table, rows in streams.items()}
-        counts = write_exports(streams, options)
+        counts = write_exports(streams, options, skipped)
 
-    print(json.dumps({"ok": True, "output": str(options.output_dir), "tables": list(TABLES), "counts": counts}))
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "output": str(options.output_dir),
+                "tables": list(counts),
+                "counts": counts,
+                "skipped": skipped,
+            }
+        )
+    )
     return 0
 
 
