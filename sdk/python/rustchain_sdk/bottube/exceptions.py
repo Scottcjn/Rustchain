@@ -53,3 +53,10 @@ class QuantityCapError(RtcServiceError):
 
 class TokenExpiredError(RtcServiceError):
     """The service_token has expired (or was already spent)."""
+
+
+class PriceMismatchError(RtcServiceError):
+    """The listed price no longer matches the price the caller expected.
+
+    Raised by ``pay()`` before any purchase request is sent.
+    """

@@ -18,13 +18,14 @@ from .exceptions import (
     AuthenticationError,
     APIError,
     UploadError,
-    RtcServiceError,
     InsufficientBalanceError,
     UnknownServiceError,
     QuantityCapError,
     TokenExpiredError,
+    PriceMismatchError,
 )
-from ..amounts import MICRO_RTC_PER_RTC, to_micro_rtc, micro_rtc_to_float, micro_rtc_to_str
+from .services import Service, PurchaseReceipt, UseResult, Purchase
+from ..amounts import to_micro_rtc, micro_rtc_to_str
 from ..exceptions import ValidationError
 
 
@@ -215,6 +216,22 @@ class BoTTubeClient:
 
     # ========== RTC Services (BoTTube spend) ==========
 
+    def _rtc_headers(self) -> Dict[str, str]:
+        """Headers for ``/api/rtc/*``.
+
+        These routes identify the buyer from the ``X-API-Key`` header (not
+        from ``Authorization: Bearer``), so the key is sent there and only
+        there. The headers are attached per request, so an injected
+        transport sends them as well.
+        """
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "bottube-python-sdk/0.1.0",
+        }
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        return headers
+
     def _get_http(self) -> httpx.Client:
         """Lazily build (or return the injected) httpx transport for RTC endpoints.
 
@@ -223,30 +240,51 @@ class BoTTubeClient:
         """
         if self._http is not None:
             return self._http
-        verify = True if self.verify_ssl else False
         self._http = httpx.Client(
             base_url=self.base_url,
-            headers=self._get_headers(),
             timeout=self.timeout,
-            verify=verify,
+            verify=bool(self.verify_ssl),
         )
         return self._http
+
+    def _require_api_key(self, action: str) -> None:
+        """Fail before any request when an authenticated call has no key."""
+        if not self.api_key:
+            raise AuthenticationError(
+                f"{action} needs a BoTTube API key: pass api_key= to BoTTubeClient, "
+                "or set BOTTUBE_API_KEY for the rustchain CLI"
+            )
 
     @staticmethod
     def _money_micro(value: Any) -> int:
         """Convert a boundary RTC amount to an exact int number of micro-RTC.
 
-        ``None``/empty is treated as 0 (free services); anything else goes
-        through ``Decimal(str(...))`` so binary float noise never enters.
+        The value goes through ``Decimal(str(...))`` so binary float noise
+        never enters.
         """
-        if value is None or value == "":
-            return 0
         if isinstance(value, bool):
             raise ValidationError(f"RTC amount must be a number, got {value!r}")
         try:
             return to_micro_rtc(str(value), allow_zero=True)
         except Exception as exc:
             raise BoTTubeError(f"cannot parse RTC amount {value!r}: {exc}") from None
+
+    @classmethod
+    def _money_pair(cls, value: Any) -> "tuple[Optional[Decimal], Optional[int]]":
+        """Return ``(Decimal RTC, int micro-RTC)`` or ``(None, None)`` if absent."""
+        if value is None or value == "":
+            return None, None
+        micro = cls._money_micro(value)
+        return Decimal(micro_rtc_to_str(micro)), micro
+
+    @staticmethod
+    def _opt_int(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
 
     def _map_rtc_error(self, response: httpx.Response, data: Any, endpoint: str) -> None:
         """Map an HTTP error from an /api/rtc/* endpoint onto a typed exception."""
@@ -257,10 +295,18 @@ class BoTTubeClient:
         if not message:
             message = f"HTTP {status}"
         lower = message.lower()
+        if status == 401:
+            raise AuthenticationError(
+                f"BoTTube rejected the request as unauthorized (HTTP 401: {message}). "
+                "Check the API key: pass api_key= to BoTTubeClient, or set "
+                "BOTTUBE_API_KEY for the rustchain CLI"
+            )
         if status == 402 or "insufficient" in lower:
             raise InsufficientBalanceError(f"insufficient balance: {message}", status_code=status, endpoint=endpoint)
-        if "expired" in lower or "token" in lower and "expir" in lower:
-            raise TokenExpiredError(f"service token expired: {message}", status_code=status, endpoint=endpoint)
+        if status == 410 or "expired" in lower or "exhausted" in lower or "no uses remaining" in lower:
+            raise TokenExpiredError(
+                f"service token expired or used up: {message}", status_code=status, endpoint=endpoint
+            )
         if status == 404 or "unknown service" in lower or "not found" in lower or "no such service" in lower:
             raise UnknownServiceError(f"unknown service: {message}", status_code=status, endpoint=endpoint)
         if "cap" in lower or "quantity" in lower or "too many" in lower:
@@ -269,7 +315,9 @@ class BoTTubeClient:
 
     def _rtc(self, method: str, endpoint: str, json: Optional[Dict] = None) -> Any:
         """Make an RTC-endpoint request through the httpx transport."""
-        response = self._get_http().request(method, endpoint, json=json)
+        response = self._get_http().request(
+            method, endpoint, json=json, headers=self._rtc_headers()
+        )
         if response.content:
             try:
                 data: Any = response.json()
@@ -281,129 +329,184 @@ class BoTTubeClient:
             self._map_rtc_error(response, data, endpoint)
         return data
 
-    def list_services(self) -> List[Dict[str, Any]]:
+    def list_services(self) -> List[Service]:
         """List BoTTube services purchasable with RTC: ``GET /api/rtc/services``.
 
-        Returns a list of service dicts whose ``price_rtc`` value is an exact
-        integer number of **micro-RTC** (never a float). Extra server fields
-        (name, description, caps, ...) are passed through unchanged.
+        Public route (no API key needed). Each :class:`Service` carries the
+        price as ``price_rtc`` (:class:`decimal.Decimal` RTC) and
+        ``price_micro_rtc`` (exact ``int`` micro-RTC). Entries without a
+        ``service_key`` or without a parseable price are skipped: a listing
+        that cannot be priced cannot be bought safely.
         """
         data = self._rtc("GET", "/api/rtc/services")
         services = data
         if isinstance(data, dict):
-            services = data.get("services", data)
+            services = data.get("services", [])
         if not isinstance(services, list):
-            services = []
-        result: List[Dict[str, Any]] = []
+            raise APIError(
+                "unexpected /api/rtc/services response: no services list",
+                endpoint="/api/rtc/services",
+            )
+        result: List[Service] = []
         for svc in services:
             if not isinstance(svc, dict):
                 continue
-            entry = dict(svc)
-            key = entry.get("service_key") or entry.get("key") or entry.get("id") or ""
-            name = entry.get("name") or key
-            raw_price = entry.get("price_rtc")
-            if raw_price is None:
-                raw_price = entry.get("price_micro_rtc")
-                if raw_price is not None:
-                    try:
-                        price_micro = int(raw_price)
-                    except (TypeError, ValueError):
-                        price_micro = self._money_micro(raw_price)
-                else:
-                    price_micro = self._money_micro(None)
-            else:
-                price_micro = self._money_micro(raw_price)
-            entry["service_key"] = key
-            entry["name"] = name
-            entry["price_rtc"] = price_micro
-            entry["price_rtc_str"] = micro_rtc_to_str(price_micro)
-            result.append(entry)
+            key = svc.get("service_key")
+            if not isinstance(key, str) or not key:
+                continue
+            try:
+                price_rtc, price_micro = self._money_pair(svc.get("price_rtc"))
+            except (BoTTubeError, ValidationError):
+                continue
+            if price_micro is None:
+                continue
+            ttl = svc.get("ttl_hours")
+            result.append(
+                Service(
+                    service_key=key,
+                    name=str(svc.get("name") or key),
+                    description=str(svc.get("description") or ""),
+                    price_rtc=price_rtc,
+                    price_micro_rtc=price_micro,
+                    uses=self._opt_int(svc.get("uses")),
+                    ttl_hours=float(ttl) if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) else None,
+                    raw=dict(svc),
+                )
+            )
         return result
 
-    def pay(self, service_key: str, quantity: int = 1, price_micro: Optional[int] = None) -> Dict[str, Any]:
+    def pay(
+        self,
+        service_key: str,
+        quantity: int = 1,
+        expected_price_micro: Optional[int] = None,
+    ) -> PurchaseReceipt:
         """Buy a service: ``POST /api/rtc/pay``.
 
-        The wire payload carries the exact price as both the integer
-        micro-RTC count and its float form (``amounts.micro_rtc_to_float``)
-        so no ``float(...)`` literal of RTC ever appears in the payload.
-
-        Args:
-            service_key: Service identifier (e.g. ``inference_single``).
-            quantity: Number of units (server-capped; ``QuantityCapError``).
-            price_micro: Optional exact price in micro-RTC to echo on the wire.
-
-        Returns:
-            The parsed ``{service_token, ...}`` response.
+        The request body is ``{"service_key", "quantity"}`` only. The server
+        charges its own listed price and ignores any price a client sends, so
+        none is sent. Instead the listing is fetched immediately before the
+        purchase: an unknown ``service_key`` is refused without a POST, and
+        if ``expected_price_micro`` (the per-unit price the caller showed the
+        user, in micro-RTC) no longer matches the listing, the purchase is
+        refused with :class:`PriceMismatchError`. A failed listing lookup is
+        raised, never ignored.
 
         Raises:
-            QuantityCapError: quantity is not a positive integer.
-            UnknownServiceError: the service does not exist (server 404/unknown).
+            AuthenticationError: no API key configured, or the server said 401.
+            QuantityCapError: quantity is not a positive integer, or is over
+                the server cap (1 to 100).
+            UnknownServiceError: the service is not in the listing.
+            PriceMismatchError: listed price differs from ``expected_price_micro``.
             InsufficientBalanceError: HTTP 402 / insufficient RTC balance.
-            TokenExpiredError: the purchase token flow reports expiry.
         """
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
             raise QuantityCapError(f"quantity must be a positive integer, got {quantity!r}")
-        payload: Dict[str, Any] = {"service_key": service_key, "quantity": quantity}
-        resolved_micro = price_micro if price_micro is not None else None
-        if resolved_micro is None:
-            try:
-                for svc in self.list_services():
-                    if svc.get("service_key") == service_key:
-                        resolved_micro = svc.get("price_rtc")
-                        break
-            except Exception:
-                resolved_micro = None
-        if resolved_micro is not None:
-            payload["price_micro_rtc"] = int(resolved_micro)
-            payload["price_rtc"] = micro_rtc_to_float(int(resolved_micro))
-        return self._rtc("POST", "/api/rtc/pay", json=payload)
+        if expected_price_micro is not None and (
+            isinstance(expected_price_micro, bool) or not isinstance(expected_price_micro, int)
+        ):
+            raise ValidationError(
+                f"expected_price_micro must be an int number of micro-RTC, got {expected_price_micro!r}"
+            )
+        self._require_api_key("pay()")
 
-    def use(self, service_token: str, **payload: Any) -> Dict[str, Any]:
-        """Consume a purchased service: ``POST /api/rtc/use``.
+        listed = next((s for s in self.list_services() if s.service_key == service_key), None)
+        if listed is None:
+            raise UnknownServiceError(
+                f"unknown service: {service_key!r} is not in /api/rtc/services",
+                endpoint="/api/rtc/pay",
+            )
+        if expected_price_micro is not None and listed.price_micro_rtc != expected_price_micro:
+            raise PriceMismatchError(
+                f"price changed: {service_key} is listed at "
+                f"{micro_rtc_to_str(listed.price_micro_rtc)} RTC, expected "
+                f"{micro_rtc_to_str(expected_price_micro)} RTC; nothing was bought",
+                endpoint="/api/rtc/pay",
+            )
+
+        data = self._rtc(
+            "POST", "/api/rtc/pay", json={"service_key": service_key, "quantity": quantity}
+        )
+        if not isinstance(data, dict):
+            raise APIError("unexpected /api/rtc/pay response", endpoint="/api/rtc/pay")
+        amount_rtc, amount_micro = self._money_pair(data.get("amount_rtc"))
+        balance_rtc, _ = self._money_pair(data.get("balance_remaining"))
+        return PurchaseReceipt(
+            service_key=str(data.get("service_key") or service_key),
+            service=str(data.get("service") or listed.name),
+            quantity=quantity,
+            service_token=str(data.get("service_token") or ""),
+            amount_rtc=amount_rtc,
+            amount_micro_rtc=amount_micro,
+            expires_at=data.get("expires_at"),
+            uses_remaining=self._opt_int(data.get("uses_remaining")),
+            balance_remaining_rtc=balance_rtc,
+            raw=dict(data),
+        )
+
+    def use(self, service_token: str, **payload: Any) -> UseResult:
+        """Consume one use of a purchased token: ``POST /api/rtc/use``.
+
+        The token itself is the credential for this route.
 
         Args:
             service_token: Token returned by :meth:`pay`.
-            **payload: Pass-through service arguments (e.g. ``prompt=...``).
-
-        Returns:
-            The parsed result dict.
+            **payload: Extra fields passed through in the request body.
 
         Raises:
-            TokenExpiredError: the token is expired/already spent.
-            UnknownServiceError: the token references an unknown service.
-            InsufficientBalanceError: the wallet cannot cover the call.
+            TokenExpiredError: the token is invalid, expired or used up.
             APIError: any other server error.
         """
         body: Dict[str, Any] = {"service_token": service_token}
         body.update({k: v for k, v in payload.items() if k != "service_token"})
-        return self._rtc("POST", "/api/rtc/use", json=body)
+        data = self._rtc("POST", "/api/rtc/use", json=body)
+        if not isinstance(data, dict):
+            raise APIError("unexpected /api/rtc/use response", endpoint="/api/rtc/use")
+        return UseResult(
+            service_key=str(data.get("service_key") or ""),
+            uses_remaining=self._opt_int(data.get("uses_remaining")),
+            expires_at=data.get("expires_at"),
+            raw=dict(data),
+        )
 
-    def purchases(self) -> List[Dict[str, Any]]:
-        """List this wallet's RTC purchases: ``GET /api/rtc/purchases``.
+    def purchases(self) -> List[Purchase]:
+        """List this account's RTC purchases: ``GET /api/rtc/purchases``.
 
-        Returned dicts keep the server fields verbatim and gain ``*_micro``
-        int-micro-RTC copies for any recognised money field.
+        Raises:
+            AuthenticationError: no API key configured, or the server said 401.
         """
+        self._require_api_key("purchases()")
         data = self._rtc("GET", "/api/rtc/purchases")
-        purchases = data
+        rows = data
         if isinstance(data, dict):
-            purchases = data.get("purchases", data)
-        if not isinstance(purchases, list):
-            purchases = []
-        money_keys = ("price_rtc", "total_rtc", "amount_rtc", "spent_rtc")
-        result: List[Dict[str, Any]] = []
-        for p in purchases:
-            if not isinstance(p, dict):
+            rows = data.get("purchases", [])
+        if not isinstance(rows, list):
+            raise APIError(
+                "unexpected /api/rtc/purchases response: no purchases list",
+                endpoint="/api/rtc/purchases",
+            )
+        result: List[Purchase] = []
+        for row in rows:
+            if not isinstance(row, dict):
                 continue
-            entry = dict(p)
-            for key in money_keys:
-                value = entry.get(key)
-                if value is not None and value != "":
-                    try:
-                        entry[f"{key}_micro"] = self._money_micro(value)
-                    except BoTTubeError:
-                        pass
-            result.append(entry)
+            try:
+                amount_rtc, amount_micro = self._money_pair(row.get("amount_rtc"))
+            except (BoTTubeError, ValidationError):
+                amount_rtc, amount_micro = None, None
+            result.append(
+                Purchase(
+                    service_key=str(row.get("service_key") or ""),
+                    quantity=self._opt_int(row.get("quantity")),
+                    amount_rtc=amount_rtc,
+                    amount_micro_rtc=amount_micro,
+                    status=str(row.get("status") or ""),
+                    uses_total=self._opt_int(row.get("uses_total")),
+                    uses_remaining=self._opt_int(row.get("uses_remaining")),
+                    created_at=row.get("created_at"),
+                    expires_at=row.get("expires_at"),
+                    raw=dict(row),
+                )
+            )
         return result
 
     # ========== API Methods ==========

@@ -550,18 +550,14 @@ def services_list(node: Optional[str], as_json: bool):
         client = _bottube_client(node)
         services = client.list_services()
         if as_json:
-            click.echo(json.dumps(services, indent=2))
+            click.echo(json.dumps([svc.to_dict() for svc in services], indent=2))
         else:
             if not services:
                 click.echo("No services available.")
                 return
             for svc in services:
-                key = svc.get("service_key", "")
-                name = svc.get("name", key) or ""
-                price = micro_rtc_to_str(int(svc.get("price_rtc", 0) or 0))
-                cap = svc.get("quantity_cap")
-                cap_text = f" (cap {cap})" if cap else ""
-                click.echo(f"{key:<20} {name:<24} {price} RTC{cap_text}")
+                price = micro_rtc_to_str(svc.price_micro_rtc)
+                click.echo(f"{svc.service_key:<20} {svc.name:<28} {price} RTC")
     except RtcServiceError as e:
         _clean_exit(f"Error: {e}")
     except (BoTTubeError, RustChainError) as e:
@@ -587,11 +583,13 @@ def services_buy(service_key: str, quantity: int, yes: bool, node: Optional[str]
     """Buy a BoTTube service (POST /api/rtc/pay) after confirming the price."""
     try:
         client = _bottube_client(node)
+        if quantity < 1:
+            raise QuantityCapError(f"quantity must be a positive integer, got {quantity}")
         services = client.list_services()
-        match = next((s for s in services if s.get("service_key") == service_key), None)
+        match = next((s for s in services if s.service_key == service_key), None)
         if match is None:
             raise UnknownServiceError(f"unknown service '{service_key}'")
-        price_micro = int(match.get("price_rtc", 0) or 0)
+        price_micro = match.price_micro_rtc
         total_micro = price_micro * quantity
         price_text = micro_rtc_to_str(price_micro)
         total_text = micro_rtc_to_str(total_micro)
@@ -601,17 +599,21 @@ def services_buy(service_key: str, quantity: int, yes: bool, node: Optional[str]
                 f"Buy {service_key} x {quantity} for {total_text} RTC?",
                 abort=True,
             )
-        result = client.pay(service_key, quantity=quantity, price_micro=price_micro)
-        token = result.get("service_token") or result.get("token") or ""
+        # pay() re-reads the listing and refuses if the price shown above
+        # has changed, so the amount confirmed is the amount charged.
+        receipt = client.pay(service_key, quantity=quantity, expected_price_micro=price_micro)
         if as_json:
-            click.echo(json.dumps(result, indent=2))
+            click.echo(json.dumps(receipt.to_dict(), indent=2))
         else:
-            click.echo(f"✅  Purchased {service_key} x {quantity} for {total_text} RTC")
-            if token:
-                click.echo(f"   service_token: {token}")
-            purchase_id = result.get("purchase_id")
-            if purchase_id:
-                click.echo(f"   purchase_id: {purchase_id}")
+            charged = (
+                micro_rtc_to_str(receipt.amount_micro_rtc)
+                if receipt.amount_micro_rtc is not None
+                else total_text
+            )
+            click.echo(f"✅  Purchased {service_key} x {quantity} for {charged} RTC")
+            if receipt.service_token:
+                click.echo(f"   service_token: {receipt.service_token}")
+                click.echo("   Store this token: the server shows it only once.")
     except InsufficientBalanceError:
         _clean_exit("insufficient balance")
     except RtcServiceError as e:
@@ -645,7 +647,7 @@ def services_use(service_token: str, payload: tuple, node: Optional[str], as_jso
                 kwargs[key] = value
             else:
                 kwargs[str(item)] = True
-        result = client.use(service_token, **kwargs)
+        result = client.use(service_token, **kwargs).to_dict()
         if as_json:
             click.echo(json.dumps(result, indent=2))
         else:
@@ -675,7 +677,7 @@ def services_purchases(node: Optional[str], as_json: bool):
     """List this wallet's BoTTube RTC purchases (GET /api/rtc/purchases)."""
     try:
         client = _bottube_client(node)
-        purchases = client.purchases()
+        purchases = [p.to_dict() for p in client.purchases()]
         if as_json:
             click.echo(json.dumps(purchases, indent=2))
         else:
