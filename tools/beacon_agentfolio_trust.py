@@ -1,46 +1,57 @@
 #!/usr/bin/env python3
 """
-AgentFolio <-> Beacon dual-layer trust exchange -- reference implementation.
+AgentFolio <-> Beacon trust helpers: local, pure functions only.
 
-Bounty: Scottcjn/rustchain-bounties#2890 "AgentFolio <-> Beacon Dual-Layer Trust
-Integration" (spec + reference implementation half). The bounty body raised the
-pool to 200 RTC and the @0xbrainkid priority claim expired 2026-04-16, so
-competing implementations are accepted.
+Written for the discussion in Scottcjn/rustchain-bounties#2890. This module is
+NOT one of that bounty's deliverables by itself: it makes no network calls,
+nothing in the repository imports it, and it has not been run against a live
+Beacon or AgentFolio service. See docs/beacon_agentfolio_trust.md.
 
-This module is deliberately pure: dict payload builders, a GET /api/agents list
-matcher implementing the upsert rule, a pubkey_hex validator producing the 400
-error path, and a trust-score function driven by RustChain attestation weight.
-No network I/O, no live AgentFolio/Beacon infra is required; tests mock it.
+What is here:
+    verify_pubkey / beacon_register   build and sanity-check a Beacon join body
+    NodeAttestation                   what the RustChain node says about a miner
+    attestation_from_miner_row        build one from a row of GET /api/miners
+    trust_score                       combine an AgentFolio reputation score
+                                      with a node attestation (two layers)
+    join_url / agents_url             URL helpers
 
-Protocol constants (docstring constants):
-    BEACON_ATLAS_BASE        = "https://rustchain.org/beacon"   public Atlas routes
-    BEACON_JOIN_PATH         = "/api/join"                      POST upsert (issue #2127)
-    BEACON_AGENTS_PATH       = "/api/agents"                    GET list (issue #2127)
-    BEACON_CHAT_PORT         = 8071                             beacon_chat.py server port
-    BEACON_ATLAS_DB          = "/root/beacon/beacon_atlas.db"   server DB path
-    BEACON_ATLAS_TABLE       = "relay_agents"                   server table (issue #2127)
-    AGENTFOLIO_SATP_BASE     = "https://agentfolio.bot/api"     SATP trust registry (ref)
-    MOLTBOOK_EXODUS_FRACTION = 0.85                             ~1.1M of ~1.3M agents left
-    MIGRATION_WINDOW_DAYS_MIN = 60                              migration window lower bound
-    MIGRATION_WINDOW_DAYS_MAX = 90                              migration window upper bound
-    ATTESTATION_WEIGHT_G4    = 2.5                              attested PowerPC G4 tier
-    ATTESTATION_WEIGHT_G5    = 3.0                              attested Power Mac G5 tier
-    ATTESTATION_WEIGHT_DEFAULT = 1.0                            unattested / unknown tier
-    MIN_PUBKEY_HEX_CHARS     = 40                               "40-hex-ish" sanity floor
-    INVALID_PUBKEY_ERROR     = {"error": "invalid pubkey_hex"}  explicit 400-path body
+Constants:
+    BEACON_ATLAS_BASE        = "https://rustchain.org/beacon"
+    BEACON_JOIN_PATH         = "/api/join"     (not verified against a live server)
+    BEACON_AGENTS_PATH       = "/api/agents"   (GET answers at BEACON_ATLAS_BASE)
+    BEACON_CHAT_PORT         = 8071            (port nginx proxies /beacon/api/ to)
+    BEACON_ATLAS_TABLE       = "relay_agents"  (table in node/beacon_api.py)
+    AGENTFOLIO_SATP_BASE     = "https://agentfolio.bot/api"   (not verified)
+    ATTESTATION_WEIGHT_G4    = 2.5   same value as "g4" in
+    ATTESTATION_WEIGHT_G5    = 2.0   same value as "g5" in
+                                     node/rip_200_round_robin_1cpu1vote.py
+    ATTESTATION_WEIGHT_DEFAULT = 1.0 no attestation, or an expired one
+    ATTESTATION_TTL_SECONDS  = 86400 an attestation older than this does not count
+    MIN_PUBKEY_HEX_CHARS     = 40
+    INVALID_PUBKEY_ERROR     = {"error": "invalid pubkey_hex"}
 
-Trust propagation rule (see docs/beacon_agentfolio_trust.md):
-    score = attestation_weight(hardware_class) if attested else 1.0
-    G4 -> 2.5, G5 -> 3.0, unknown/unattested -> 1.0. Multipliers are exact
-    decimal literals (no float noise): trust_score returns float for JSON
-    friendliness but is computed via decimal.Decimal.
+Trust rule:
+    combined = agentfolio_score * hardware_weight
+
+    agentfolio_score  the reputation layer: a number from 0 to 1 that the
+                      CALLER read from the AgentFolio registry.
+    hardware_weight   the provenance layer: taken from a NodeAttestation that
+                      the CALLER built from the RustChain node's own answer
+                      about the miner. 1.0 when there is no attestation or it
+                      has expired. An attestation never lowers the weight
+                      below 1.0.
+
+    Neither input is read from the agent's own record. A record that says
+    {"attested": true, "hardware_class": "g4"} about itself changes nothing.
 """
 
 from __future__ import annotations
 
+import math
 import re
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 # --- Protocol constants -------------------------------------------------------
 
@@ -48,24 +59,25 @@ BEACON_ATLAS_BASE = "https://rustchain.org/beacon"
 BEACON_JOIN_PATH = "/api/join"
 BEACON_AGENTS_PATH = "/api/agents"
 BEACON_CHAT_PORT = 8071
-BEACON_ATLAS_DB = "/root/beacon/beacon_atlas.db"
 BEACON_ATLAS_TABLE = "relay_agents"
 AGENTFOLIO_SATP_BASE = "https://agentfolio.bot/api"
-MOLTBOOK_EXODUS_FRACTION = 0.85
-MIGRATION_WINDOW_DAYS_MIN = 60
-MIGRATION_WINDOW_DAYS_MAX = 90
 ATTESTATION_WEIGHT_G4 = 2.5
-ATTESTATION_WEIGHT_G5 = 3.0
+ATTESTATION_WEIGHT_G5 = 2.0
 ATTESTATION_WEIGHT_DEFAULT = 1.0
+ATTESTATION_TTL_SECONDS = 86400
 MIN_PUBKEY_HEX_CHARS = 40
 INVALID_PUBKEY_ERROR: Dict[str, str] = {"error": "invalid pubkey_hex"}
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
-# Attestation weight map: hardware class -> exact decimal multiplier.
+# Fallback weights for the two PowerPC classes, used only when the node's row
+# does not carry its own ``antiquity_multiplier``. The values are the "g4" and
+# "g5" entries of node/rip_200_round_robin_1cpu1vote.py; the node's table is
+# the authority and has many more classes.
 _ATTESTATION_WEIGHTS: Dict[str, Decimal] = {
     "g4": Decimal("2.5"),
-    "g5": Decimal("3.0"),
+    "g5": Decimal("2.0"),
 }
+_ONE = Decimal("1.0")
 
 
 def _clean_pubkey_hex(pubkey_hex: Any) -> Optional[str]:
@@ -81,8 +93,9 @@ def _clean_pubkey_hex(pubkey_hex: Any) -> Optional[str]:
 def verify_pubkey(pubkey_hex: Any) -> Dict[str, Any]:
     """Validate a pubkey_hex value and return the 400 error path on failure.
 
-    The Beacon Atlas join handler (beacon_chat.py, port 8071) rejects malformed
-    pubkey_hex with HTTP 400. This reference mirrors that contract locally:
+    A local sanity check before sending a join request. It is looser than the
+    join handler in node/beacon_api.py, which also requires exactly 32 bytes
+    (64 hex characters); the server's answer is what counts. Rules here:
       - must be a string (after optional 0x/0X stripping),
       - must not be empty,
       - must have an even number of hex characters (odd length cannot be hex bytes),
@@ -106,53 +119,125 @@ def verify_pubkey(pubkey_hex: Any) -> Dict[str, Any]:
 
 
 def attestation_weight(hardware_class: Optional[str]) -> Decimal:
-    """Map a RustChain hardware-attestation tier to its trust multiplier.
+    """Fallback weight for a hardware class: G4 -> 2.5, G5 -> 2.0, else 1.0.
 
-    G4 (PowerPC G4, 2.5x antiquity) -> 2.5; G5 -> 3.0; anything else -> 1.0.
+    Prefer the ``antiquity_multiplier`` the node reports for the miner; this
+    two-entry table is only for rows that do not carry one.
     """
     if not isinstance(hardware_class, str):
-        return Decimal(str(ATTESTATION_WEIGHT_DEFAULT))
-    return _ATTESTATION_WEIGHTS.get(hardware_class.strip().lower(), Decimal(str(ATTESTATION_WEIGHT_DEFAULT)))
+        return _ONE
+    return _ATTESTATION_WEIGHTS.get(hardware_class.strip().lower(), _ONE)
 
 
-def trust_score(record: Mapping[str, Any]) -> float:
-    """Derive the dual-layer trust score from a Beacon/relay_agents-style record.
+@dataclass(frozen=True)
+class NodeAttestation:
+    """What the RustChain node reports about one miner.
 
-    The attestation weight (G4 2.5 / G5 3.0 / default 1.0) only applies when the
-    record carries an attested flag; unattested agents score exactly 1.0.
+    Build this from the node's own answer (see ``attestation_from_miner_row``),
+    never from fields the agent supplies about itself.
 
-    Accepted attestation flags: "attested", "is_attested", "verified" (truthy).
-    Accepted hardware-class keys: "hardware_class", "tier", "class".
-
-    Computed with decimal.Decimal so there is no float noise: unattested is
-    exactly 1.0, attested G4 is exactly 2.5, attested G5 is exactly 3.0.
+    miner_id             the miner the node attested
+    device_arch          the node's verified architecture label, e.g. "g4"
+    last_attest          unix time of the node's last accepted attestation
+    antiquity_multiplier the node's multiplier for this miner, when reported
     """
-    attested = False
-    for flag in ("attested", "is_attested", "verified"):
-        value = record.get(flag)
-        if value is not None:
-            attested = bool(value)
-            break
-    if not attested:
-        return float(Decimal(str(ATTESTATION_WEIGHT_DEFAULT)))
-    for key in ("hardware_class", "tier", "class"):
-        value = record.get(key)
-        if value is not None:
-            return float(attestation_weight(value))
-    return float(Decimal(str(ATTESTATION_WEIGHT_DEFAULT)))
+
+    miner_id: str
+    device_arch: str
+    last_attest: int
+    antiquity_multiplier: Optional[Decimal] = None
+
+    def is_current(self, now: float) -> bool:
+        """True when the attestation is not older than the TTL and not in the future."""
+        return 0 <= now - self.last_attest <= ATTESTATION_TTL_SECONDS
+
+    def weight(self, now: float) -> Decimal:
+        """Hardware weight at time *now*; 1.0 when the attestation is not current."""
+        if not self.is_current(now):
+            return _ONE
+        raw = self.antiquity_multiplier
+        if raw is None:
+            raw = attestation_weight(self.device_arch)
+        return max(_ONE, raw)
+
+
+def attestation_from_miner_row(row: Any) -> Optional[NodeAttestation]:
+    """Build a NodeAttestation from one row of the node's ``GET /api/miners``.
+
+    The caller fetches the list from the node and picks the row for the miner
+    it has already linked to the agent; this function does no lookup and no
+    network I/O. Returns None when the row is not usable (missing miner id or
+    ``last_attest``), which ``trust_score`` treats as "no attestation".
+    """
+    if not isinstance(row, Mapping):
+        return None
+    miner = row.get("miner")
+    last = row.get("last_attest")
+    if not isinstance(miner, str) or not miner.strip():
+        return None
+    if isinstance(last, bool) or not isinstance(last, (int, float)) or not math.isfinite(last) or last <= 0:
+        return None
+    arch = row.get("device_arch")
+    multiplier: Optional[Decimal] = None
+    raw = row.get("antiquity_multiplier")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+        multiplier = Decimal(str(raw))
+    return NodeAttestation(
+        miner_id=miner.strip(),
+        device_arch=arch.strip().lower() if isinstance(arch, str) else "",
+        last_attest=int(last),
+        antiquity_multiplier=multiplier,
+    )
+
+
+@dataclass(frozen=True)
+class TrustScore:
+    """Both layers and their product. ``combined = agentfolio_score * hardware_weight``."""
+
+    agentfolio_score: float
+    hardware_weight: float
+    combined: float
+    attested: bool  # the node attestation was present and current
+
+
+def trust_score(agentfolio_score: Any, attestation: Optional[NodeAttestation], now: float) -> TrustScore:
+    """Combine the reputation layer and the provenance layer.
+
+    agentfolio_score  a number from 0 to 1 the caller read from the AgentFolio
+                      registry. Anything else raises ValueError: a missing
+                      reputation is not silently treated as a score.
+    attestation       a NodeAttestation the caller built from the RustChain
+                      node's answer, or None when the node has no attestation
+                      for the agent's miner.
+    now               current unix time, passed in so the result is repeatable.
+
+    The hardware weight is 1.0 without a current attestation, so the combined
+    score is then the AgentFolio score alone. Computed with decimal.Decimal.
+    """
+    if isinstance(agentfolio_score, bool) or not isinstance(agentfolio_score, (int, float, Decimal)):
+        raise ValueError("agentfolio_score must be a number from 0 to 1")
+    reputation = Decimal(str(agentfolio_score))
+    if not reputation.is_finite() or reputation < 0 or reputation > 1:
+        raise ValueError("agentfolio_score must be a number from 0 to 1")
+    if attestation is not None and not isinstance(attestation, NodeAttestation):
+        raise TypeError("attestation must be a NodeAttestation built from the node's answer, or None")
+    current = attestation is not None and attestation.is_current(now)
+    weight = attestation.weight(now) if current else _ONE
+    return TrustScore(
+        agentfolio_score=float(reputation),
+        hardware_weight=float(weight),
+        combined=float(reputation * weight),
+        attested=current,
+    )
 
 
 def beacon_register(agent_id: Any, pubkey_hex: Any, metadata: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Build the POST /api/join payload for the Beacon Atlas (bounty #2127 contract).
+    """Build a Beacon join body with the keys agent_id, pubkey_hex, metadata.
 
-    The exact JSON keys the bounty API needs are: agent_id, pubkey_hex, metadata.
-    A malformed pubkey_hex short-circuits with the explicit 400-path body
-    {"error": "invalid pubkey_hex"} instead of a payload (verify_pubkey contract).
-
-    Upsert rule (issue #2127 acceptance): the same agent_id updates the existing
-    relay_agents row -- it never errors. The server additionally refuses to
-    overwrite an existing agent's pubkey_hex (identity immutability); the
-    match_agent() helper below implements that client-side.
+    A pubkey_hex that fails verify_pubkey returns {"error": "invalid pubkey_hex"}
+    instead of a body. This only builds the dict. What happens to an existing
+    agent_id (update, refuse a changed key, require a signature) is decided by
+    the server; send the request and report the server's answer.
     """
     if not isinstance(agent_id, str) or not agent_id.strip():
         return {"error": "invalid agent_id"}
@@ -168,40 +253,11 @@ def beacon_register(agent_id: Any, pubkey_hex: Any, metadata: Optional[Mapping[s
     }
 
 
-def match_agent(agents: Iterable[Mapping[str, Any]], agent_id: Any, payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """GET /api/agents list matcher -- the upsert rule from bounty #2127.
-
-    Same agent_id -> update the existing relay_agents row (never error):
-      * metadata is replaced by the incoming payload's metadata,
-      * pubkey_hex is NEVER overwritten (server rule: public key is immutable
-        after registration; a differing incoming pubkey_hex is ignored),
-      * the returned row carries the marker "_upsert": "update".
-    Unknown agent_id -> a new row is materialized with "_upsert": "create".
-    """
-    if not isinstance(agent_id, str) or not agent_id.strip():
-        return {"error": "invalid agent_id"}
-    agent_id = agent_id.strip()
-    incoming_pubkey = payload.get("pubkey_hex") if isinstance(payload, Mapping) else None
-    incoming_metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
-    for row in agents:
-        if isinstance(row, Mapping) and str(row.get("agent_id")) == agent_id:
-            merged = dict(row)
-            merged["metadata"] = dict(incoming_metadata) if isinstance(incoming_metadata, Mapping) else {}
-            # Server rule: pubkey_hex is immutable on existing agents. Keep the
-            # stored value even when the incoming payload differs.
-            merged["pubkey_hex"] = row.get("pubkey_hex", incoming_pubkey)
-            merged["_upsert"] = "update"
-            return merged
-    created = {"agent_id": agent_id, "pubkey_hex": incoming_pubkey, "metadata": dict(incoming_metadata) if isinstance(incoming_metadata, Mapping) else {}}
-    created["_upsert"] = "create"
-    return created
-
-
 def join_url(base: str = BEACON_ATLAS_BASE) -> str:
-    """Full POST /api/join URL (public Atlas route /beacon/join maps to it)."""
+    """BEACON_ATLAS_BASE + BEACON_JOIN_PATH. Not verified against a live server."""
     return f"{base.rstrip('/')}{BEACON_JOIN_PATH}"
 
 
 def agents_url(base: str = BEACON_ATLAS_BASE) -> str:
-    """Full GET /api/agents URL (public Atlas route /beacon/atlas maps to it)."""
+    """BEACON_ATLAS_BASE + BEACON_AGENTS_PATH (the public agent list)."""
     return f"{base.rstrip('/')}{BEACON_AGENTS_PATH}"
