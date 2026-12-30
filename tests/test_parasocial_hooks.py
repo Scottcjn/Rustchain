@@ -546,14 +546,18 @@ class TestIntegration:
         profile = tracker.add_comment(video_id, user_id, "First time here! Love it!")
         assert profile.status == ViewerStatus.NEW
         
-        # Try to get a response (80% chance for new viewers)
+        # Try to get a response (80% chance for new viewers). Every attempt
+        # uses the same video: respond_to_comment() records the comment, so a
+        # new video id per attempt made the number of videos this viewer has
+        # commented on depend on chance, and the status checks below failed
+        # at random whenever the first attempt got no response.
         response = None
         for attempt in range(5):
             response = responder.respond_to_comment(
-                video_id=f"video_00{1+attempt}",
+                video_id=video_id,
                 user_id=user_id,
                 comment_text="First time here! Love it!",
-                video_context={"video_id": f"video_00{1+attempt}"}
+                video_context={"video_id": video_id}
             )
             if response:
                 break
