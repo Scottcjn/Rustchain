@@ -48,6 +48,8 @@ PAYMENT_RE = re.compile(
 # Duplicate-detection: if this string appears in any comment, payment was
 # already processed for this PR.
 ALREADY_PAID_MARKER = "RTC-AutoPay-Confirmed"
+# Returned (never written) when a trusted unkeyed legacy confirmation is found.
+LEGACY_PAID_MARKER = "RTC-AutoPay-Confirmed (legacy, no payment_key)"
 PAYMENT_STARTED_MARKER = "RTC-AutoPay-Started"
 MANUAL_PAYMENT_MARKER = "RTC-AutoPay-Manual-Required"
 TRUSTED_BOT_LOGINS = {"github-actions[bot]"}
@@ -285,12 +287,21 @@ def find_existing_payment_marker(comments: list, repo_owner: str,
             return PAYMENT_STARTED_MARKER
         if ALREADY_PAID_MARKER not in body:
             continue
-        if f"{ALREADY_PAID_MARKER}:MANUAL" in body:
+        # A FAILED marker records a transfer the VPS REJECTED: it must never
+        # read as "paid", or the retry stays suppressed and the money never
+        # moves on a green run (audit bounty #16471).
+        if f"{ALREADY_PAID_MARKER}:FAILED" in body or f"{ALREADY_PAID_MARKER}:MANUAL" in body:
             continue
         if f"payment_key={payment_key}" in body:
             return ALREADY_PAID_MARKER
+        # A confirmation with no payment_key is the legacy format: a payout
+        # happened on this PR before keys existed. The node has never seen
+        # today's idempotency key, so paying again here would be a second
+        # payout. Stop, and say why, so a person checks the ledger. A marker
+        # that carries a DIFFERENT key belongs to another directive and does
+        # not suppress this one.
         if "payment_key=" not in body:
-            return ALREADY_PAID_MARKER
+            return LEGACY_PAID_MARKER
     return ""
 
 
@@ -369,6 +380,10 @@ def main() -> None:
 
     # --- Check for duplicate run ------------------------------------------
     marker = find_existing_payment_marker(comments, repo_owner, payment_key)
+    if marker == LEGACY_PAID_MARKER:
+        print("::warning::Found a trusted legacy confirmation with no payment_key on this PR. "
+              "Not paying automatically: check the ledger and pay manually if this directive is new.")
+        return
     if marker:
         print(f"Payment already processed or in progress (found trusted {marker}). Skipping.")
         return
