@@ -18,18 +18,30 @@ from urllib.error import HTTPError
 
 
 def load_bcos_engine():
-    """Load the BCOS engine module from the Rustchain repo."""
-    engine_path = Path(__file__).parent / ".bcos-engine" / "tools" / "bcos_engine.py"
-    
-    if not engine_path.exists():
-        print(f"⚠️ BCOS engine not found at {engine_path}")
-        print("Falling back to built-in minimal scanner...")
+    """Load tools/bcos_engine.py if the action was given one, else fall back.
+
+    BCOS_ENGINE_PATH is set by action.yml when `engine-path` or `engine-ref`
+    is used. In that case a missing or broken engine is an error: silently
+    scoring with the minimal scanner instead would misreport what ran.
+    """
+    explicit = os.environ.get("BCOS_ENGINE_PATH", "").strip()
+    engine_path = Path(explicit) if explicit else (
+        Path(__file__).parent / ".bcos-engine" / "tools" / "bcos_engine.py"
+    )
+
+    if not engine_path.is_file():
+        if explicit:
+            raise FileNotFoundError(f"BCOS engine not found at {engine_path}")
+        print("::notice::BCOS: using the built-in minimal scanner. Set engine-ref "
+              "or engine-path to run the real bcos_engine.py.")
         return MinimalBCOSScanner()
-    
+
     import importlib.util
     spec = importlib.util.spec_from_file_location("bcos_engine", engine_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if explicit and not hasattr(module, "BCOSEngine"):
+        raise RuntimeError(f"{engine_path} does not define BCOSEngine")
     return module
 
 
@@ -302,6 +314,9 @@ def set_github_output(outputs: dict):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             for key, value in outputs.items():
+                value = str(value)
+                if "\n" in value or "\r" in value:
+                    raise ValueError(f"output {key} must be a single line")
                 f.write(f"{key}={value}\n")
     else:
         print("GitHub outputs:")
@@ -375,14 +390,24 @@ def main():
         "cert_id": report["cert_id"],
         "tier_met": str(report["tier_met"]).lower(),
         "commitment": report["commitment"],
-        "report-json": base64.b64encode(json.dumps(report).encode()).decode()
+        "report-json": base64.b64encode(json.dumps(report).encode()).decode(),
+        "engine": "bcos_engine" if hasattr(engine, "BCOSEngine") else "minimal",
     })
-    
-    # Save report file
-    report_file = f"bcos-attestation-{report['commit_sha'][:8]}.json"
+
+    # Save report file (name restricted to hex so it is safe as a path)
+    sha_part = "".join(c for c in str(report.get("commit_sha", ""))[:8] if c in "0123456789abcdefABCDEF")
+    report_file = f"bcos-attestation-{sha_part or 'unknown'}.json"
     with open(report_file, "w") as f:
         json.dump(report, f, indent=2)
+    set_github_output({"report_path": str(Path(report_file).resolve())})
     print(f"\n💾 Report saved to: {report_file}")
+
+    # action.yml runs the comment and attestation as their own steps. Doing
+    # them here as well posted two comments per run.
+    separate_steps = os.environ.get("BCOS_SEPARATE_STEPS") == "1"
+    if separate_steps:
+        post_comment = False
+        anchor_on_merge = False
     
     # Post PR comment
     if post_comment and event_name == "pull_request" and pr_number:
