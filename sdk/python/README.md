@@ -160,6 +160,52 @@ result = client.use(receipt.service_token)  # POST /api/rtc/use
 purchases = client.purchases()             # GET /api/rtc/purchases
 ```
 
+## Wallet CLI (`rustchain-wallet`)
+
+The SDK installs two console_script entry points — `rustchain` and
+`rustchain-wallet` — that run the same CLI, so the bounty's wallet command
+names work verbatim (bounty #39):
+
+```bash
+# Create a new wallet (BIP39 seed phrase + Ed25519 keypair)
+rustchain-wallet create
+rustchain-wallet wallet create --json   # {"version": 1, "address": "RTC...", "seed_phrase": [...], "derivation_path": "..."}
+
+# Check balance (address only)
+rustchain-wallet balance <address>
+rustchain-wallet wallet balance <address>
+
+# Send RTC from a keystore file (signed transfer via POST /wallet/transfer/signed)
+rustchain-wallet send <to> <amount> --from <keystore.json>
+rustchain-wallet wallet send <to> <amount> --keystore <keystore.json>
+
+# Seed phrase form (still supported)
+rustchain-wallet wallet send <from> <to> <amount> --seed "word1 word2 ..."
+```
+
+> **The keystore file is not encrypted.** It is the seed phrase in plain JSON,
+> the same thing `rustchain wallet create --json` prints. Anyone who can read
+> the file can spend the wallet. Keep it mode 600 (`chmod 600 keystore.json`);
+> on POSIX the CLI prints a warning on stderr when the file is readable by
+> group or others. `--from` is an alias for `--keystore`; passing both is an
+> error.
+
+Keystore file shape — identical to `rustchain wallet create --json` output
+(the keystore `address` is checked against the sender; a mismatch exits 1
+with `Address mismatch`):
+
+```json
+{
+  "seed_phrase": ["abandon", "ability", "...", "about"],
+  "address": "RTC1a2b3c4d5e6f..."
+}
+```
+
+Error behavior: a missing/unreadable keystore file or invalid keystore JSON
+exits 1 with a `keystore` message on stderr (never a traceback); the seed
+phrase form keeps exiting 1 on bad word counts; unknown transfer results
+keep exiting 3 (check the sender balance before retrying).
+
 ## Vanity agent labels & hardware binding
 
 A vanity **label** ties an *agent name* to a wallet's public key and a machine

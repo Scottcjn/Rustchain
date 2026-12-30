@@ -36,9 +36,29 @@ inputs:
     required: false
     default: 'true'
   anchor-on-merge:
-    description: 'Whether to anchor attestation to RustChain on merge'
+    description: 'On merge, submit the attestation to the node. Does nothing unless signing-key (or rtc-admin-key) is set.'
     required: false
     default: 'true'
+  engine-ref:
+    description: 'Full 40-character commit SHA of Scottcjn/Rustchain to fetch tools/bcos_engine.py from. Empty = built-in minimal scanner.'
+    required: false
+    default: ''
+  engine-sha256:
+    description: 'Optional sha256 of bcos_engine.py at engine-ref; the fetch fails if it does not match.'
+    required: false
+    default: ''
+  engine-path:
+    description: 'Path to a bcos_engine.py already in the workspace (takes priority over engine-ref).'
+    required: false
+    default: ''
+  signing-key:
+    description: 'Ed25519 seed (64 hex chars, from a repository secret) used to sign the attestation for POST /bcos/attest.'
+    required: false
+    default: ''
+  rtc-admin-key:
+    description: 'Node operator only: RC_ADMIN_KEY for ledger anchoring. Other repositories must leave this empty.'
+    required: false
+    default: ''
 
 outputs:
   trust_score:
@@ -56,6 +76,12 @@ outputs:
   commitment:
     description: 'BLAKE2b commitment hash for on-chain anchoring'
     value: ${{ steps.bcos-scan.outputs.commitment }}
+  engine:
+    description: 'Which scanner produced the score: bcos_engine or minimal'
+    value: ${{ steps.bcos-scan.outputs.engine }}
+  report_path:
+    description: 'Absolute path of the JSON report written by the scan'
+    value: ${{ steps.bcos-scan.outputs.report_path }}
 
 runs:
   using: 'composite'
@@ -70,10 +96,35 @@ runs:
       run: |
         pip install semgrep pip-audit cyclonedx-bom pip-licenses
 
+    - name: Resolve BCOS engine
+      id: bcos-engine
+      shell: bash
+      env:
+        INPUT_ENGINE_REF: ${{ inputs.engine-ref }}
+        INPUT_ENGINE_SHA256: ${{ inputs.engine-sha256 }}
+        INPUT_ENGINE_PATH: ${{ inputs.engine-path }}
+      run: |
+        set -euo pipefail
+        if [ -n "${INPUT_ENGINE_PATH}" ]; then
+          if [ ! -f "${INPUT_ENGINE_PATH}" ]; then
+            echo "::error::engine-path does not exist: ${INPUT_ENGINE_PATH}"
+            exit 1
+          fi
+          echo "path=$(realpath -- "${INPUT_ENGINE_PATH}")" >> "${GITHUB_OUTPUT}"
+        elif [ -n "${INPUT_ENGINE_REF}" ]; then
+          export BCOS_ENGINE_DEST="${RUNNER_TEMP}/bcos-engine/bcos_engine.py"
+          python "${GITHUB_ACTION_PATH}/fetch_engine.py"
+          echo "path=${BCOS_ENGINE_DEST}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "path=" >> "${GITHUB_OUTPUT}"
+        fi
+
     - name: Run BCOS scan
       id: bcos-scan
       shell: bash
       env:
+        BCOS_ENGINE_PATH: ${{ steps.bcos-engine.outputs.path }}
+        BCOS_SEPARATE_STEPS: '1'
         INPUT_TIER: ${{ inputs.tier }}
         INPUT_REVIEWER: ${{ inputs.reviewer }}
         INPUT_REPO_PATH: ${{ inputs.repo-path }}
@@ -89,9 +140,10 @@ runs:
         PR_MERGED: ${{ github.event.pull_request.merged }}
         MERGED_COMMIT: ${{ github.event.pull_request.head.sha }}
       run: |
-        python ${{ github.action_path }}/main.py
+        python "${GITHUB_ACTION_PATH}/main.py"
 
     - name: Upload BCOS report artifact
+      if: always() && steps.bcos-scan.outputs.report_path != ''
       uses: actions/upload-artifact@v4
       with:
         name: bcos-attestation-${{ github.sha }}
@@ -99,7 +151,7 @@ runs:
         retention-days: 30
 
     - name: Post PR comment with badge
-      if: inputs.post-comment == 'true' && github.event_name == 'pull_request'
+      if: always() && steps.bcos-scan.outputs.cert_id != '' && inputs.post-comment == 'true' && github.event_name == 'pull_request'
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -112,24 +164,21 @@ runs:
         COMMIT_SHA: ${{ steps.bcos-scan.outputs.commitment }}
         REPORT_JSON: ${{ steps.bcos-scan.outputs.report-json }}
       run: |
-        python ${{ github.action_path }}/post_comment.py
+        python "${GITHUB_ACTION_PATH}/post_comment.py"
 
-    - name: Anchor attestation on merge
+    - name: Install signing dependency
+      if: inputs.anchor-on-merge == 'true' && inputs.signing-key != '' && github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true
+      shell: bash
+      run: |
+        pip install --quiet pynacl
+
+    - name: Attest on merge
       if: inputs.anchor-on-merge == 'true' && github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true
       shell: bash
       env:
         INPUT_NODE_URL: ${{ inputs.node-url }}
-        CERT_ID: ${{ steps.bcos-scan.outputs.cert_id }}
-        COMMITMENT: ${{ steps.bcos-scan.outputs.commitment }}
-        REPO: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        MERGED_COMMIT: ${{ github.event.pull_request.head.sha }}
+        REPORT_PATH: ${{ steps.bcos-scan.outputs.report_path }}
+        BCOS_SIGNING_KEY: ${{ inputs.signing-key }}
+        RTC_ADMIN_KEY: ${{ inputs.rtc-admin-key }}
       run: |
-        echo "Anchoring BCOS attestation to RustChain..."
-        echo "Node: $INPUT_NODE_URL"
-        echo "Cert ID: $CERT_ID"
-        echo "Commitment: $COMMITMENT"
-        echo "Repo: $REPO"
-        echo "PR: #$PR_NUMBER"
-        echo "Merged Commit: $MERGED_COMMIT"
-        python ${{ github.action_path }}/anchor.py
+        python "${GITHUB_ACTION_PATH}/anchor.py"
