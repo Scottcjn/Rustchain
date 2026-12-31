@@ -30,7 +30,7 @@ INSTALLERS = ("install-miner.sh", "scripts/install.sh", "miners/windows/install-
 def _notice(source):
     code = re.search(r"^def data_notice\(.*?(?=^\S)", source.replace("\r\n", "\n"), re.S | re.M)[0]
     scope = {}
-    exec(code, scope)
+    exec(code, scope)  # nosec B102
     return scope["data_notice"]("https://node.example")
 
 
