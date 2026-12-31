@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clawrtc"
+version = "1.9.1"
+description = "ClawRTC — Mine AND spend RTC: wallet, pay/tip/gas/settle, BCOS certification. VM-penalized."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Elyan Labs", email = "scott@elyanlabs.ai"}]
+requires-python = ">=3.8"
+dependencies = ["requests>=2.25", "cryptography>=41.0"]
+
+keywords = ["clawrtc", "ai-agent", "miner", "rustchain", "rtc", "openclaw", "proof-of-antiquity", "wallet", "coinbase", "x402", "base-chain"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.optional-dependencies]
+coinbase = ["coinbase-agentkit>=0.1.0"]
+
+[project.urls]
+Homepage = "https://rustchain.org"
+Repository = "https://github.com/Scottcjn/Rustchain/tree/main/packages/clawrtc"
+Issues = "https://github.com/Scottcjn/Rustchain/issues"
+Documentation = "https://bottube.ai"
+
+[project.scripts]
+clawrtc = "clawrtc.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["clawrtc*"]
+
+[tool.setuptools.package-data]
+clawrtc = ["data/*.py"]
