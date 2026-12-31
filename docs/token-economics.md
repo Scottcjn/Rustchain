@@ -284,7 +284,6 @@ As the ecosystem matures and RTC distribution widens, bounty payouts scale down 
 
 | Pool | Total | Status |
 |------|-------|--------|
-| Star Repo | 200 RTC | Open |
 | Run Miner 7 Days | 500 RTC | Open |
 | Referral Program | 300 RTC | Open |
 | Bug Reports | 150 RTC | Open |
