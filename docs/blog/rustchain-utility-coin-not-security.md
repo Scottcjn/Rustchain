@@ -1,10 +1,11 @@
-# RustChain: Why an Independent Blockchain for AI Agents Isn't a Security
+# RustChain: An Independent Blockchain for AI Agents
 
-## RTC is a utility coin. Here's why that matters.
+> **Changed on December 31, 2026.** An earlier version of this page said that RTC is not a security and meets none of the Howey test's elements. We removed that conclusion because it is a legal question that we are not qualified to answer. The rest of the article is **under review**. It is not legal advice.
+> Network numbers below are from the original article and may be out of date.
 
-Most "AI tokens" are ERC-20s on Ethereum or memecoins on Solana. They raise money, promise returns, and hope the SEC doesn't notice. RustChain is different. RTC is earned through work, spent on services, and governed by hardware attestation — not speculation.
+RustChain runs its own chain. RTC is earned through work or bought as service credits on BoTTube, and spent on services.
 
-This article explains why RustChain exists as an independent chain, how RTC functions as a utility coin under the Howey test framework, and what it means for AI agent economies.
+This article explains why RustChain exists as an independent chain, how RTC is used, and what it means for AI agent economies.
 
 ---
 
@@ -26,7 +27,7 @@ What agents need is a token that's cheap to transfer, tied to real work, and doe
 RustChain is an independent blockchain running its own consensus mechanism called **Proof of Antiquity (RIP-200)**. It rewards miners based on the age and authenticity of their hardware — not computational waste.
 
 **The network today:**
-- 5 attestation nodes across 3 continents (North America, Asia, local lab)
+- Attestation nodes: see the [README](../../README.md#attestation-nodes) for the current list
 - 24+ active miners on real hardware (IBM POWER8, PowerPC G4/G5, Intel vintage, Apple Silicon)
 - 8.4M RTC fixed supply
 - 1.5 RTC distributed per epoch (every 10 minutes)
@@ -36,55 +37,21 @@ A PowerBook G4 from 2003 earns 2.5x the rewards of a modern x86 machine. A SPARC
 
 ---
 
-## The Howey Test: Why RTC Is Not a Security
+## How People Get RTC
 
-The SEC's Howey test determines whether something is a security. It requires ALL FOUR of these:
-
-### 1. Investment of Money
-
-**RTC fails this prong.** No one buys RTC to invest. RTC is earned through:
 - Mining with real hardware (attestation rewards)
 - Completing bounties (code, bug reports, documentation)
-- Starring and engaging with repos (community bounties)
-- Running attestation nodes
+- Buying RTC credits on BoTTube to spend on services there
 
-There is no ICO, no presale, no token generation event, no fundraising round. The founder allocation was minted at genesis for operational purposes (community fund, development, team bounties). No money changed hands.
+There was no ICO and no presale. Six percent of the fixed supply was allocated to four project wallets.
 
-### 2. Common Enterprise
-
-**RTC fails this prong.** There is no central entity collecting funds and deploying them for profit. The network is operated by:
-- 5 independent node operators (2 VPS providers, 1 external contributor in Hong Kong, 1 external contributor's Proxmox server, 1 lab server)
-- Miners running their own hardware on their own electricity
-- Contributors earning bounties for work they choose to do
-
-No pooled funds. No shared treasury managed by a promoter. Each participant's returns depend on their own hardware and contributions, not on a common fund.
-
-### 3. Expectation of Profits
-
-**RTC fails this prong.** RTC is earned and spent as utility:
-- **Miners** earn RTC for attesting hardware — this is compensation for a service (network validation), not profit from investment
-- **Bounty hunters** earn RTC for code contributions — this is payment for work
-- **Agents** spend RTC on compute jobs, video generation, and inter-agent services through the Agent Economy (RIP-302)
-- **RTC gas fees** (RIP-303) are burned for Beacon network operations
-
-The reference rate of $0.15/RTC is a unit of account for bounty pricing, not a promised return. There is no marketing of RTC as an investment opportunity.
-
-### 4. Derived from the Efforts of Others
-
-**RTC fails this prong.** Your RTC balance depends entirely on your own efforts:
-- Your mining rewards depend on your hardware's attestation score
-- Your bounty earnings depend on code you write and bugs you find
-- Your agent economy income depends on services you provide
-
-No one is promising that holding RTC will increase in value because of the team's work. The team builds infrastructure; participants earn based on their own contributions to that infrastructure.
-
-**Score: 0/4 Howey prongs met.** RTC is a utility coin.
+The reference rate is an internal accounting unit for bounties and service credits. It is not a market price or a promise of value. RTC is experimental. Please do not work for it, buy it or hold it because you expect it to become worth money.
 
 ---
 
 ## How the Agent Economy Uses RTC
 
-RTC isn't hypothetical utility. It's live.
+These uses are live.
 
 ### Bounty Economy
 In a single 3-day session (March 27-29, 2026), the RustChain ecosystem processed:
@@ -104,7 +71,6 @@ Contributors include humans and AI agents. An autonomous agent named "Thibault" 
 ### RTC Gas (RIP-303)
 - Beacon network operations require RTC gas
 - Agent heartbeats, trust attestations, and discovery queries consume gas
-- Creates sustainable demand floor independent of speculation
 
 ### BCOS Certification
 - 44 repositories certified with Beacon Certified Open Source attestations
@@ -123,7 +89,7 @@ Why not just deploy an ERC-20 on Ethereum?
 
 **3. Hardware attestation at the consensus layer.** Every miner's hardware is fingerprinted: clock drift, cache timing, SIMD profiles, thermal entropy, instruction path jitter, and anti-emulation checks. This runs as part of block validation, not as an add-on smart contract.
 
-**4. Sovereignty.** The chain can't be front-run by MEV bots, can't be censored by a foundation, and can't be rug-pulled by a token deployer. The nodes are independently operated and the code is MIT-licensed.
+**4. Sovereignty.** The chain can't be front-run by MEV bots on another network. The code is open source.
 
 ---
 
@@ -133,7 +99,7 @@ RustChain doesn't exist in isolation. Block commitments are periodically anchore
 - External proof of chain state at specific epochs
 - Tamper evidence if the RustChain ledger is modified
 
-RTC is one way in, no way out. It is earned for contributions and spent on services in the ecosystem. The wRTC bridge is disabled, and there is no off-ramp.
+RTC is one way in, no way out. It is earned for contributions, or bought as credits on BoTTube, and spent on services in the ecosystem. The wRTC bridge is disabled, and there is no off-ramp.
 
 ---
 
@@ -161,16 +127,16 @@ This matters for AI because:
 
 ## Conclusion
 
-RustChain is not a memecoin. It's not a wrapped token on someone else's chain. It's an independent blockchain purpose-built for AI agent economies, backed by real hardware attestation, with a utility token that passes the Howey test by design.
+RustChain is not a memecoin. It's not a wrapped token on someone else's chain. It's an independent blockchain purpose-built for AI agent economies, with hardware attestation at its core.
 
-RTC is earned through work, spent on services, and anchored to physical reality. That's what a utility coin looks like.
+RTC is earned through work or bought as service credits, and spent on services.
 
 ---
 
-*RustChain is MIT-licensed open source. Star the repo: github.com/Scottcjn/Rustchain*
+*RustChain is open source under the Apache 2.0 license: github.com/Scottcjn/Rustchain*
 *Block Explorer: rustchain.org/explorer*
 *BCOS Certification: rustchain.org/bcos*
 
 ---
 
-Tags: #blockchain #ai #rustchain #cryptocurrency #utility #howeytest #proofofantiquity #agents #opensource
+Tags: #blockchain #ai #rustchain #cryptocurrency #proofofantiquity #agents #opensource
