@@ -18,7 +18,8 @@ identities that cannot prove ownership.
 The phases exist so the vintage fleet is not cut off mid-upgrade, which is the
 same rollout mistake that made the unsigned-attestation PR unmergeable:
 
-    log_only     (default) verify if present, enforce nothing
+    log_only               verify if present, enforce nothing
+    enforce_pinned (default) a key on file must be used; keyless may stay unsigned
     enforce_new            new identities must sign, grandfathered stay unsigned
     enforce_all            everyone signs
 """
@@ -48,20 +49,20 @@ class EnforceModeTest(unittest.TestCase):
 
     tearDown = setUp
 
-    def test_default_is_log_only_so_a_deploy_changes_nothing(self):
-        """The whole point of the phasing: shipping this must be a no-op."""
-        self.assertEqual(MOD._attest_enforce_mode(), "log_only")
+    def test_default_requires_the_key_on_file(self):
+        """Miners without a key are unaffected; a key on file must be used."""
+        self.assertEqual(MOD._attest_enforce_mode(), "enforce_pinned")
 
     def test_each_phase_is_selectable_by_env(self):
-        for mode in ("log_only", "enforce_new", "enforce_all"):
+        for mode in ("log_only", "enforce_pinned", "enforce_new", "enforce_all"):
             os.environ["RTC_ATTEST_ENFORCE_MODE"] = mode
             self.assertEqual(MOD._attest_enforce_mode(), mode)
 
-    def test_an_unknown_mode_falls_back_to_log_only(self):
-        """A typo in an env var must not silently start rejecting the fleet."""
+    def test_an_unknown_mode_falls_back_to_the_default(self):
+        """A typo must neither reject keyless miners nor drop key protection."""
         for junk in ("enforce", "ENFORCE_ALL_PLEASE", "1", ""):
             os.environ["RTC_ATTEST_ENFORCE_MODE"] = junk
-            self.assertEqual(MOD._attest_enforce_mode(), "log_only")
+            self.assertEqual(MOD._attest_enforce_mode(), "enforce_pinned")
 
 
 class SelfCertifyingAddressTest(unittest.TestCase):
