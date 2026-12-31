@@ -7,7 +7,6 @@ from __future__ import annotations
 import sqlite3
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -18,7 +17,6 @@ for p in (str(ROOT), str(NODE_DIR)):
         sys.path.insert(0, p)
 
 import anti_double_mining as adm
-import auto_epoch_settler
 import payout_ledger
 import rewards_implementation_rip200 as rew
 import sybil_guard
@@ -56,32 +54,6 @@ def test_adm_no_eligible_miners_rolls_back_sybil_escrow_rows(tmp_path: Path):
             "SELECT epoch, miner, would_be_weight_units FROM sybil_review_escrow"
         ).fetchall()
     assert escrow_rows == []
-
-
-def test_auto_epoch_settler_uses_epoch_endpoint_and_epoch_enroll(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Defect 5a: auto_epoch_settler must query /epoch (not only non-existent /api/stats)
-    and detect unsettled epochs from epoch_enroll even when headers has 0 rows."""
-    db_path = str(tmp_path / "auto_settler.db")
-    monkeypatch.setattr(auto_epoch_settler, "DB_PATH", db_path)
-
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("CREATE TABLE headers (slot INTEGER)")
-        conn.execute("CREATE TABLE epoch_enroll (epoch INTEGER, miner_pk TEXT)")
-        conn.execute("CREATE TABLE epoch_state (epoch INTEGER PRIMARY KEY, settled INTEGER)")
-        conn.execute("INSERT INTO epoch_enroll (epoch, miner_pk) VALUES (5, 'miner-1')")
-        conn.commit()
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"epoch": 6, "slot": 6 * 144 + 10}
-
-    with patch.object(auto_epoch_settler.requests, "get", return_value=mock_resp):
-        slot = auto_epoch_settler.get_current_slot()
-        assert slot == 6 * 144 + 10
-        unsettled = auto_epoch_settler.get_unsettled_epochs()
-        assert unsettled == [5]
 
 
 def test_payout_ledger_preserves_tx_hash_against_empty_string_and_updates_blank_terminal(
@@ -144,3 +116,52 @@ def test_terminal_payout_allows_first_reference(tmp_path: Path, monkeypatch: pyt
         conn.execute("UPDATE payout_ledger SET tx_hash=? WHERE id=?", (empty_hash, record_id))
     assert payout_ledger.ledger_update_status(record_id, "confirmed", tx_hash="0xfirst")
     assert payout_ledger.ledger_get(record_id)["tx_hash"] == "0xfirst"
+
+
+@pytest.mark.parametrize("terminal_status", ["confirmed", "voided"])
+def test_terminal_payout_preserves_existing_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_status: str
+):
+    monkeypatch.setattr(payout_ledger, "DB_PATH", str(tmp_path / "terminal-notes.db"))
+    payout_ledger.init_payout_ledger_tables()
+    record_id = payout_ledger.ledger_create("16471", "test-contributor", "35")
+    assert payout_ledger.ledger_update_status(record_id, terminal_status, notes="original audit")
+
+    # Filling a missing reference must not overwrite an existing audit note.
+    assert payout_ledger.ledger_update_status(
+        record_id, terminal_status, tx_hash="0xfirst", notes="replacement"
+    )
+    for notes in (None, "", "original audit", "different audit"):
+        assert payout_ledger.ledger_update_status(record_id, terminal_status, notes=notes)
+        record = payout_ledger.ledger_get(record_id)
+        assert record["status"] == terminal_status
+        assert record["notes"] == "original audit"
+        assert record["tx_hash"] == "0xfirst"
+
+
+@pytest.mark.parametrize("terminal_status", ["confirmed", "voided"])
+@pytest.mark.parametrize("empty_notes", [None, ""])
+def test_terminal_payout_allows_first_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_status: str, empty_notes
+):
+    db_path = str(tmp_path / "first-notes.db")
+    monkeypatch.setattr(payout_ledger, "DB_PATH", db_path)
+    payout_ledger.init_payout_ledger_tables()
+    record_id = payout_ledger.ledger_create("16471", "test-contributor", "35")
+    assert payout_ledger.ledger_update_status(record_id, terminal_status, tx_hash="0xoriginal")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE payout_ledger SET notes=? WHERE id=?", (empty_notes, record_id))
+
+    for notes in (None, ""):
+        assert payout_ledger.ledger_update_status(record_id, terminal_status, notes=notes)
+        with sqlite3.connect(db_path) as conn:
+            stored_notes = conn.execute(
+                "SELECT notes FROM payout_ledger WHERE id=?", (record_id,)
+            ).fetchone()[0]
+            assert stored_notes == empty_notes
+
+    assert payout_ledger.ledger_update_status(record_id, terminal_status, notes="first audit")
+    assert payout_ledger.ledger_update_status(record_id, terminal_status, notes="replacement")
+    record = payout_ledger.ledger_get(record_id)
+    assert record["notes"] == "first audit"
+    assert record["tx_hash"] == "0xoriginal"

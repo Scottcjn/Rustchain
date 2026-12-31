@@ -268,12 +268,13 @@ def _ledger_update_status_terminal_guarded(record_id, new_status, tx_hash=None, 
             if existing_hash not in (None, "") and tx_hash not in (None, "", existing_hash):
                 conn.execute("ROLLBACK")
                 raise LedgerStateError("cannot replace a terminal payout transaction reference")
-            # A terminal payout may acquire its first reference, never a different one.
+            # Terminal metadata may be filled when missing, never overwritten.
             conn.execute(
                 "UPDATE payout_ledger SET"
                 " tx_hash=CASE WHEN tx_hash IS NULL OR tx_hash = ''"
                 " THEN COALESCE(NULLIF(?, ''), tx_hash) ELSE tx_hash END,"
-                " notes=COALESCE(NULLIF(?, ''), NULLIF(notes, ''), notes),"
+                " notes=CASE WHEN notes IS NULL OR notes = ''"
+                " THEN COALESCE(NULLIF(?, ''), notes) ELSE notes END,"
                 " updated_at=? WHERE id=?",
                 (tx_hash, notes, now, record_id),
             )
