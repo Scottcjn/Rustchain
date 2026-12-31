@@ -15,7 +15,7 @@ The installer will:
 3. Install required dependencies (requests) in the virtualenv
 4. Download the appropriate miner for your hardware
 5. Prompt for your wallet name (or auto-generate one)
-6. Ask if you want to set up auto-start on boot
+6. Ask if you want to start the miner now and on every boot. The default is no, and with no terminal to ask on it does not set this up. Add `--service` to say yes in advance.
 7. Display wallet balance check commands
 
 ### Installation with Specific Wallet

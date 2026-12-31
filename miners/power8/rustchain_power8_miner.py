@@ -87,6 +87,23 @@ def _wallet_balance_rtc(data):
     return None
 
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID (it contains the computer's name)",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - computer model, processor, cores and memory",
+        "    - timing test results, and signs of a virtual machine",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  When you stop it, it asks for your balance once and sends nothing more.",
+    ])
+
+
 class LocalMiner:
     def __init__(self, wallet=None):
         self.node_url = NODE_URL
@@ -105,6 +122,8 @@ class LocalMiner:
         print("="*70)
         print(f"Node: {self.node_url}")
         print(f"Wallet: {self.wallet}")
+        print("="*70)
+        print(data_notice(self.node_url))
         print("="*70)
 
         # Run initial fingerprint check

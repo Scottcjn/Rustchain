@@ -178,7 +178,6 @@ class WarthogSidecar:
                     return {
                         "pid": pid,
                         "uptime_s": uptime_s,
-                        "cmdline": " ".join(parts[10:])[:200],
                     }
         except Exception:
             pass
