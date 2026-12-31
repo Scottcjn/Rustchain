@@ -410,17 +410,23 @@ def _is_rtc_hex_address(miner):
     """
     return bool(isinstance(miner, str) and _RTC_HEX_ADDRESS_RE.fullmatch(miner))
 
-_ATTEST_ENFORCE_MODES = ("log_only", "enforce_new", "enforce_all")
+_ATTEST_ENFORCE_MODES = ("log_only", "enforce_pinned", "enforce_new", "enforce_all")
+_ATTEST_DEFAULT_ENFORCE_MODE = "enforce_pinned"
 
 def _attest_enforce_mode():
     """Rollout phase for attestation signature enforcement (env RTC_ATTEST_ENFORCE_MODE).
 
-    log_only     (Phase 0, DEFAULT) — verify signatures if present; log, enforce nothing.
-    enforce_new  (Phase 1)          — new identities must sign; grandfathered stay unsigned.
-    enforce_all  (Phase 2)          — every miner must present a valid signature.
+    log_only       (Phase 0)          — verify signatures if present; log, enforce nothing.
+    enforce_pinned (Phase 0.5, DEFAULT) — a miner with a key on file must use that key;
+                                        miners without one may still attest unsigned.
+    enforce_new    (Phase 1)          — new identities must sign; grandfathered stay unsigned.
+    enforce_all    (Phase 2)          — every miner must present a valid signature.
+
+    An unset or unknown value means enforce_pinned. Under log_only anyone can
+    attest in the name of a miner whose key we already hold.
     """
-    mode = (os.environ.get("RTC_ATTEST_ENFORCE_MODE", "log_only") or "").strip().lower()
-    return mode if mode in _ATTEST_ENFORCE_MODES else "log_only"
+    mode = (os.environ.get("RTC_ATTEST_ENFORCE_MODE") or "").strip().lower()
+    return mode if mode in _ATTEST_ENFORCE_MODES else _ATTEST_DEFAULT_ENFORCE_MODE
 
 def _attest_unsigned_allowlist():
     """Case-SENSITIVE set of miner IDs permitted to attest unsigned in enforcing phases.
@@ -468,9 +474,12 @@ def _attest_identity_state(miner):
         _ensure_attest_grandfather_table(conn)
         _ensure_attest_key_admin_table(conn)
         stored = None
+        # The column is added by the first recorded attestation. Until then no key
+        # exists, which is a known state rather than a read error.
+        columns = {c[1] for c in conn.execute("PRAGMA table_info(miner_attest_recent)")}
         row = conn.execute(
             "SELECT signing_pubkey FROM miner_attest_recent WHERE miner = ?", (miner,)
-        ).fetchone()
+        ).fetchone() if "signing_pubkey" in columns else None
         if row and row[0]:
             stored = row[0].strip().lower()
         gf = conn.execute(
@@ -481,6 +490,19 @@ def _attest_identity_state(miner):
         ).fetchone()
         is_frozen = bool(frozen_row and frozen_row[0])
         return stored, bool(gf), is_frozen
+
+def _attest_prior_record(miner):
+    """Return ``(seen_before, passed_before)`` for a miner, before this attestation.
+
+    Raises on DB error, like ``_attest_identity_state``.
+    """
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        if conn.execute("PRAGMA table_info(miner_attest_recent)").fetchone() is None:
+            return False, False
+        row = conn.execute(
+            "SELECT fingerprint_passed FROM miner_attest_recent WHERE miner = ?", (miner,)
+        ).fetchone()
+    return row is not None, bool(row and row[0])
 
 def _attest_valid_miner(value):
     """Accept only bounded miner identifiers with a conservative character set."""
@@ -6709,6 +6731,8 @@ def _submit_attestation_impl():
     # which verified keys are safe to pin. See _is_rtc_hex_address / _attest_*.
     enforce_mode = _attest_enforce_mode()
     _enforcing = (enforce_mode != "log_only")
+    # Rules for identities WITHOUT a key on file start at Phase 1.
+    _enforcing_new = enforce_mode in ("enforce_new", "enforce_all")
     has_signature = bool(sig_hex and pubkey_hex)
 
     # Reject partial pairs — a lone signature or lone public_key is malformed and
@@ -6736,6 +6760,7 @@ def _submit_attestation_impl():
     # not be treated as 'no key on file' (which would be fail-open).
     try:
         stored_signing_pubkey, is_grandfathered, is_pin_frozen = _attest_identity_state(miner)
+        seen_before, passed_before = _attest_prior_record(miner)
     except Exception as _id_err:
         if _enforcing:
             print(f"[ATTEST/ENFORCE:{enforce_mode}] IDENTITY STATE READ FAILED "
@@ -6747,6 +6772,8 @@ def _submit_attestation_impl():
                 "code": "IDENTITY_STATE_UNAVAILABLE",
             }), 503
         stored_signing_pubkey, is_grandfathered, is_pin_frozen = None, False, False
+        # Assume an established miner: pin nothing and never enroll it at zero.
+        seen_before, passed_before = True, True
         print(f"[ATTEST/ENFORCE:log_only] identity state read failed "
               f"(fail-open in log_only): miner={str(miner)[:32]} err={_id_err}")
 
@@ -6764,11 +6791,11 @@ def _submit_attestation_impl():
                 print(f"[ATTEST/ENFORCE:log_only] UNSIGNED new identity — would "
                       f"reject in enforce_new+: miner={str(miner)[:32]}")
         else:
-            # enforce_new / enforce_all
+            # enforce_pinned / enforce_new / enforce_all
             must_sign = (
                 bool(stored_signing_pubkey)        # key on file → must use it
                 or enforce_mode == "enforce_all"   # Phase 2 → everyone signs
-                or not is_grandfathered             # Phase 1 → new identities sign
+                or (_enforcing_new and not is_grandfathered)  # Phase 1 → new identities sign
             )
             if must_sign:
                 if stored_signing_pubkey:
@@ -6786,7 +6813,7 @@ def _submit_attestation_impl():
                     "code": "MISSING_SIGNATURE",
                 }), 400
             else:
-                print(f"[ATTEST/ENFORCE:{enforce_mode}] grandfathered unsigned "
+                print(f"[ATTEST/ENFORCE:{enforce_mode}] keyless unsigned "
                       f"attestation allowed (add a signing key before Phase 2): "
                       f"miner={str(miner)[:32]}")
 
@@ -6887,7 +6914,7 @@ def _submit_attestation_impl():
         # RTC-hex identities MUST prove ownership by key derivation. A regex match
         # alone is insufficient — the key must hash to the claimed address.
         if is_rtc_hex and not derives_to_addr:
-            if _enforcing:
+            if _enforcing_new:
                 print(f"[ATTEST/SIG] PUBKEY-ADDRESS MISMATCH (reject): "
                       f"miner={miner[:24]}...")
                 return jsonify({
@@ -6896,8 +6923,8 @@ def _submit_attestation_impl():
                     "message": "The public key does not derive to this RTC address",
                     "code": "PUBKEY_ADDRESS_MISMATCH",
                 }), 400
-            print(f"[ATTEST/ENFORCE:log_only] PUBKEY-ADDRESS MISMATCH — would "
-                  f"reject in enforcing phase: miner={miner[:24]}...")
+            print(f"[ATTEST/ENFORCE:{enforce_mode}] PUBKEY-ADDRESS MISMATCH — would "
+                  f"reject in enforce_new+: miner={miner[:24]}...")
 
         # Rotation block: a pinned key cannot be swapped by re-signing with a new
         # key. Legitimate rotation goes through the admin path (freeze + set).
@@ -6924,6 +6951,8 @@ def _submit_attestation_impl():
         #   • brand-NEW identity     → TOFU-safe: no existing owner to hijack, and
         #                              Phase 1 forces new miners to sign, so the id
         #                              is key-bound from birth (kills cheap minting).
+        #   • already attesting without a key → HELD: anyone could sign first and
+        #                              lock the real owner out. Admin enrolls the key.
         #   • grandfathered + not derivable (existing symbolic/legacy name such as
         #     dual-g4-125) → HELD: never public-TOFU-pinned; key must be admin-
         #     enrolled via /admin/attest/key. This is the anti-hijack core.
@@ -6936,13 +6965,17 @@ def _submit_attestation_impl():
             pin_pubkey = pubkey_hex if derives_to_addr else None
             if not derives_to_addr:
                 print(f"[ATTEST/PIN] HELD (RTC-hex key does not derive): miner={miner[:32]}")
-        elif not is_grandfathered:
+        elif not is_grandfathered and not seen_before:
             pin_pubkey = pubkey_hex
         else:
             pin_pubkey = None
-            print(f"[ATTEST/PIN] HELD (grandfathered identity — admin enrollment "
+            print(f"[ATTEST/PIN] HELD (existing identity — admin enrollment "
                   f"required to pin a key): miner={miner[:32]}")
 
+    # True only when the signer provably owns this identity.
+    identity_proven = has_signature and (
+        pubkey_hex == stored_signing_pubkey or (is_rtc_hex and derives_to_addr)
+    )
 
     # IP rate limiting (Security Hardening 2026-02-02)
     ip_ok, ip_reason = check_ip_rate_limit(client_ip, miner)
@@ -7343,10 +7376,16 @@ def _submit_attestation_impl():
             # low-weight (e.g. fingerprint-failed) attestation from overwriting
             # a prior high-weight enrollment within the same epoch. This avoids
             # "attestation overwrite causes prior-epoch reward loss".
-            enroll_conn.execute(
-                "INSERT OR IGNORE INTO epoch_enroll (epoch, miner_pk, weight) VALUES (?, ?, ?)",
-                (epoch, miner, enroll_weight_units)
-            )
+            # First write wins, so an unproven failure must not claim the row of
+            # a miner that has passed before: it would zero the owner's epoch.
+            if not fingerprint_passed and passed_before and not identity_proven:
+                print(f"[AUTO-ENROLL] {miner[:20]}... unproven failed attestation; "
+                      f"epoch {epoch} enrollment left open")
+            else:
+                enroll_conn.execute(
+                    "INSERT OR IGNORE INTO epoch_enroll (epoch, miner_pk, weight) VALUES (?, ?, ?)",
+                    (epoch, miner, enroll_weight_units)
+                )
             if sybil_guard.needs_review(probation_status):
                 if not fingerprint_passed:
                     _would_be_units = FAILED_FINGERPRINT_WEIGHT_UNITS
