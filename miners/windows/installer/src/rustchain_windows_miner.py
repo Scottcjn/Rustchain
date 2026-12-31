@@ -360,8 +360,9 @@ class RustChainMiner:
         self.last_header_retryable = False
         self.header_retry_in_seconds = 0
         self.last_eligibility_slot = None
+        # Filled in by attest(): one of the checks uses the network, so it must
+        # not run before the data notice is on screen.
         self.fingerprint_data = None
-        self._run_fingerprint_checks()
 
     def _run_fingerprint_checks(self):
         """Run hardware fingerprint checks on startup."""
@@ -518,6 +519,8 @@ class RustChainMiner:
 
     def attest(self):
         """Perform hardware attestation for PoA."""
+        if self.fingerprint_data is None:
+            self._run_fingerprint_checks()
         try:
             challenge_resp = requests.post(
                 f"{self.node_url}/attest/challenge",
@@ -758,9 +761,39 @@ class RustChainMiner:
         self._header_retry_attempts = 0
         self._next_header_retry_at = 0.0
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - processor and number of cores",
+        "    - timing test results, and signs of a virtual machine",
+        "  About every 10 seconds it also sends the miner ID, to ask whether",
+        "  it is its turn. The full list goes sooner if the node asks for it again.",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  Stop the miner and it sends nothing more.",
+    ])
+
+
+def fingerprint_text(data):
+    """Status lines for the hardware checks, which run when mining starts."""
+    if data is None:
+        return "Fingerprint: not checked yet (runs when you start mining)"
+    lines = ["Fingerprint: {}".format("PASSED" if data.get("all_passed") else "FAILED")]
+    for name, result in data.get("checks", {}).items():
+        passed = result.get("passed", False) if isinstance(result, dict) else result
+        lines.append("  {}: {}".format(name, "PASS" if passed else "FAIL"))
+    return "\n".join(lines)
+
+
 class RustChainGUI:
     """Windows GUI for RustChain"""
-    def __init__(self):
+    def __init__(self, node_url=None):
         if not TK_AVAILABLE:
             raise RuntimeError(f"tkinter is not available: {_TK_IMPORT_ERROR}")
         self.root = tk.Tk()
@@ -768,6 +801,7 @@ class RustChainGUI:
         self.root.geometry("800x600")
         self.wallet = RustChainWallet()
         self.miner = RustChainMiner(self.wallet.wallet_data["address"])
+        self.miner.node_url = node_url or self.miner.node_url
         self.setup_gui()
         self.update_stats()
 
@@ -805,23 +839,16 @@ class RustChainGUI:
         fp_frame = ttk.LabelFrame(parent, text="Hardware Fingerprint", padding=10)
         fp_frame.pack(fill="x", padx=10, pady=5)
 
-        fp = self.miner.fingerprint_data or {}
-        fp_status = "PASSED" if fp.get("all_passed") else "FAILED"
-        fp_color = "green" if fp.get("all_passed") else "red"
-        self.fp_label = ttk.Label(fp_frame, text=f"Fingerprint: {fp_status}")
+        self.fp_label = ttk.Label(fp_frame, text=fingerprint_text(self.miner.fingerprint_data), justify="left")
         self.fp_label.pack(anchor="w")
-
-        if fp.get("checks"):
-            for check_name, check_data in fp["checks"].items():
-                passed = check_data.get("passed", False) if isinstance(check_data, dict) else check_data
-                status = "PASS" if passed else "FAIL"
-                ttk.Label(fp_frame, text=f"  {check_name}: {status}").pack(anchor="w")
 
         control_frame = ttk.LabelFrame(parent, text="Mining Control", padding=10)
         control_frame.pack(fill="x", padx=10, pady=5)
 
         self.mine_button = ttk.Button(control_frame, text="Start Mining", command=self.toggle_mining)
         self.mine_button.pack(pady=10)
+        # Shown next to the button, so it is read before anything is sent.
+        ttk.Label(control_frame, text=data_notice(self.miner.node_url), justify="left").pack(anchor="w")
 
         stats_frame = ttk.LabelFrame(parent, text="Mining Statistics", padding=10)
         stats_frame.pack(fill="x", padx=10, pady=5)
@@ -855,6 +882,7 @@ class RustChainGUI:
 
     def update_stats(self):
         """Periodic update"""
+        self.fp_label.config(text=fingerprint_text(self.miner.fingerprint_data))
         if self.miner.mining:
             self.update_mining_stats()
         self.root.after(5000, self.update_stats)
@@ -905,6 +933,7 @@ def run_headless(wallet_address: str, node_url: str) -> int:
 
     print("RustChain Windows miner: headless mode", flush=True)
     print(f"node={miner.node_url} miner_id={miner.miner_id}", flush=True)
+    print(data_notice(miner.node_url), flush=True)
     miner.start_mining(cb)
     try:
         while True:
@@ -937,8 +966,7 @@ def main(argv=None):
             )
         return run_headless(args.wallet, args.node)
 
-    app = RustChainGUI()
-    app.miner.node_url = args.node
+    app = RustChainGUI(node_url=args.node)
     if args.wallet:
         app.miner.wallet_address = args.wallet
         app.miner.miner_id = f"windows_{hashlib.md5(args.wallet.encode()).hexdigest()[:8]}"

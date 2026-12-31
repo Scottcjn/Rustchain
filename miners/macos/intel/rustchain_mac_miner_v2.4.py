@@ -35,6 +35,26 @@ _CERT_PATH = os.path.expanduser("~/.rustchain/node_cert.pem")
 TLS_VERIFY = _CERT_PATH if os.path.exists(_CERT_PATH) else True
 LOTTERY_CHECK_INTERVAL = 10  # Check every 10 seconds
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID (it contains the computer's name)",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - hardware serial number, or part of the hardware UUID if there is none",
+        "    - computer model, processor, cores and memory",
+        "    - timing test results, and signs of a virtual machine",
+        "  About every 10 seconds it also sends the miner ID, to ask whether",
+        "  it is its turn. The full list goes sooner if the node asks for it again.",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  Stop the miner and it sends nothing more.",
+    ])
+
+
 def get_mac_serial():
     """Get hardware serial number for macOS systems"""
     try:
@@ -347,6 +367,8 @@ class MacMiner:
         print("-" * 70)
         weight = self._get_expected_weight()
         print(f"Expected Weight: {weight}x (Proof of Antiquity)")
+        print("=" * 70)
+        print(data_notice(self.node_url))
         print("=" * 70)
 
     def _get_expected_weight(self):

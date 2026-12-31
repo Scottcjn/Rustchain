@@ -234,6 +234,26 @@ def _request_with_network_retry(method, url, action, retries=NETWORK_RETRY_ATTEM
     return None
 
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID (it contains the computer's name)",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - hardware serial number, or the system's machine ID if there is none",
+        "    - processor, cores and memory",
+        "    - timing test results, and signs of a virtual machine",
+        "    - only if you give a Warthog address: that address and its balance, node and",
+        "      pool figures, and whether BzMiner runs. The pool is asked about the address",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  When you stop it, it asks for your balance once and sends nothing more.",
+    ])
+
+
 def get_linux_serial():
     """Get hardware serial number for Linux systems"""
     # Try various sources
@@ -364,6 +384,8 @@ class LocalMiner:
         platform_warning = _linux_miner_platform_warning(platform.system())
         if platform_warning:
             print(f"[WARN] {platform_warning}")
+        print("="*70)
+        print(data_notice(self.node_url))
         print("="*70)
 
         # Run initial fingerprint check

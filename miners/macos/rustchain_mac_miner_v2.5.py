@@ -478,6 +478,26 @@ def get_mac_identity():
     }
 
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID (it contains the computer's name)",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - hardware serial number",
+        "    - computer model, processor, cores and memory",
+        "    - timing test results, and signs of a virtual machine",
+        "  About every 10 seconds it also sends the wallet name, to ask whether",
+        "  it is its turn. The full list goes sooner if the node asks for it again.",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  Stop the miner and it sends nothing more.",
+    ])
+
+
 def get_mac_serial():
     """Get true Mac hardware serial number, not a UUID fallback."""
     return get_mac_identity()["serial"]
@@ -752,10 +772,14 @@ class MacMiner:
                 print(warning("[SIGNING] Attestation key unavailable, attesting unsigned: {}".format(e)))
 
         # Set up transport (HTTPS direct or HTTP proxy)
-        self.transport = NodeTransport(
-            node_url or NODE_URL,
-            proxy_url or PROXY_URL
-        )
+        node_url = node_url or NODE_URL
+        proxy_url = proxy_url or PROXY_URL
+        # NodeTransport contacts the node at once, so say what is sent first.
+        target = node_url
+        if proxy_url:
+            target = "{} (or through your proxy {})".format(node_url, proxy_url)
+        print(data_notice(target))
+        self.transport = NodeTransport(node_url, proxy_url)
 
         self.attestation_valid_until = 0
         self._attest_failures = 0

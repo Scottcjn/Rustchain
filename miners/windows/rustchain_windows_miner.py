@@ -1053,16 +1053,37 @@ class RustChainMiner:
 # GUI, headless runner, and entry point — unchanged from original
 # ---------------------------------------------------------------------------
 
+def data_notice(node_url):
+    """What this miner sends. Shown at every start, before anything is sent."""
+    return "\n".join([
+        "WHAT THIS MINER SENDS",
+        "  To {}, about every 10 minutes while it runs:".format(node_url),
+        "    - wallet name and miner ID",
+        "    - this computer's name (hostname) and network card (MAC) addresses",
+        "    - processor and number of cores",
+        "    - timing test results, and signs of a virtual machine",
+        "    - whether xmrig or zephyrd is running, and if so the height and version",
+        "      of a local Zephyr node",
+        "  About every 10 seconds it also sends the wallet name, to ask whether",
+        "  it is its turn. The full list goes sooner if the node asks for it again.",
+        "  The node uses this to give each physical computer one vote.",
+        "  Wallet names are public. The node also sees your IP address.",
+        "  One test asks 169.254.169.254, the cloud metadata address, whether this",
+        "  is a cloud machine.",
+        "  Stop the miner and it sends nothing more.",
+    ])
+
+
 class RustChainGUI:
     """Windows GUI for RustChain"""
-    def __init__(self):
+    def __init__(self, node_url=None):
         if not TK_AVAILABLE:
             raise RuntimeError(f"tkinter is not available: {_TK_IMPORT_ERROR}")
         self.root = tk.Tk()
         self.root.title("RustChain Wallet & Miner for Windows")
         self.root.geometry("800x600")
         self.wallet = RustChainWallet()
-        self.miner  = RustChainMiner(self.wallet.wallet_data["address"])
+        self.miner  = RustChainMiner(self.wallet.wallet_data["address"], node_url=node_url)
         self.setup_gui()
         self.update_stats()
 
@@ -1100,6 +1121,8 @@ class RustChainGUI:
             control_frame, text="Start Mining", command=self.toggle_mining
         )
         self.mine_button.pack(pady=10)
+        # Shown next to the button, so it is read before anything is sent.
+        ttk.Label(control_frame, text=data_notice(self.miner.node_url), justify="left").pack(anchor="w")
 
         stats_frame = ttk.LabelFrame(parent, text="Mining Statistics", padding=10)
         stats_frame.pack(fill="x", padx=10, pady=10)
@@ -1197,6 +1220,7 @@ def run_headless(wallet_address: str, node_url: str) -> int:
 
     print("RustChain Windows miner: headless mode", flush=True)
     print(f"node={miner.node_url} miner_id={miner.miner_id}", flush=True)
+    print(data_notice(miner.node_url), flush=True)
     miner.start_mining(cb)
     try:
         while True:
@@ -1227,8 +1251,7 @@ def main(argv=None):
             )
         return run_headless(args.wallet, args.node)
 
-    app = RustChainGUI()
-    app.miner.node_url = _normalize_node_url(args.node)
+    app = RustChainGUI(node_url=args.node)
     if args.wallet:
         app.miner.wallet_address = args.wallet
         app.miner.miner_id = f"windows_{hashlib.md5(args.wallet.encode()).hexdigest()[:8]}"

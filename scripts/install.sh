@@ -66,10 +66,74 @@ else
     FINGERPRINT_URL="${REPO_RAW}/miners/linux/fingerprint_checks.py"
     MINER_CRYPTO_URL="${REPO_RAW}/miners/linux/miner_crypto.py"
 fi
-NODE_URL="https://50.28.86.131"
+NODE_URL="https://rustchain.org"
 BOUNTY_URL="https://github.com/Scottcjn/rustchain-bounties/issues/2451"
 ARCADE_REPO="https://github.com/Scottcjn/rustchain-arcade"
 SERVICE_NAME="rustchain-miner"
+
+# --- What is sent, and auto-start consent ----------------------------------
+SERVICE_YES=false
+show_data_notice() {
+    cat >&2 <<NOTICEEOF
+
+WHAT THE MINER SENDS
+  When you run it, the miner sends this to $NODE_URL about every 10 minutes:
+    - wallet name and miner ID (the ID usually contains this computer's name)
+    - this computer's name (hostname) and network card (MAC) addresses
+    - hardware serial number, or another ID of the machine if there is none
+    - processor, cores, memory, and on a Mac the model
+    - timing test results, and signs of a virtual machine
+  On a Mac it also sends the wallet name or miner ID about every 10 seconds.
+  Dual mining, if you set it up, adds its address and figures. The miner lists
+  what it sends each time it starts.
+  The node uses this to give each physical computer one vote.
+  Wallet names are public. The node also sees your IP address.
+  One test asks 169.254.169.254, the cloud metadata address, whether this
+  is a cloud machine.
+  This installer does not start the miner unless you say yes to auto-start.
+
+NOTICEEOF
+}
+
+# Under sudo, the person's own auto-start is only visible as that person.
+as_user() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+        sudo -u "$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/${SUDO_UID:-0}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Auto-start from an earlier install keeps running, whatever is answered now.
+old_service_note() {
+    local off=""
+    if as_user systemctl --user is-enabled -q rustchain-miner 2>/dev/null || as_user systemctl --user is-active -q rustchain-miner 2>/dev/null; then
+        off="systemctl --user disable --now rustchain-miner"
+    elif systemctl is-enabled -q rustchain-miner 2>/dev/null || systemctl is-active -q rustchain-miner 2>/dev/null; then
+        off="sudo systemctl disable --now rustchain-miner"
+    elif as_user launchctl list com.rustchain.miner >/dev/null 2>&1; then
+        off="launchctl unload -w ~/Library/LaunchAgents/com.rustchain.miner.plist"
+    elif [ "$(id -u)" -eq 0 ] && launchctl list com.rustchain.miner >/dev/null 2>&1; then
+        off="sudo launchctl remove com.rustchain.miner"
+    fi
+    if [ -n "$off" ]; then
+        echo "[!] Auto-start from an earlier install is still ON. It may run this new version."
+        echo "    Turn it off (without sudo unless shown): $off"
+    else
+        echo "[*] Auto-start is not set up. The miner runs only when you start it."
+    fi
+}
+
+# Auto-start needs a clear yes: a typed "y", or --service.
+# With no terminal to ask on, the answer is no.
+want_service() {
+    [ "$SERVICE_YES" = true ] && return 0
+    { : </dev/tty; } 2>/dev/null || return 1
+    printf "Start the miner now, and every time this computer starts? [y/N]: " >&2
+    local answer=""
+    read -r answer </dev/tty || return 1
+    case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
 
 # --- Multiplier lookup -----------------------------------------------------
 # Plain case statement so the script runs on macOS' system bash 3.2,
@@ -396,7 +460,7 @@ SVCEOF
     sudo mv /tmp/rustchain-miner.service /etc/systemd/system/rustchain-miner.service
     sudo systemctl daemon-reload
     sudo systemctl enable rustchain-miner
-    sudo systemctl start rustchain-miner
+    sudo systemctl restart rustchain-miner
     ok "Systemd service created and started"
 }
 
@@ -445,6 +509,7 @@ create_launchd_plist() {
 </plist>
 PLISTEOF
 
+    launchctl unload "$plist_file" 2>/dev/null || true
     launchctl load "$plist_file" 2>/dev/null || true
     launchctl start com.rustchain.miner 2>/dev/null || true
     ok "launchd plist created and loaded"
@@ -454,11 +519,21 @@ PLISTEOF
 # MAIN
 # ============================================================================
 main() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --service) SERVICE_YES=true ;;
+            *) err "Unknown option: ${arg}"; exit 1 ;;
+        esac
+    done
+
     banner "============================================="
     banner "   RustChain Miner Installer"
     banner "   Proof of Antiquity — 1 CPU = 1 Vote"
     banner "============================================="
     echo ""
+
+    show_data_notice
 
     # --- Check root / sudo for Linux ---
     local os_name
@@ -584,10 +659,17 @@ main() {
     # --- Create config ---
     info "Creating configuration..."
     local default_wallet
-    default_wallet="miner-$(hostname | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')-$(date +%s | tail -c 5)"
+    default_wallet="miner-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+
+    # A reinstall keeps its wallet name.
+    if [ -f "${INSTALL_DIR}/config.json" ]; then
+        local old_wallet
+        old_wallet=$(sed -n 's/.*"wallet_id": "\(.*\)".*/\1/p' "${INSTALL_DIR}/config.json")
+        default_wallet="${old_wallet:-$default_wallet}"
+    fi
 
     echo ""
-    printf "${BOLD}Enter your wallet ID${NC} (or press Enter for auto-generated): "
+    printf "${BOLD}Enter your wallet ID${NC} (or press Enter for ${default_wallet}): "
     read -r wallet_input </dev/tty 2>/dev/null || wallet_input=""
     local wallet="${wallet_input:-$default_wallet}"
 
@@ -617,8 +699,13 @@ CFGEOF
 
     # --- Create service ---
     echo ""
-    info "Setting up auto-start service..."
-    if [ "$os_name" = "Linux" ]; then
+    local service=true
+    want_service || service=false
+    if [ "$service" = false ]; then
+        old_service_note
+        info "To start it yourself:"
+        info "  ${py} ${miner_dest} --wallet ${wallet}"
+    elif [ "$os_name" = "Linux" ]; then
         if command -v systemctl &>/dev/null; then
             create_systemd_service "$py" "$wallet"
         else
@@ -670,8 +757,10 @@ CFGEOF
     printf "  ${BOLD}Post your miner ID + hardware photo to:${NC}\n"
     printf "  ${CYAN}${BOUNTY_URL}${NC}\n"
     echo ""
-    printf "  ${BOLD}Useful commands:${NC}\n"
-    if [ "$os_name" = "Linux" ] && command -v systemctl &>/dev/null; then
+    [ "$service" = false ] || printf "  ${BOLD}Useful commands:${NC}\n"
+    if [ "$service" = false ]; then
+        :
+    elif [ "$os_name" = "Linux" ] && command -v systemctl &>/dev/null; then
         printf "    Status:  sudo systemctl status ${SERVICE_NAME}\n"
         printf "    Logs:    sudo journalctl -u ${SERVICE_NAME} -f\n"
         printf "    Stop:    sudo systemctl stop ${SERVICE_NAME}\n"
