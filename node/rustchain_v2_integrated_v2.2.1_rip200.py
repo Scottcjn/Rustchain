@@ -14166,6 +14166,35 @@ def address_from_pubkey(public_key_hex: str) -> str:
     pubkey_hash = hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest()[:40]
     return f"RTC{pubkey_hash}"
 
+# Private keys for these public keys are printed in RFC 8032 section 7.1, so
+# anyone can sign for them. These five never unlock a legacy address; other
+# keys whose private half was published are not detected.
+_PUBLISHED_TEST_PUBKEYS = frozenset({
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+    "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+})
+
+
+def legacy_sdk_address_from_pubkey(public_key_hex: str):
+    """Address the Python SDK derived for this key before Rustchain#8380.
+
+    SDK releases from 2026-03 to 2026-09 used
+    ``RTC + SHA256(SHA256(b"address" + pubkey))[:20].hex()`` instead of the
+    node's rule, so RTC sent to those addresses could not be spent even by the
+    key's owner. Accepted only as the sender of a signed transfer; new wallets
+    and every other identity check keep using ``address_from_pubkey``.
+
+    Returns None for the RFC 8032 keys in ``_PUBLISHED_TEST_PUBKEYS``.
+    """
+    raw = bytes.fromhex(public_key_hex)
+    if raw.hex() in _PUBLISHED_TEST_PUBKEYS:
+        return None
+    digest = hashlib.sha256(hashlib.sha256(b"address" + raw).digest()).digest()
+    return f"RTC{digest[:20].hex()}"
+
 def _wallet_transfer_signed_messages(
     from_address,
     to_address,
@@ -14744,12 +14773,15 @@ def wallet_transfer_signed():
     else:
         try:
             expected_address = address_from_pubkey(public_key)
+            legacy_address = legacy_sdk_address_from_pubkey(public_key)
         except (ValueError, TypeError):
             return jsonify({
                 "error": "invalid_public_key",
                 "message": "Public key is not valid hexadecimal",
             }), 400
-        if from_address != expected_address:
+        if from_address != expected_address and (
+            legacy_address is None or from_address != legacy_address
+        ):
             # SECURITY (#7311): Do NOT echo the derived `expected_address` back to
             # the caller. Doing so lets an anonymous attacker map any RTC address
             # to its Ed25519 public key (information disclosure / deanonymization).

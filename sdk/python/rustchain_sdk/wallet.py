@@ -386,6 +386,7 @@ class RustChainWallet:
         memo: str = "",
         chain_id: Optional[str] = None,
         nonce: Optional[int] = None,
+        from_legacy_address: bool = False,
     ) -> Dict[str, Any]:
         """
         Create a signed transfer payload for the RustChain network (canonical JSON format).
@@ -398,6 +399,9 @@ class RustChainWallet:
             memo: Optional transfer memo.
             chain_id: Optional chain/network id.
             nonce: Optional caller-supplied nonce. Defaults to current unix ms.
+            from_legacy_address: Spend from :attr:`legacy_address` instead of
+                :attr:`address`, to recover RTC sent to an address made by an
+                SDK version older than Rustchain#8380.
 
         Returns:
             A dict containing the transfer payload with signature, plus the
@@ -418,8 +422,9 @@ class RustChainWallet:
         # micro-RTC integer so it always round-trips to the same 6-dp value.
         amount_for_sig = micro_rtc_to_float(amount_i64)
         fee_for_sig = micro_rtc_to_float(fee_i64)
+        from_address = self.legacy_address if from_legacy_address else self._address
         tx_data = {
-            "from": self._address,
+            "from": from_address,
             "to": to_address,
             "amount": amount_for_sig,
             "fee": fee_for_sig,
@@ -432,14 +437,14 @@ class RustChainWallet:
         signature = self.sign(message)
 
         return {
-            "from": self._address,
+            "from": from_address,
             "to": to_address,
             "amount": amount_for_sig,
             "fee": fee_for_sig,
             "amount_i64": amount_i64,
             "fee_i64": fee_i64,
             "timestamp": nonce_value,
-            "from_address": self._address,
+            "from_address": from_address,
             "to_address": to_address,
             "amount_rtc": amount_for_sig,
             "fee_rtc": fee_for_sig,
@@ -454,6 +459,16 @@ class RustChainWallet:
     def address(self) -> str:
         """The wallet's public address on the RustChain network."""
         return self._address
+
+    @property
+    def legacy_address(self) -> str:
+        """The address SDK versions older than Rustchain#8380 showed for this key.
+
+        Only useful for recovering RTC already sent there; see
+        ``sign_transfer(from_legacy_address=True)``. Never give it out to
+        receive funds.
+        """
+        return self.ADDRESS_PREFIX + _sha256d(b"address" + self._public_key)[:20].hex()
 
     @property
     def public_key_hex(self) -> str:
