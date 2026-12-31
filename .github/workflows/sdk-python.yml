@@ -1,0 +1,35 @@
+name: SDK Python
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'sdk/python/**'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'sdk/python/**'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "sdk/python[dev]"
+          pip install cryptography respx ruff
+
+      - name: Lint (syntax + runtime safety subset)
+        run: ruff check sdk/python --select E9,F63,F7,F82
+
+      - name: Run SDK tests
+        run: python -m pytest sdk/python/tests sdk/python/rustchain_sdk/tests -v
