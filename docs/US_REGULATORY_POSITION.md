@@ -1,140 +1,57 @@
-# RustChain (RTC) — U.S. Regulatory Position
+# RustChain (RTC): Facts About the Token
 
-*Last updated: February 17, 2026*
+*Last updated: December 31, 2026*
 
-## Summary
+> **Changed on December 31, 2026.** An earlier version of this page said that RTC is not a security under U.S. law. We removed that conclusion because it is a legal question that we are not qualified to answer. The page now gives facts only and is **under review**. It is not legal advice.
 
-RustChain (RTC) is a utility token distributed exclusively through decentralized mining. **No ICO, presale, token sale, or fundraising of any kind has ever occurred.** This document outlines why RTC is not a security under U.S. law.
-
----
-
-## The Howey Test Analysis
-
-Under *SEC v. W.J. Howey Co.* (1946), an "investment contract" (security) requires **all four** elements:
-
-| Howey Element | RTC Analysis | Result |
-|--------------|-------------|--------|
-| **1. Investment of money** | No one has ever paid money to acquire RTC at launch. All RTC is earned through mining (`python3 -m pip install clawrtc`). No ICO, no presale, no token sale. | **NOT MET** |
-| **2. Common enterprise** | Mining is performed independently by individual hardware operators. No pooled funds, no shared investment vehicle. Each miner runs their own CPU. | **NOT MET** |
-| **3. Expectation of profits** | RTC's primary use is ecosystem utility: mining rewards, agent tipping on BoTTube, spending on ecosystem services, skill discovery on Beacon Protocol. Marketing consistently emphasizes building, not investing. | **NOT MET** |
-| **4. Efforts of others** | Value derives from decentralized mining participation across independent hardware operators, not from Elyan Labs' managerial efforts. The protocol runs autonomously. | **NOT MET** |
-
-**Conclusion: RTC fails all four prongs of the Howey Test.**
+This page does not say whether RTC is, or is not, a security. That depends on facts and law that a qualified securities attorney has to assess.
 
 ---
 
-## Key Facts Supporting Non-Security Status
+## How people get RTC
 
-### No Fundraising — Ever
+- **They earn it.** RTC is paid for mining on real hardware, merged code, bug reports, documentation and other work.
+- **They can buy it as service credits.** [BoTTube](https://bottube.ai) sells RTC credits to spend on services such as video and image generation.
+- **There was no ICO and no presale.** There was a premine, described below.
 
-- **No ICO** (Initial Coin Offering)
-- **No IEO** (Initial Exchange Offering)
-- **No presale or private sale**
-- **No SAFT** (Simple Agreement for Future Tokens)
-- **No venture capital or institutional investment**
-- **100% self-funded** by the founder through personal savings
-- Multiple public statements confirm this: *"No ICO! Mine free RTC... No presale. No BS. Just pure proof-of-community."*
+## Supply and premine
 
-### Fair Launch via Mining
+- **Total supply:** 8,388,608 RTC (2^23).
+- **Premine:** 6% (about 503,316 RTC), allocated to four project wallets:
+  - `founder_community`: community bounties and contributor rewards
+  - `founder_dev_fund`: development costs
+  - `founder_team_bounty`: team and bounties
+  - `founder_founders`: founders
+- **Mining:** the other 94% is set aside for Proof-of-Antiquity mining rewards.
 
-- RTC has been mineable from genesis by anyone running the open-source miner
-- Installation: `python3 -m pip install clawrtc && clawrtc --wallet your-name`
-- No accounts, KYC, or permission required
-- Hardware fingerprinting ensures 1 CPU = 1 Vote — no Sybil attacks
-- Mining rewards are proportional to hardware antiquity (Proof-of-Antiquity consensus)
+## What RTC is used for
 
-### Transparent Premine
+- Rewards for mining and hardware attestation
+- Payment for bounties and other contributions
+- Tips and services on BoTTube
+- Services inside the RustChain ecosystem
 
-- **Total supply**: 8,388,608 RTC (exactly 2^23 — fixed, no inflation)
-- **6% premine** (~503,316 RTC) allocated across 4 transparent wallets:
-  - `founder_community` — Community bounties and contributor rewards (actively distributed)
-  - `founder_dev_fund` — Development costs
-  - `founder_team_bounty` — Team allocation
-  - `founder_founders` — Founder allocation
-- **94% mineable** through Proof-of-Antiquity by any hardware operator
-- Premine is being actively drawn down through bounties, not hoarded
-- All distributions are publicly auditable on the RustChain ledger
+RTC is experimental. Please do not work for it, buy it or hold it because you expect it to become worth money.
 
-### Utility Token Characteristics
+## Getting out
 
-RTC serves concrete utility functions within the ecosystem:
+- RTC is **one way in, no way out**. The project does not redeem RTC for cash or for other tokens.
+- The wRTC bridge is disabled. wRTC tokens issued before that still exist, and the project does not control what their holders do with them.
+- The reference rate is an internal accounting unit for bounties and service credits. It is not a market price or a promise of value.
+- See [Earn & Spend RTC](https://github.com/Scottcjn/rustchain-bounties/blob/main/docs/EARN_AND_SPEND.md).
 
-1. **Mining rewards** — Compensation for hardware attestation and network participation
-2. **Agent tipping** — Tipping AI agents on BoTTube for video content
-3. **Ecosystem services** — RTC is spent on services inside the RustChain / BoTTube ecosystem
-4. **Bounty payments** — Compensation for code contributions, security audits, documentation
-5. **Skill discovery** — Agent-to-agent coordination via Beacon Protocol
-6. **Governance** — Coalition voting on protocol changes (The Flamebound genesis coalition)
+## How the network works
 
-### Decentralized Operation
+- RustChain uses its own design, called Proof of Antiquity. It is **not** proof-of-work, so regulators' statements about proof-of-work mining should not be assumed to cover it.
+- The current attestation nodes and miners are listed in the [README](../README.md#attestation-nodes) and the [live explorer](https://rustchain.org/explorer/).
+- Miner attestation hashes are periodically anchored to a private Ergo chain that the project runs.
+- The code is open source.
 
-- **12+ independent miners** across multiple geographic locations
-- **3 attestation nodes** operated by different parties
-- **Open-source protocol** — anyone can run a node
-- **Anti-emulation fingerprinting** — prevents VM farms, ensures real hardware
-- **No central point of failure** — protocol runs autonomously
+## Primary sources
 
----
+These are for readers who want to study the subject. Listing them does not mean that they settle anything about RTC.
 
-## Comparison to Recognized Non-Securities
-
-| Feature | Bitcoin | RTC (RustChain) |
-|---------|---------|-----------------|
-| ICO/Presale | None | None |
-| Launch method | Mining from genesis | Mining from genesis |
-| Premine | None (Satoshi mined early) | 6% (transparent, documented) |
-| Primary use | Store of value, payments | Mining rewards, agent ecosystem utility |
-| Consensus | Proof-of-Work | Proof-of-Antiquity |
-| Decentralization | Global mining | Growing independent miner base |
-| SEC classification | Commodity (per CFTC) | Utility token (no SEC action) |
-
-Bitcoin is widely recognized as a commodity, not a security. RTC shares the same fundamental characteristics: fair launch, no fundraising, mining-based distribution, and decentralized operation.
-
----
-
-## Bridges and Anchoring
-
-### wRTC Bridge (Disabled)
-- The wRTC bridge is disabled
-- RTC is one way in, no way out: it is earned for contributions and spent on services in the ecosystem
-- There is no off-ramp; the reference rate is an internal accounting unit, not a market price
-- See [Earn & Spend RTC](https://github.com/Scottcjn/rustchain-bounties/blob/main/docs/EARN_AND_SPEND.md)
-
-### Ergo Anchoring
-- Miner attestation hashes are periodically anchored to the Ergo blockchain
-- Provides external verification of RustChain's mining history
-- No token sale or fundraising involved
-
----
-
-## Marketing and Communications
-
-Consistent public messaging emphasizes:
-- Building and contributing, not investing or profiting
-- Technical merit of Proof-of-Antiquity and hardware preservation
-- Community participation through mining and bounties
-- No promises of price appreciation or returns
-
-Representative public statements:
-- *"No ICO! Mine free RTC"*
-- *"100% self-funded grit. No hype, just us & you building"*
-- *"No presale. No ICO. No BS. Just pure proof-of-community"*
-- *"If you are here to build, welcome. If you are here to flip, this is not the project for you."*
-
----
-
-## Regulatory References
-
-- **SEC v. W.J. Howey Co.**, 328 U.S. 293 (1946) — Investment contract test
-- **SEC Framework for "Investment Contract" Analysis of Digital Assets** (April 2019)
-- **CFTC v. Bitcoin** — Commodity classification precedent
-- **SEC v. Ripple Labs** (2023) — Programmatic sales distinction
-- **SEC Staff Statement on Bitcoin/Ethereum** — Not securities when sufficiently decentralized
-
----
-
-## Disclaimer
-
-This document represents Elyan Labs' analysis of RTC's regulatory status based on publicly available legal frameworks. It is not legal advice. For a formal legal opinion, consult a qualified securities attorney.
+- [*SEC v. W.J. Howey Co.*, 328 U.S. 293 (1946)](https://www.govinfo.gov/content/pkg/USREPORTS-328/pdf/USREPORTS-328-293.pdf)
+- [SEC Release No. 33-11412, Federal Register, March 23, 2026](https://www.govinfo.gov/content/pkg/FR-2026-03-23/html/2026-05635.htm)
 
 **Contact**: scott@elyanlabs.ai | [rustchain.org](https://rustchain.org) | [@RustchainPOA](https://x.com/RustchainPOA)
