@@ -127,7 +127,8 @@ RustChain ofrece recompensas en RTC por contribuciones:
 - Revision de codigo: 0.5-1.0 RTC por review
 - Traduccion de docs: 5-10 RTC
 - Contenido: 3-15 RTC
-- Stars en repos: 0.5-2 RTC
+
+Nunca pagamos por estrellas, forks, watches ni follows de GitHub.
 
 ## Licencia
 
