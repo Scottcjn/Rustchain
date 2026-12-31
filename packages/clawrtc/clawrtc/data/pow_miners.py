@@ -322,7 +322,11 @@ def generate_pow_proof(
 
     # Try pool account verification
     if pool_address and pool_name:
-        pool_proof = _verify_pool_account(chain, info, pool_address, pool_name)
+        try:
+            pool_proof = _verify_pool_account(chain, info, pool_address, pool_name)
+        except Exception as e:
+            print(f"[POW] Could not check the {pool_name} pool account: {e}")
+            pool_proof = None
         if pool_proof:
             proof["proof_type"] = "pool_account"
             proof["pool_account"] = pool_proof
@@ -508,44 +512,41 @@ def _verify_pool_account(
     if not template:
         return None
 
-    try:
-        url = template.format(address=address)
-        resp = requests.get(url, timeout=10)
-        if resp.status_code != 200:
-            return None
-
-        data = resp.json()
-        hashrate = 0
-        last_share = 0
-
-        if isinstance(data, dict):
-            hashrate = (
-                data.get("stats", {}).get("hashrate", 0)
-                or data.get("hashrate", 0)
-                or data.get("currentHashrate", 0)
-                or 0
-            )
-            last_share = (
-                data.get("stats", {}).get("lastShare", 0)
-                or data.get("lastShare", 0)
-                or 0
-            )
-
-        if last_share > 0 and (time.time() - last_share) > 10800:
-            return None
-        if hashrate <= 0:
-            return None
-
-        return {
-            "pool": pool_name,
-            "address": address,
-            "hashrate": hashrate,
-            "last_share_ts": last_share,
-            "response_hash": hashlib.sha256(resp.content).hexdigest(),
-            "verified_at": int(time.time()),
-        }
-    except Exception:
+    url = template.format(address=address)
+    resp = requests.get(url, timeout=10)
+    if resp.status_code != 200:
         return None
+
+    data = resp.json()
+    hashrate = 0
+    last_share = 0
+
+    if isinstance(data, dict):
+        hashrate = (
+            data.get("stats", {}).get("hashrate", 0)
+            or data.get("hashrate", 0)
+            or data.get("currentHashrate", 0)
+            or 0
+        )
+        last_share = (
+            data.get("stats", {}).get("lastShare", 0)
+            or data.get("lastShare", 0)
+            or 0
+        )
+
+    if last_share > 0 and (time.time() - last_share) > 10800:
+        return None
+    if hashrate <= 0:
+        return None
+
+    return {
+        "pool": pool_name,
+        "address": address,
+        "hashrate": hashrate,
+        "last_share_ts": last_share,
+        "response_hash": hashlib.sha256(resp.content).hexdigest(),
+        "verified_at": int(time.time()),
+    }
 
 
 # ============================================================

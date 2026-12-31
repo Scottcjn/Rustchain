@@ -24,7 +24,7 @@ try:
     from tkinter import ttk, messagebox, scrolledtext
     TK_AVAILABLE = True
     _TK_IMPORT_ERROR = ""
-except Exception as e:
+except ImportError as e:
     TK_AVAILABLE = False
     _TK_IMPORT_ERROR = str(e)
     tk = None
@@ -45,7 +45,7 @@ try:
     from fingerprint_checks import validate_all_checks
     FINGERPRINT_AVAILABLE = True
     _FP_IMPORT_ERROR = ""
-except Exception as e:
+except ImportError as e:
     FINGERPRINT_AVAILABLE = False
     _FP_IMPORT_ERROR = str(e)
     validate_all_checks = None
