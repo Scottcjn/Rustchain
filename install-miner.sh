@@ -3,7 +3,7 @@
 # Supported: Ubuntu, Debian, macOS (Intel/Apple Silicon), Raspberry Pi (ARM64)
 # Features: --dry-run, checksums, first attestation test, auto-start, auto-python setup
 # shellcheck disable=SC2317
-set -e
+set -euo pipefail
 
 # Configuration
 REPO_BASE="https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners"
@@ -163,6 +163,13 @@ detect_platform() {
 PLATFORM=$(detect_platform)
 printf "%b[+] Platform: %s (%s)%b\\n" "$GREEN" "$PLATFORM" "$(uname -m)" "$NC"
 
+if [ "$PLATFORM" = "macos" ]; then
+    case "$(uname -m)" in
+        arm64)   printf "%b[+] Apple Silicon (arm64) macOS — the miner is a Python script and runs natively; no Rosetta needed.%b\\n" "$GREEN" "$NC" ;;
+        x86_64)  printf "%b[+] Intel (x86_64) macOS — the miner is a Python script and runs natively; no Rosetta needed.%b\\n" "$GREEN" "$NC" ;;
+    esac
+fi
+
 # Python Auto-Install
 setup_python() {
     if ! command -v python3 &>/dev/null; then
@@ -244,11 +251,15 @@ download_miner() {
             REQUIREMENTS_FILE="macos/requirements-miner.txt"
             CRYPTO_FILE=""
             ;;
-        rpi|linux|*)
+        rpi|linux)
             FILE="linux/rustchain_linux_miner.py"
             FINGERPRINT_FILE="linux/fingerprint_checks.py"
             REQUIREMENTS_FILE="linux/requirements-miner.txt"
             CRYPTO_FILE="linux/miner_crypto.py"
+            ;;
+        *)
+            printf "%b[!] Unsupported platform: %s (supported: linux, rpi, macos)%b\\n" "$RED" "$PLATFORM" "$NC"
+            exit 1
             ;;
     esac
 
