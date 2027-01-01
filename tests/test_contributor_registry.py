@@ -391,6 +391,45 @@ class TestApproveRoute:
         assert row[0] == "approved"
 
 
+    def test_approve_unknown_contributor_returns_404(self, client, monkeypatch):
+        """Regression: approving a nonexistent user used to flash success."""
+        monkeypatch.setenv("CONTRIBUTOR_ADMIN_KEY", "expected-admin-key")
+        response = client.post(
+            "/approve/ghost-user",
+            headers={"X-Admin-Key": "expected-admin-key"},
+            follow_redirects=True,
+        )
+        assert response.status_code == 404
+        assert b"Approved @ghost-user" not in response.data
+
+    def test_approve_normalizes_at_prefix_username(self, client, monkeypatch):
+        """Regression: /approve must normalize usernames like /register does.
+
+        A contributor registered as `testuser` must be approvable via
+        `/approve/@testuser`; the raw @-prefixed segment used to match no
+        row and return 404.
+        """
+        monkeypatch.setenv("CONTRIBUTOR_ADMIN_KEY", "expected-admin-key")
+        with sqlite3.connect(cr.DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO contributors (github_username, contributor_type, rtc_wallet, status) VALUES (?, ?, ?, ?)",
+                ("testuser", "human", VALID_RTC_WALLET, "pending"),
+            )
+            conn.commit()
+        response = client.post(
+            "/approve/@testuser",
+            headers={"X-Admin-Key": "expected-admin-key"},
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        with sqlite3.connect(cr.DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT status FROM contributors WHERE github_username='testuser'"
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "approved"
+
+
 # ---------------------------------------------------------------------------
 # SECRET_KEY env var behavior
 # ---------------------------------------------------------------------------
