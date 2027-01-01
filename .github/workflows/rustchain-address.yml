@@ -3,7 +3,7 @@ name: rustchain-address
 on:
   push:
     branches:
-      - bounty-726-rustchain-address
+      - main
     paths:
       - "crates/rustchain-address/**"
       - ".github/workflows/rustchain-address.yml"
