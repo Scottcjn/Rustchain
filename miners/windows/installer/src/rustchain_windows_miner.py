@@ -397,9 +397,12 @@ class RustChainMiner:
         """
         for attempt in range(1, attempts + 1):
             self._run_fingerprint_checks()
-            if (self.fingerprint_data or {}).get("all_passed"):
+            data = self.fingerprint_data if isinstance(self.fingerprint_data, dict) else {}
+            if data.get("all_passed"):
                 return
-            checks = (self.fingerprint_data or {}).get("checks") or {}
+            checks = data.get("checks")
+            if not isinstance(checks, dict):
+                return
             failed = {
                 name for name, result in checks.items()
                 if not (result.get("passed") if isinstance(result, dict) else bool(result))

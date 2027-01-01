@@ -407,7 +407,10 @@ class MacMiner:
             self._run_fingerprint_checks()
             if self.fingerprint_passed:
                 return
-            checks = (self.fingerprint_data or {}).get("checks") or {}
+            data = self.fingerprint_data if isinstance(self.fingerprint_data, dict) else {}
+            checks = data.get("checks")
+            if not isinstance(checks, dict):
+                return
             failed = {
                 name for name, result in checks.items()
                 if not (result.get("passed") if isinstance(result, dict) else bool(result))
