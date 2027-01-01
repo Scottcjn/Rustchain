@@ -14,7 +14,15 @@ Tier model (from the Contributor Ladder specification):
 
 Governance: Foreman+ can vote on RIPs, Architect+ can author RIPs and
 receive the epoch multiplier. Bounty caps: Explorer 10 RTC, Miner 50 RTC,
-Foreman 150 RTC, Architect/Guardian unlimited.
+Foreman 150 RTC, Architect/Guardian unlimited; Unranked newcomers 5 RTC (one
+small first bounty so they can get started).
+
+Usage: call `ContributorLadder.sync(username, stats)` with fresh stats whenever
+a contributor's PRs/reviews change. It records one-time bonuses as "owed", only
+for tiers the contributor actually qualifies for. After the RTC transfer is
+made, call `mark_bonus_paid(username, tier, transfer_ref)` with the transfer
+reference; `owed_bonuses()` lists what still needs paying. Usernames are
+case-insensitive. Gate bounty claims with `can_claim_bounty()`.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ ARCHITECT = 4
 GUARDIAN = 5
 
 SIX_MONTHS_DAYS = 180
+UNRANKED_BOUNTY_CAP_RTC = 5  # lets a newcomer take one small first bounty
 
 
 @dataclass(frozen=True)
@@ -60,10 +69,13 @@ def tier_name(level: int) -> str:
 
 
 def bounty_cap_rtc(level: int) -> int | None:
-    """Max claimable bounty value for a tier. None = unlimited, 0 = no claims."""
+    """Max claimable bounty value for a tier. None = unlimited.
+
+    Unranked newcomers get UNRANKED_BOUNTY_CAP_RTC (a small first bounty).
+    """
     if level in TIERS:
         return TIERS[level].bounty_cap_rtc
-    return 0
+    return UNRANKED_BOUNTY_CAP_RTC
 
 
 def can_vote(level: int) -> bool:
@@ -143,7 +155,7 @@ class SyncResult:
     previous_tier: int
     tier: int
     bonus_rtc: int
-    newly_paid_tiers: list = field(default_factory=list)
+    newly_owed_tiers: list = field(default_factory=list)
 
     @property
     def tier_name(self) -> str:
@@ -161,6 +173,18 @@ class ContributorLadder:
         self.db_path = db_path
         with self._connect() as conn:
             conn.execute('''
+                CREATE TABLE IF NOT EXISTS ladder_bonuses (
+                    github_username TEXT NOT NULL,
+                    tier INTEGER NOT NULL,
+                    amount_rtc INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'owed',
+                    transfer_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    paid_at TEXT,
+                    PRIMARY KEY (github_username, tier)
+                )
+            ''')
+            conn.execute('''
                 CREATE TABLE IF NOT EXISTS ladder_progress (
                     github_username TEXT PRIMARY KEY,
                     tier INTEGER NOT NULL DEFAULT 0,
@@ -171,23 +195,28 @@ class ContributorLadder:
                 )
             ''')
 
+    @staticmethod
+    def _norm(username: str) -> str:
+        return username.strip().lstrip("@").lower()
+
     def _connect(self):
         return sqlite3.connect(self.db_path)
 
     def sync(self, username: str, stats: ContributorStats) -> SyncResult:
         """Re-evaluate a contributor's tier from fresh stats.
 
-        Tiers never demote (merged PRs and tenure are cumulative). On a
-        tier-up, the one-time bonus for every newly crossed tier that has
-        not been paid yet is awarded — skipping tiers still pays each
-        crossed tier exactly once, and re-syncing never pays twice.
+        Tiers never demote (merged PRs and tenure are cumulative). The
+        one-time bonus is recorded as "owed" only for tiers the contributor
+        actually qualifies for (a Guardian fast-track does not earn the lower
+        tiers), each exactly once; re-syncing never records twice. Payment is
+        recorded separately via `mark_bonus_paid`.
 
         The read of the current tier/paid tiers and the write of the new
         state happen inside a `BEGIN IMMEDIATE` transaction, so concurrent
         syncs for the same contributor are serialized and a tier-up bonus
         can never be paid twice.
         """
-        username = username.strip().lstrip("@")
+        username = self._norm(username)
         if not username:
             raise ValueError("username must not be empty")
 
@@ -204,11 +233,21 @@ class ContributorLadder:
             paid_tiers = set(json.loads(row[1])) if row else set()
 
             tier = max(previous_tier, evaluated)
-            newly_paid = [
-                level for level in range(EXPLORER, tier + 1) if level not in paid_tiers
+            now = datetime.now(timezone.utc).isoformat()
+            newly_owed = [
+                level
+                for level in TIERS
+                if level not in paid_tiers and qualifies_for_tier(level, stats)
             ]
-            bonus = sum(TIERS[level].bonus_rtc for level in newly_paid)
-            paid_tiers.update(newly_paid)
+            bonus = sum(TIERS[level].bonus_rtc for level in newly_owed)
+            paid_tiers.update(newly_owed)
+            for level in newly_owed:
+                conn.execute(
+                    "INSERT INTO ladder_bonuses"
+                    " (github_username, tier, amount_rtc, status, created_at)"
+                    " VALUES (?, ?, ?, 'owed', ?)",
+                    (username, level, TIERS[level].bonus_rtc, now),
+                )
 
             conn.execute(
                 '''
@@ -228,7 +267,7 @@ class ContributorLadder:
                     json.dumps(sorted(paid_tiers)),
                     stats.merged_prs,
                     stats.active_days,
-                    datetime.now(timezone.utc).isoformat(),
+                    now,
                 ),
             )
             conn.commit()
@@ -238,13 +277,40 @@ class ContributorLadder:
         finally:
             conn.close()
 
-        return SyncResult(username, previous_tier, tier, bonus, newly_paid)
+        return SyncResult(username, previous_tier, tier, bonus, newly_owed)
+
+    def owed_bonuses(self) -> list:
+        """Bonuses recorded but not yet paid, oldest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT github_username, tier, amount_rtc FROM ladder_bonuses"
+                " WHERE status = 'owed' ORDER BY created_at, github_username, tier"
+            ).fetchall()
+        return [{"github_username": r[0], "tier": r[1], "amount_rtc": r[2]} for r in rows]
+
+    def mark_bonus_paid(self, username: str, tier: int, transfer_ref: str) -> None:
+        """Mark an owed bonus paid; a transfer reference is required."""
+        if not isinstance(transfer_ref, str) or not transfer_ref.strip():
+            raise ValueError("transfer_ref is required to mark a bonus paid")
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE ladder_bonuses SET status = 'paid', transfer_ref = ?, paid_at = ?"
+                " WHERE github_username = ? AND tier = ? AND status = 'owed'",
+                (
+                    transfer_ref.strip(),
+                    datetime.now(timezone.utc).isoformat(),
+                    self._norm(username),
+                    tier,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ValueError("no owed bonus for that contributor and tier")
 
     def get_tier(self, username: str) -> int:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT tier FROM ladder_progress WHERE github_username = ?",
-                (username.strip().lstrip("@"),),
+                (self._norm(username),),
             ).fetchone()
         return row[0] if row else UNRANKED
 

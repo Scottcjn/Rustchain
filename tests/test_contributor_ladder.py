@@ -117,7 +117,7 @@ class TestTierRewards:
         assert bounty_cap_rtc(FOREMAN) == 150
         assert bounty_cap_rtc(ARCHITECT) is None
         assert bounty_cap_rtc(GUARDIAN) is None
-        assert bounty_cap_rtc(UNRANKED) == 0
+        assert bounty_cap_rtc(UNRANKED) == 5
 
     def test_voting_rights_foreman_and_up(self):
         assert not can_vote(MINER)
@@ -149,7 +149,7 @@ class TestLadderSync:
         assert result.tier_name == "Explorer"
         assert result.leveled_up
         assert result.bonus_rtc == 5
-        assert result.newly_paid_tiers == [EXPLORER]
+        assert result.newly_owed_tiers == [EXPLORER]
 
     def test_resync_at_same_tier_pays_nothing(self, ladder):
         stats = ContributorStats(merged_prs=1)
@@ -157,18 +157,18 @@ class TestLadderSync:
         result = ladder.sync("alice", stats)
         assert not result.leveled_up
         assert result.bonus_rtc == 0
-        assert result.newly_paid_tiers == []
+        assert result.newly_owed_tiers == []
 
     def test_step_by_step_progression_pays_each_bonus_once(self, ladder):
         ladder.sync("alice", ContributorStats(merged_prs=1))
         result = ladder.sync("alice", ContributorStats(merged_prs=3, active_days=30))
         assert result.bonus_rtc == 25
-        assert result.newly_paid_tiers == [MINER]
+        assert result.newly_owed_tiers == [MINER]
         result = ladder.sync(
             "alice", ContributorStats(merged_prs=10, active_days=90, reviewed_prs=3)
         )
         assert result.bonus_rtc == 100
-        assert result.newly_paid_tiers == [FOREMAN]
+        assert result.newly_owed_tiers == [FOREMAN]
 
     def test_tier_skip_pays_all_crossed_bonuses_once(self, ladder):
         result = ladder.sync(
@@ -176,18 +176,18 @@ class TestLadderSync:
         )
         assert result.tier == FOREMAN
         assert result.bonus_rtc == 5 + 25 + 100
-        assert result.newly_paid_tiers == [EXPLORER, MINER, FOREMAN]
+        assert result.newly_owed_tiers == [EXPLORER, MINER, FOREMAN]
         # Re-syncing at the same tier pays nothing.
         again = ladder.sync(
             "alice", ContributorStats(merged_prs=12, active_days=95, reviewed_prs=4)
         )
         assert again.bonus_rtc == 0
 
-    def test_guardian_fast_track_pays_all_bonuses(self, ladder):
+    def test_guardian_fast_track_owes_only_guardian_bonus(self, ladder):
         result = ladder.sync("bob", ContributorStats(critical_vulnerability=True))
         assert result.tier == GUARDIAN
-        assert result.bonus_rtc == 5 + 25 + 100 + 250 + 500
-        assert result.newly_paid_tiers == [EXPLORER, MINER, FOREMAN, ARCHITECT, GUARDIAN]
+        assert result.bonus_rtc == 500
+        assert result.newly_owed_tiers == [GUARDIAN]
 
     def test_tier_never_demotes(self, ladder):
         ladder.sync("alice", ContributorStats(merged_prs=3, active_days=30))
@@ -235,10 +235,10 @@ class TestLadderSync:
         with ThreadPoolExecutor(max_workers=25) as pool:
             futures = [pool.submit(ladder.sync, "alice", stats) for _ in range(25)]
             results = [future.result() for future in futures]
-        paid = [result for result in results if result.newly_paid_tiers]
+        paid = [result for result in results if result.newly_owed_tiers]
         assert len(paid) == 1, paid
         assert paid[0].bonus_rtc == expected_bonus
-        assert paid[0].newly_paid_tiers == [EXPLORER, MINER]
+        assert paid[0].newly_owed_tiers == [EXPLORER, MINER]
         assert sum(result.bonus_rtc for result in results) == expected_bonus
         assert ladder.get_tier("alice") == MINER
 
@@ -249,8 +249,9 @@ class TestLadderSync:
 
 
 class TestBountyClaims:
-    def test_unranked_cannot_claim(self, ladder):
-        assert not ladder.can_claim_bounty("ghost", 5)
+    def test_unranked_can_claim_small_first_bounty(self, ladder):
+        assert ladder.can_claim_bounty("ghost", 5)
+        assert not ladder.can_claim_bounty("ghost", 5.01)
 
     def test_explorer_cap(self, ladder):
         ladder.sync("alice", ContributorStats(merged_prs=1))
@@ -309,3 +310,48 @@ class TestLeaderboard:
         ladder.sync("alice", ContributorStats(merged_prs=1))
         board = ladder.leaderboard()
         assert [entry["github_username"] for entry in board] == ["alice", "bob"]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: case-insensitive names, owed/paid ledger
+# ---------------------------------------------------------------------------
+
+
+class TestReviewFixes:
+    def test_usernames_case_insensitive_no_double_bonus(self, ladder):
+        stats = ContributorStats(merged_prs=1)
+        assert ladder.sync("Alice", stats).bonus_rtc == 5
+        assert ladder.sync("alice", stats).bonus_rtc == 0
+        assert ladder.get_tier("ALICE") == EXPLORER
+        assert len(ladder.leaderboard()) == 1
+        assert ladder.leaderboard()[0]["github_username"] == "alice"
+
+    def test_fast_track_does_not_owe_lower_tiers(self, ladder):
+        result = ladder.sync("bob", ContributorStats(critical_vulnerability=True))
+        assert result.newly_owed_tiers == [GUARDIAN]
+        assert [b["tier"] for b in ladder.owed_bonuses()] == [GUARDIAN]
+
+    def test_lower_tier_paid_once_earned_later(self, ladder):
+        ladder.sync("bob", ContributorStats(critical_vulnerability=True))
+        result = ladder.sync("bob", ContributorStats(critical_vulnerability=True, merged_prs=1))
+        assert result.newly_owed_tiers == [EXPLORER]
+        assert ladder.sync("bob", ContributorStats(merged_prs=1)).bonus_rtc == 0
+
+    def test_bonuses_start_owed_and_need_transfer_ref(self, ladder):
+        ladder.sync("Alice", ContributorStats(merged_prs=1))
+        assert ladder.owed_bonuses() == [
+            {"github_username": "alice", "tier": EXPLORER, "amount_rtc": 5}
+        ]
+        for bad in ("", "   ", None):
+            with pytest.raises(ValueError):
+                ladder.mark_bonus_paid("alice", EXPLORER, bad)
+        assert len(ladder.owed_bonuses()) == 1
+
+    def test_mark_paid_with_reference(self, ladder):
+        ladder.sync("alice", ContributorStats(merged_prs=1))
+        ladder.mark_bonus_paid("ALICE", EXPLORER, "tx-123")
+        assert ladder.owed_bonuses() == []
+        with pytest.raises(ValueError):
+            ladder.mark_bonus_paid("alice", EXPLORER, "tx-456")
+        with pytest.raises(ValueError):
+            ladder.mark_bonus_paid("alice", MINER, "tx-789")
