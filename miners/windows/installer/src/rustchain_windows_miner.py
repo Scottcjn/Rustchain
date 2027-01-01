@@ -383,6 +383,35 @@ class RustChainMiner:
             print(f"[FINGERPRINT] Error running checks: {e}")
             self.fingerprint_data = {"all_passed": False, "checks": {}}
 
+    _TRANSIENT_FINGERPRINT_CHECKS = frozenset({
+        "clock_drift", "cache_timing", "thermal_drift", "instruction_jitter",
+    })
+
+    def _refresh_fingerprint_checks(self, attempts: int = 3):
+        """Measure fresh for this attestation instead of reusing startup data.
+
+        A single measurement reused for the life of the process looks like a
+        frozen profile to the node's temporal consistency check. Timing checks
+        can flake under load, so retry those; deterministic failures
+        (emulation, SIMD, serial binding) return immediately.
+        """
+        for attempt in range(1, attempts + 1):
+            self._run_fingerprint_checks()
+            data = self.fingerprint_data if isinstance(self.fingerprint_data, dict) else {}
+            if data.get("all_passed"):
+                return
+            checks = data.get("checks")
+            if not isinstance(checks, dict):
+                return
+            failed = {
+                name for name, result in checks.items()
+                if not (result.get("passed") if isinstance(result, dict) else bool(result))
+            }
+            if not failed or not failed.issubset(self._TRANSIENT_FINGERPRINT_CHECKS):
+                return
+            if attempt < attempts:
+                print(f"[FINGERPRINT] Transient failure {sorted(failed)}; retrying ({attempt}/{attempts})")
+
     def start_mining(self, callback=None):
         """Start mining process"""
         self.mining = True
@@ -519,8 +548,9 @@ class RustChainMiner:
 
     def attest(self):
         """Perform hardware attestation for PoA."""
-        if self.fingerprint_data is None:
-            self._run_fingerprint_checks()
+        # Measure fresh for every attestation; reusing the first result looked
+        # like a frozen profile to the node's temporal consistency check.
+        self._refresh_fingerprint_checks()
         try:
             challenge_resp = requests.post(
                 f"{self.node_url}/attest/challenge",

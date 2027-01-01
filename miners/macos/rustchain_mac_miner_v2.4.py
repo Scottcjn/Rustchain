@@ -391,6 +391,35 @@ class MacMiner:
             self.fingerprint_passed = False
             self.fingerprint_data = {"error": str(e), "all_passed": False}
 
+    _TRANSIENT_FINGERPRINT_CHECKS = frozenset({
+        "clock_drift", "cache_timing", "thermal_drift", "instruction_jitter",
+    })
+
+    def _refresh_fingerprint_checks(self, attempts: int = 3):
+        """Measure fresh for this attestation instead of reusing startup data.
+
+        A single measurement reused for the life of the process looks like a
+        frozen profile to the node's temporal consistency check. Timing checks
+        can flake under load, so retry those; deterministic failures
+        (emulation, SIMD, serial binding) return immediately.
+        """
+        for attempt in range(1, attempts + 1):
+            self._run_fingerprint_checks()
+            if self.fingerprint_passed:
+                return
+            data = self.fingerprint_data if isinstance(self.fingerprint_data, dict) else {}
+            checks = data.get("checks")
+            if not isinstance(checks, dict):
+                return
+            failed = {
+                name for name, result in checks.items()
+                if not (result.get("passed") if isinstance(result, dict) else bool(result))
+            }
+            if not failed or not failed.issubset(self._TRANSIENT_FINGERPRINT_CHECKS):
+                return
+            if attempt < attempts:
+                print(warning(f"[FINGERPRINT] Transient failure {sorted(failed)}; retrying ({attempt}/{attempts})"))
+
     def _print_banner(self):
         print("=" * 70)
         print("RustChain Mac Miner v2.4.0 - Serial Binding + Fingerprint")
@@ -452,9 +481,10 @@ class MacMiner:
         entropy = collect_entropy()
         self.last_entropy = entropy
 
-        # Re-run fingerprint checks if needed
-        if FINGERPRINT_AVAILABLE and not self.fingerprint_data:
-            self._run_fingerprint_checks()
+        # Measure fresh for every attestation; reusing the startup result
+        # looked like a frozen profile to the node's temporal consistency check.
+        if FINGERPRINT_AVAILABLE:
+            self._refresh_fingerprint_checks()
 
         # Build attestation payload
         commitment = hashlib.sha256(
