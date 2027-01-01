@@ -12,40 +12,55 @@ fn binary() -> Command {
 }
 
 fn request(args: &[&str], status: &str, body: &str) -> (Output, String) {
+    let (output, mut lines) = requests(args, status, &[body]);
+    (output, lines.remove(0))
+}
+
+/// Serve one body per expected request and return the request lines in order.
+fn requests(args: &[&str], status: &str, bodies: &[&str]) -> (Output, Vec<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let responses: Vec<String> = bodies
+        .iter()
+        .map(|body| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .collect();
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not contact node");
-                    thread::sleep(Duration::from_millis(10));
+        let mut lines = Vec::new();
+        for response in responses {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "CLI did not contact node");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
                 }
-                Err(error) => panic!("{error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
             }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut first_line = String::new();
-        reader.read_line(&mut first_line).unwrap();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
-            }
+            stream.write_all(response.as_bytes()).unwrap();
+            lines.push(first_line);
         }
-        stream.write_all(response.as_bytes()).unwrap();
-        first_line
+        lines
     });
     let output = binary()
         .args(["--node", &origin, "--timeout", "2"])
@@ -71,10 +86,12 @@ fn live_response_shapes_and_endpoint_paths() {
         ),
         (
             "miners",
-            "/api/miners",
-            json!({"miners":[{"miner":"vintage","antiquity_multiplier":2.5,"last_attest":1791068239}]}),
+            "/api/miners?limit=1000&offset=0",
+            json!({
+                "miners":[{"miner":"vintage","antiquity_multiplier":2.5,"last_attest":1791068239}],
+                "pagination":{"total":1,"total_enrolled":1,"limit":1000,"offset":0,"count":1}
+            }),
         ),
-        ("miners", "/api/miners", json!([{"miner":"vintage"}])),
     ];
     for (command, path, value) in cases {
         let (output, line) = request(&[command, "--json"], "200 OK", &value.to_string());
@@ -86,6 +103,82 @@ fn live_response_shapes_and_endpoint_paths() {
         );
         assert!(output.stderr.is_empty());
     }
+}
+
+fn miners_page(names: &[&str], total: usize, offset: usize) -> String {
+    let rows: Vec<Value> = names.iter().map(|name| json!({"miner":name})).collect();
+    json!({
+        "miners":rows,
+        "pagination":{"total":total,"total_enrolled":9,"limit":1000,"offset":offset,"count":names.len()}
+    })
+    .to_string()
+}
+
+#[test]
+fn miners_follows_pagination_to_the_total() {
+    let pages = [miners_page(&["a", "b"], 3, 0), miners_page(&["c"], 3, 2)];
+    let (output, lines) = requests(&["miners", "--json"], "200 OK", &[&pages[0], &pages[1]]);
+    assert!(output.status.success(), "{:?}", output);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        lines,
+        [
+            "GET /api/miners?limit=1000&offset=0 HTTP/1.1\r\n",
+            "GET /api/miners?limit=1000&offset=2 HTTP/1.1\r\n",
+        ]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "miners":[{"miner":"a"},{"miner":"b"},{"miner":"c"}],
+            "pagination":{"total":3,"total_enrolled":9,"limit":1000,"offset":0,"count":3}
+        })
+    );
+}
+
+#[test]
+fn incomplete_miner_list_is_an_error() {
+    let first = miners_page(&["a", "b"], 4, 0);
+    for (second, expected) in [
+        (miners_page(&[], 4, 2), "2 of 4 miners"),
+        (miners_page(&["a", "b"], 4, 0), "changed while"),
+        (miners_page(&["c"], 3, 2), "changed while"),
+    ] {
+        let (output, _) = requests(&["miners"], "200 OK", &[&first, &second]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{:?}",
+            output
+        );
+    }
+}
+
+#[test]
+fn miners_without_a_total_are_shown_with_a_warning() {
+    for value in [
+        json!({"miners":[{"miner":"vintage"}]}),
+        json!([{"miner":"vintage"}]),
+    ] {
+        let (output, _) = request(&["miners", "--json"], "200 OK", &value.to_string());
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            value
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("may be incomplete"));
+    }
+}
+
+#[test]
+fn miners_text_has_one_line_per_miner() {
+    let (output, _) = request(&["miners"], "200 OK", &miners_page(&["a", "b"], 2, 0));
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Miners\n1: {\"miner\":\"a\"}\n2: {\"miner\":\"b\"}\n"
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@ name: rustchain-explorer
 on:
   push:
     branches:
-      - bounty-726-rustchain-explorer
+      - main
     paths:
       - "crates/rustchain-explorer/**"
       - ".github/workflows/rustchain-explorer.yml"

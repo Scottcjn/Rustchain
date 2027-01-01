@@ -25,17 +25,18 @@ After a separately authorized crates.io release, installation will be
 
 Global flags work before or after the subcommand. `--node` accepts an HTTP(S)
 origin, including a port, without credentials, a path, query or fragment.
-Timeouts are 1–300 seconds (default 15). Nodes requiring an untrusted certificate
+Timeouts are 1–300 seconds per request (default 15). Nodes requiring an untrusted certificate
 must be served through a trusted endpoint. Redirects are reported as errors.
 
 | Command | GET endpoint |
 | --- | --- |
 | `health` | `/health` |
 | `epoch` | `/epoch` |
-| `miners` | `/api/miners` |
+| `miners` | `/api/miners?limit=1000&offset=N` (repeated until `pagination.total`) |
 | `balance WALLET` | `/wallet/balance?miner_id=WALLET` (URL encoded) |
 
-Default output has a heading and labeled JSON values. `--json` emits the complete
+Default output has a heading and labeled JSON values; `miners` prints one numbered
+line per miner. `--json` emits the complete
 response, so scripts can select fields without losing newly added node fields:
 
 ```sh
@@ -47,6 +48,11 @@ rustchain-explorer --json balance vintage-miner | jq '.amount_i64'
 Amounts are not converted through a floating-point arithmetic layer; use the
 node's integer `amount_i64` field for exact accounting. The miner response may be
 an object containing `miners` or a top-level array; JSON mode preserves either.
+`miners` merges all pages into one response, with `pagination.count` set to the
+merged number of rows. If a page is empty before the reported total, or the list
+changes while it is being read, the command fails instead of printing a partial
+list. If the node reports no total, a warning on stderr says that the list may be
+incomplete.
 Exit codes: 0 success, 1 network/HTTP/JSON/node/output failure, 2 invalid arguments.
 Diagnostics go to stderr. Health `ok: false` and non-null `error` fields are
 failures even when HTTP returns 200.
