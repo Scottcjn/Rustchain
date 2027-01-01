@@ -250,7 +250,7 @@ def _ledger_update_status_terminal_guarded(record_id, new_status, tx_hash=None, 
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("BEGIN IMMEDIATE")
         current = conn.execute(
-            "SELECT status FROM payout_ledger WHERE id=?",
+            "SELECT status, tx_hash FROM payout_ledger WHERE id=?",
             (record_id,),
         ).fetchone()
         if not current:
@@ -263,8 +263,23 @@ def _ledger_update_status_terminal_guarded(record_id, new_status, tx_hash=None, 
                 raise LedgerStateError(
                     f"cannot change terminal payout status from {current[0]} to {new_status}"
                 )
-            conn.execute("COMMIT")
-            logger.info("Ledger %s already terminal %s; status update skipped", record_id, new_status)
+            # BEGIN IMMEDIATE protects the read and write from concurrent updates.
+            existing_hash = current[1]
+            if existing_hash not in (None, "") and tx_hash not in (None, "", existing_hash):
+                conn.execute("ROLLBACK")
+                raise LedgerStateError("cannot replace a terminal payout transaction reference")
+            # Terminal metadata may be filled when missing, never overwritten.
+            conn.execute(
+                "UPDATE payout_ledger SET"
+                " tx_hash=CASE WHEN tx_hash IS NULL OR tx_hash = ''"
+                " THEN COALESCE(NULLIF(?, ''), tx_hash) ELSE tx_hash END,"
+                " notes=CASE WHEN notes IS NULL OR notes = ''"
+                " THEN COALESCE(NULLIF(?, ''), notes) ELSE notes END,"
+                " updated_at=? WHERE id=?",
+                (tx_hash, notes, now, record_id),
+            )
+            conn.commit()
+            logger.info("Ledger %s already terminal %s; metadata preserved/updated", record_id, new_status)
             return True
         cursor = conn.execute(
             "UPDATE payout_ledger SET status=?,"
