@@ -20,11 +20,11 @@ from pathlib import Path
 MINER_ARTIFACTS = {
     "Linux": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/linux/rustchain_linux_miner.py",
-        "sha256": "9442bbbca6c71783fbdbda99301fcedc1b40c2addbe1b0ca27300d0ab68a85c9",
+        "sha256": "fcc2c8bc1ffa4b2535d80da81d8e74d1dfe4de93425ee4c890b452aa545b2e43",
     },
     "Darwin": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/macos/rustchain_mac_miner_v2.5.py",
-        "sha256": "5cb52b7dc5c21d881220a196ceb0a0095ed59bde246c3487dd1b2816140bf00a",
+        "sha256": "7a60375faca9c63ba74026ea96e8ccea4a5ee0bbc8a530fec94c00dd612b4eac",
     },
     "Windows": {
         "url": "https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/windows/rustchain_windows_miner.py",

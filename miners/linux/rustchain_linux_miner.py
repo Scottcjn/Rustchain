@@ -436,6 +436,32 @@ class LocalMiner:
             self.fingerprint_passed = False
             self.fingerprint_data = {"error": str(e), "all_passed": False}
 
+    _TRANSIENT_FINGERPRINT_CHECKS = frozenset({
+        "clock_drift", "cache_timing", "thermal_drift", "instruction_jitter",
+    })
+
+    def _refresh_fingerprint_checks(self, attempts: int = 3):
+        """Measure fresh for this attestation instead of reusing startup data.
+
+        A single measurement reused for the life of the process looks like a
+        frozen profile to the node's temporal consistency check. Timing checks
+        can flake under load, so retry those; deterministic failures
+        (emulation, SIMD, serial binding) return immediately.
+        """
+        for attempt in range(1, attempts + 1):
+            self._run_fingerprint_checks()
+            if self.fingerprint_passed:
+                return
+            checks = (self.fingerprint_data or {}).get("checks") or {}
+            failed = {
+                name for name, result in checks.items()
+                if not (result.get("passed") if isinstance(result, dict) else bool(result))
+            }
+            if not failed or not failed.issubset(self._TRANSIENT_FINGERPRINT_CHECKS):
+                return
+            if attempt < attempts:
+                print(f"[FINGERPRINT] Transient failure {sorted(failed)}; retrying ({attempt}/{attempts})")
+
     def _gen_wallet(self):
         data = f"linux-miner-{platform.machine()}-{uuid.uuid4().hex}-{time.time()}"
         return hashlib.sha256(data.encode()).hexdigest()[:38] + "RTC"
@@ -691,9 +717,10 @@ class LocalMiner:
         entropy = self._collect_entropy()
         self.last_entropy = entropy
 
-        # Re-run fingerprint checks if needed
-        if FINGERPRINT_AVAILABLE and not self.fingerprint_data:
-            self._run_fingerprint_checks()
+        # Measure fresh for every attestation; reusing the startup result
+        # looked like a frozen profile to the node's temporal consistency check.
+        if FINGERPRINT_AVAILABLE:
+            self._refresh_fingerprint_checks()
 
         # Submit attestation with fingerprint data
         attestation = {
