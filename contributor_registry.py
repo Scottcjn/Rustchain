@@ -314,14 +314,21 @@ def api_contributors():
 def approve_contributor(username):
     if not _contributor_admin_authorized():
         abort(401)
+    # Normalize like /register does: strip surrounding whitespace and a
+    # leading `@`, and validate against the GitHub username rules. Without
+    # this, `/approve/@alice` matches no stored row and returns 404 even
+    # though contributor `alice` exists.
+    username = normalize_github_username(username)
     if len(username) > 128:
         abort(400, description="Username too long")
 
     with db_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             'UPDATE contributors SET status = "approved" WHERE github_username = ?',
             (username,)
         )
+        if cursor.rowcount == 0:
+            abort(404, description=f'Contributor @{username} is not registered')
     flash(f'Approved @{username} for 5 RTC bounty!')
     return redirect(url_for('index'))
 
